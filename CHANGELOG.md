@@ -24,6 +24,40 @@ not.
 
 ---
 
+## 0.89.0
+
+**Plan step 5 f, first half: a barrier, wave op or groupshared access
+between a query's ops, outside its Proceed body.** The query's region runs
+from its first op to where its control flow rejoins, so a barrier between
+`TraceRayInline` and the first `Proceed()`, or a wave op between the loop
+and a committed read, fell inside it and was refused by name.
+
+- **Tightened** (`_tighten` / `Tighten`, run only when the region would
+  hold one, so every other output keeps its bytes): the query's allocation
+  and trace move down to just before its next op in their block; the
+  committed reads after its search move up to E, the nearest block after
+  every op that changes the query (the state is final there: no trace,
+  Proceed, commit or abort can follow), which is split after them, its
+  successors' phis following the new block. What sat between lands in part
+  A or B. Both rewriters, byte-identical.
+- **Measured for the second half:** DXC validates wave ops in an any-hit and
+  a closest-hit (`phase5/cases/reference/split_wave_ref.hlsl`), but the
+  lanes an any-hit runs beside are the rays the driver packs together, not
+  the compute wave's, so a wave op in the Proceed body cannot simply move
+  into the any-hit. The exact route is the 0.79.0 stepping (each
+  `Proceed()` a search for the next candidate, front to back) with the body
+  in compute, one step per round as in 0.88.0; a rotated loop steps into
+  two searches (guard and latch), which needs the split to take several
+  regions. Next.
+- **Tests.** `gs_mid` (a groupshared exchange across a barrier between the
+  trace and the first `Proceed()`, its value read in the loop body; a wave op
+  between the loop and the committed reads), at 6.5 and 6.6. Dispatch
+  suite: `splitmid`, `splitmidsm66` (mixed scene), `splitmidind`, all match
+  WARP; the split poisons 1 and 2 diverge on it. Rewriter checks 125 of
+  125; dispatch suite 184 of 184 plus every gate.
+- Escher: all 845 dumped Unreal shader inputs lower byte-identically to
+  0.88.0.
+
 ## 0.88.0
 
 **Plan step 5 e, first item: the query inside a loop, beside groupshared

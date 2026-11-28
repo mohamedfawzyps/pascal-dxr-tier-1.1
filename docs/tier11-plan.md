@@ -256,7 +256,13 @@ shader by hand, check against WARP.
   no thread goes round (a flag read back per round); A resumes threads at
   the loop header from B's back edges, values from before the loop through
   phis at the header.
-- f. Next: a barrier or wave op inside the query region (the Proceed body).
+- f. A barrier or wave op inside the query region. First half DONE 0.89.0:
+  between the query's ops, outside its Proceed body, the trace moved down
+  and the committed reads up (`_tighten`). Next, the second half: inside
+  the Proceed body. An any-hit's lanes are not the compute wave's, so the
+  route is the 0.79.0 stepping with the body in compute, one step a round;
+  a rotated loop steps into two searches, so the split must take several
+  regions.
 
 ### 6. Spec item 3, pixel, vertex, mesh, amplification (4 or more versions)
 

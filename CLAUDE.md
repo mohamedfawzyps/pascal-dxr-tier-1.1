@@ -165,6 +165,14 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.89.0: PLAN STEP 5 f, FIRST HALF: A BARRIER OR WAVE OP BETWEEN THE
+QUERY'S OPS.** When the region would hold one, the trace moves down to its
+next op and the committed reads up to where the search ends, that block
+split after them. **Wave ops validate in an any-hit, but its lanes are the
+driver's packing, not the compute wave's: not a route for a wave op in the
+Proceed body.** NEXT: the Proceed body itself (0.79.0 stepping, body in
+compute one step a round; a split with several regions).
+
 **0.88.0: PLAN STEP 5 e, THE QUERY INSIDE A LOOP.** Rounds of A, Q, B at
 submit, a flag read back after each B (any thread went round), a wait on
 the fence between rounds. A gets its own entry and resumes threads at the

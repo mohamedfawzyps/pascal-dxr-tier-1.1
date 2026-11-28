@@ -432,7 +432,141 @@ bool MakeModule(const std::string& text, const llm::Function& fn, std::vector<st
 
 }  // namespace
 
-SplitResult SplitAtQuery(const std::string& text) {
+// A barrier, wave op or groupshared access between a query's ops but outside
+// its Proceed body (0.89.0): the query's allocation and trace move down to
+// just before its next op in their block, and the committed reads after its
+// search ends move up to the block where it ends (E, the nearest block after
+// every op that changes the query; the state is final there), which is then
+// split after them. What sat between lands outside the query's region. The
+// text unchanged when nothing moves. See _tighten in split.py.
+std::string Tighten(const std::string& text) {
+    static const int kMutate[] = { 179, 180, 181, 182, 183 };
+    static const int kCommitted[] = { 184, 189, 192, 194, 200, 207, 208, 209, 210, 215 };
+    auto in = [](const int* a, size_t n, int v) { return std::find(a, a + n, v) != a + n; };
+    llm::Module m(text);
+    const llm::Function& fn = m.functions[0];
+    const auto pdom = PostDominators(fn);
+    const auto dom = fn.Dominators();
+    std::map<const llm::Instr*, const llm::Block*> blockOf;
+    for (const auto& b : fn.blocks)
+        for (const auto& i : b.instrs) blockOf[&i] = &b;
+    auto pos = [](const llm::Block* b, const llm::Instr* i) { return (size_t)(i - &b->instrs[0]); };
+    std::set<int> drop;
+    std::map<int, std::vector<std::string>> before;
+    std::map<int, std::string> after;
+    struct Cut { std::string E; int at; size_t n; };
+    std::vector<Cut> cuts;
+    for (const auto& ab : fn.blocks)
+        for (const auto& al : ab.instrs) {
+            if (al.DxOp() != 178) continue;
+            const std::string h = al.result;
+            std::vector<const llm::Instr*> ops;
+            for (const auto& b : fn.blocks)
+                for (const auto& i : b.instrs) {
+                    const int op = i.DxOp();
+                    if (op < 178 || op >= 216) continue;
+                    if (&i == &al) { ops.push_back(&i); continue; }
+                    if (i.args.size() > 1) {
+                        std::string a = i.args[1];
+                        while (!a.empty() && a.back() == ' ') a.pop_back();
+                        if (a.size() > h.size() && a.compare(a.size() - h.size() - 1, h.size() + 1, " " + h) == 0)
+                            ops.push_back(&i);
+                    }
+                }
+            auto isOp = [&](const llm::Instr* i) { return std::find(ops.begin(), ops.end(), i) != ops.end(); };
+            // The allocation and the trace, down to the query's next op in their block.
+            for (const auto* t : ops) {
+                if (t->DxOp() != 179) continue;
+                const llm::Block* b = blockOf[t];
+                const size_t k = pos(b, t);
+                const llm::Instr* nxt = nullptr;
+                for (size_t j = k + 1; j < b->instrs.size(); ++j)
+                    if (isOp(&b->instrs[j])) { nxt = &b->instrs[j]; break; }
+                if (!nxt || pos(b, nxt) == k + 1) continue;
+                drop.insert(t->index);
+                before[nxt->index].push_back(t->line);
+                if (blockOf[&al] == b && pos(b, &al) < k && !drop.count(al.index)) {
+                    drop.insert(al.index);
+                    before[nxt->index].insert(before[nxt->index].begin(), al.line);
+                }
+            }
+            // The committed reads after the search, up to where it ends.
+            std::set<std::string> mut;
+            for (const auto* i : ops) if (in(kMutate, 5, i->DxOp())) mut.insert(blockOf[i]->label);
+            if (mut.empty()) continue;
+            std::set<std::string> cands = pdom.at(*mut.begin());
+            for (const auto& l : mut) {
+                std::set<std::string> keep;
+                for (const auto& c : cands) if (pdom.at(l).count(c)) keep.insert(c);
+                cands = keep;
+            }
+            for (const auto& l : mut) cands.erase(l);
+            std::string E;
+            for (const auto& c : cands) {
+                bool all = true;
+                for (const auto& o : cands) if (!(o == c || pdom.at(c).count(o))) all = false;
+                if (all) E = c;
+            }
+            if (E.empty()) continue;
+            const auto fromE = Reach(fn, E, nullptr);
+            bool again = false;
+            for (const auto& l : mut) if (fromE.count(l)) again = true;
+            if (again) continue;
+            const llm::Block* Eb = fn.FindBlock(E);
+            std::vector<const llm::Instr*> reads;
+            for (const auto* i : ops) {
+                const int op = i->DxOp();
+                if (in(kMutate, 5, op) || op == 178 || !dom.at(blockOf[i]->label).count(E) || !in(kCommitted, 10, op))
+                    continue;
+                bool constArgs = true;
+                for (size_t a = 2; a < i->args.size(); ++a) if (i->args[a].find('%') != std::string::npos) constArgs = false;
+                if (constArgs) reads.push_back(i);
+            }
+            if (reads.empty()) continue;
+            const llm::Instr* first = nullptr;
+            for (const auto& i : Eb->instrs) if (!i.isPhi) { first = &i; break; }
+            for (const auto* r : reads) {
+                if (r == first) continue;
+                drop.insert(r->index);
+                before[first->index].push_back(r->line);
+            }
+            // E split after them: what follows starts a block of its own.
+            for (const auto& i : Eb->instrs)
+                if (!i.isPhi && std::find(reads.begin(), reads.end(), &i) == reads.end()) {
+                    cuts.push_back({ E, i.index, cuts.size() });
+                    break;
+                }
+        }
+    if (drop.empty() && cuts.empty()) return text;
+    for (const auto& c : cuts) {
+        const std::string lab = "sp.t" + std::to_string(c.n);
+        for (const auto& l : { std::string("  br label %") + lab, std::string(), lab + ":" }) before[c.at].push_back(l);
+        std::string esc;
+        for (char ch : c.E) { if (std::strchr(".$\\^*+?()[]{}|", ch)) esc += '\\'; esc += ch; }
+        const std::regex pat("(,\\s*)" + esc + "(\\s*\\])");
+        for (const auto& s : fn.FindBlock(c.E)->Successors())
+            for (const auto& i : fn.FindBlock(s)->instrs)
+                if (i.isPhi) {
+                    const std::string cur = after.count(i.index) ? after[i.index] : i.line;
+                    after[i.index] = std::regex_replace(cur, pat, "$1%" + lab + "$2");
+                }
+    }
+    std::vector<std::string> out;
+    for (size_t k = 0; k < m.lines.size(); ++k) {
+        auto bt = before.find((int)k);
+        if (bt != before.end()) out.insert(out.end(), bt->second.begin(), bt->second.end());
+        if (drop.count((int)k)) continue;
+        auto at = after.find((int)k);
+        out.push_back(at != after.end() ? at->second : m.lines[k]);
+    }
+    return Join(out);
+}
+
+SplitResult SplitAtQueryImpl(const std::string& text, bool tightened);
+
+SplitResult SplitAtQuery(const std::string& text) { return SplitAtQueryImpl(text, false); }
+
+SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
     SplitResult res;
     llm::Module m(text);
     if (m.functions.size() != 1) { res.error = "a compute shader with more than one function"; return res; }
@@ -541,12 +675,18 @@ SplitResult SplitAtQuery(const std::string& text) {
     for (const auto& b : fn.blocks)
         for (const auto& i : b.instrs) {
             if (where[&i] != 'Q') continue;
-            if (i.DxOp() == 80 || (!i.callee.empty() && std::regex_search(i.callee, kWave))) {
-                res.error = "a barrier or wave op inside the query region";
-                return res;
-            }
-            if (i.body.find("addrspace(3)") != std::string::npos) {
-                res.error = "groupshared memory inside the query region";
+            const char* bad = nullptr;
+            if (i.DxOp() == 80 || (!i.callee.empty() && std::regex_search(i.callee, kWave)))
+                bad = "a barrier or wave op inside the query region";
+            else if (i.body.find("addrspace(3)") != std::string::npos)
+                bad = "groupshared memory inside the query region";
+            if (bad) {
+                // Between the query's ops, not in its body: tightened (0.89.0).
+                if (!tightened) {
+                    const std::string t2 = Tighten(text);
+                    if (t2 != text) return SplitAtQueryImpl(t2, true);
+                }
+                res.error = bad;
                 return res;
             }
         }

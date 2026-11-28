@@ -152,7 +152,97 @@ def _numthreads(text):
     raise Unsupported('the compute shader declares no numthreads')
 
 
-def split(text):
+_MUTATE = (179, 180, 181, 182, 183)   # TraceRayInline, Proceed, Abort, the two commits
+# The committed reads: status, ray t, barycentrics, front face, world to object,
+# instance index and id, geometry and primitive index, contribution.
+_COMMITTED = (184, 189, 192, 194, 200, 207, 208, 209, 210, 215)
+
+
+def _tighten(text):
+    """A barrier, wave op or groupshared access between a query's ops but
+    outside its Proceed body (0.89.0): the query's allocation and trace move
+    down to just before its next op in their block, and the committed reads
+    after its search ends move up to the block where it ends (E, the nearest
+    block after every op that changes the query; the state is final there),
+    which is then split after them. What sat between lands outside the
+    query's region. The text unchanged when nothing moves."""
+    m = Module(text)
+    fn = m.functions[0]
+    lines = m.lines
+    pdom = _postdominators(fn)
+    dom = fn.dominators()
+    block_of = {}
+    for b in fn.blocks:
+        for i in b.instrs:
+            block_of[id(i)] = b
+    allocs = [i for b in fn.blocks for i in b.instrs if i.dxop == 178]
+    drop, before, after = set(), {}, {}   # line moves: drop, insert before / after a line index
+    split_at = []
+    for al in allocs:
+        h = al.result
+        ops = [i for b in fn.blocks for i in b.instrs
+               if i.dxop in _QUERY_OPS and (i is al or (len(i.args) > 1 and i.args[1].strip().endswith(' ' + h)))]
+        # The allocation and the trace, down to the query's next op in their block.
+        for t in [i for i in ops if i.dxop == 179]:
+            b = block_of[id(t)]
+            k = b.instrs.index(t)
+            nxt = next((j for j in b.instrs[k + 1:] if j in ops), None)
+            if nxt is None or b.instrs.index(nxt) == k + 1:
+                continue
+            drop.add(t.index)
+            before.setdefault(nxt.index, []).append(t.line)
+            if block_of[id(al)] is b and b.instrs.index(al) < k and al.index not in drop:
+                drop.add(al.index)
+                before[nxt.index].insert(0, al.line)
+        # The committed reads after the search, up to where it ends.
+        mut = set(block_of[id(i)].label for i in ops if i.dxop in _MUTATE)
+        if not mut:
+            continue
+        cands = set.intersection(*[pdom[l] for l in mut]) - mut
+        E = None
+        for c in cands:
+            if all(o == c or o in pdom[c] for o in cands):
+                E = c
+        if E is None or any(l in _reach(fn, E) for l in mut):
+            continue
+        Eb = fn.block(E)
+        reads = [i for i in ops if i.dxop not in _MUTATE and i.dxop != 178 and E in dom[block_of[id(i)].label]
+                 and i.dxop in _COMMITTED
+                 and all('%' not in a for a in i.args[2:])]
+        if not reads:
+            continue
+        first = next(i for i in Eb.instrs if not i.is_phi)
+        for r in reads:
+            if r is first:
+                continue
+            drop.add(r.index)
+            before.setdefault(first.index, []).append(r.line)
+        # E split after them: what follows starts a block of its own.
+        rest = [i for i in Eb.instrs if not i.is_phi and i not in reads]
+        if rest:
+            split_at.append((E, rest[0].index, len(split_at)))
+    if not drop and not split_at:
+        return text
+    renames = {}   # phi incomings from E now come from the new block
+    for E, at, n in split_at:
+        lab = 'sp.t%d' % n
+        before.setdefault(at, []).extend(['  br label %%%s' % lab, '', '%s:' % lab])
+        renames[E] = '%' + lab
+        for s in fn.block(E).successors():
+            for i in fn.block(s).instrs:
+                if i.is_phi:
+                    after[i.index] = re.sub(r'(,\s*)%s(\s*\])' % re.escape(E), r'\g<1>%s\g<2>' % renames[E],
+                                            after.get(i.index, i.line))
+    out = []
+    for k, l in enumerate(lines):
+        out += before.get(k, [])
+        if k in drop:
+            continue
+        out.append(after.get(k, l))
+    return '\n'.join(out)
+
+
+def split(text, tightened=False):
     m = Module(text)
     if len(m.functions) != 1:
         raise Unsupported('a compute shader with more than one function')
@@ -241,10 +331,17 @@ def split(text):
         for k, i in enumerate(b.instrs):
             if where[id(i)] != 'Q':
                 continue
+            bad = None
             if i.dxop == _BARRIER or (i.callee and re.search(r'dx\.op\.(wave|quad)', i.callee)):
-                raise Unsupported('a barrier or wave op inside the query region')
-            if 'addrspace(3)' in i.body:
-                raise Unsupported('groupshared memory inside the query region')
+                bad = 'a barrier or wave op inside the query region'
+            elif 'addrspace(3)' in i.body:
+                bad = 'groupshared memory inside the query region'
+            if bad:
+                # Between the query's ops, not in its body: tightened (0.89.0).
+                t2 = None if tightened else _tighten(text)
+                if t2 is not None and t2 != text:
+                    return split(t2, True)
+                raise Unsupported(bad)
 
     # What each part needs from before it: rebuilt, or stored and loaded.
     rebuild = {'Q': set(), 'B': set()}
