@@ -490,6 +490,21 @@ std::string Tighten(const std::string& text) {
                     before[nxt->index].insert(before[nxt->index].begin(), al.line);
                 }
             }
+            // An allocation with nothing of its query after it in its block
+            // (0.90.0: a stepped query's search, allocated in the entry): down
+            // to just before the query's first trace, which its block dominates.
+            {
+                const llm::Block* ab2 = blockOf[&al];
+                bool after = false;
+                for (size_t j = pos(ab2, &al) + 1; j < ab2->instrs.size(); ++j)
+                    if (isOp(&ab2->instrs[j])) after = true;
+                const llm::Instr* tr = nullptr;
+                for (const auto* i : ops) if (i->DxOp() == 179) { tr = i; break; }
+                if (!drop.count(al.index) && !after && tr && dom.at(blockOf[tr]->label).count(ab2->label)) {
+                    drop.insert(al.index);
+                    before[tr->index].insert(before[tr->index].begin(), al.line);
+                }
+            }
             // The committed reads after the search, up to where it ends.
             std::set<std::string> mut;
             for (const auto* i : ops) if (in(kMutate, 5, i->DxOp())) mut.insert(blockOf[i]->label);
@@ -607,14 +622,45 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
         if (all) { P = c; found = true; }
     }
     if (!found) { res.error = "the query region has no single exit"; return res; }
-    const auto R = Reach(fn, S->label, &P);
+    // Tightened first (0.89.0), and split again; refused if that moves nothing.
+    auto retry = [&](const std::string& why) {
+        if (!tightened) {
+            const std::string t2 = Tighten(text);
+            if (t2 != text) return SplitAtQueryImpl(t2, true);
+        }
+        SplitResult r;
+        r.error = why;
+        return r;
+    };
+    auto R = Reach(fn, S->label, &P);
+    bool loopsBack = false;
     for (const auto& l : R) {
         const llm::Block* b = fn.FindBlock(l);
         for (const auto& s : b->Successors())
-            if (s == S->label) {
-                res.error = "a query inside a loop, beside groupshared memory, barriers or wave ops";
-                return res;
-            }
+            if (s == S->label) loopsBack = true;
+    }
+    if (loopsBack) {
+        // A loop wholly inside the region (0.90.0: a stepped search, which
+        // searches again behind an opaque hit): the region starts at its
+        // header, the whole loop in Q.
+        const auto loops = fn.NaturalLoops();
+        const llm::Loop* inner = nullptr;
+        for (const auto& lp : loops) {
+            if (!lp.body.count(S->label)) continue;
+            bool sub = true;
+            for (const auto& l : lp.body) if (!R.count(l)) sub = false;
+            if (sub && (!inner || lp.body.size() < inner->body.size())) inner = &lp;
+        }
+        const llm::Block* hb = inner ? fn.FindBlock(inner->header) : nullptr;
+        bool phis = false;
+        if (hb) for (const auto& i : hb->instrs) if (i.isPhi) phis = true;
+        if (!hb || phis || !R.count(hb->label) || inner->body.count(P))
+            return retry("a query inside a loop, beside groupshared memory, barriers or wave ops");
+        S = hb;
+        cut1 = 0;
+        R = Reach(fn, S->label, &P);
+        for (const auto& l : qblocks)
+            if (!dom[l].count(S->label)) { res.error = "a query op the first query does not dominate"; return res; }
     }
     for (const auto& l : R)
         if (!dom[l].count(S->label)) { res.error = "a block of the query region the query does not dominate"; return res; }
@@ -639,7 +685,7 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
     const auto Bpart = Reach(fn, P, loopH.empty() ? nullptr : &loopH);
     bool overlap = Bpart.count(S->label) != 0;
     for (const auto& l : Bpart) if (R.count(l)) overlap = true;
-    if (overlap) { res.error = "the query region is reached again after its exit"; return res; }
+    if (overlap) return retry("the query region is reached again after its exit");
     const llm::Block* Pb = fn.FindBlock(P);
     // B's edges back to H, one resume code each.
     std::vector<std::string> resume;
@@ -876,6 +922,11 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
             field[u] = K;
             K += (std::max)(s.n, 1u) * (unsigned)Dwords(s.el);
         }
+    // In a loop every part that uses a local array copies it in and out every
+    // round (0.90.0): what one round's Q or B writes the next round's parts
+    // read (a stepped query's last candidate, say).
+    if (!loopH.empty())
+        for (const auto& u : carried) if (!has(looparr, u)) looparr.push_back(u);
     for (const auto& u : looparr)
         if (!field.count(u)) {
             const AllocaShapeT s = AllocaShape(*defs[u]);

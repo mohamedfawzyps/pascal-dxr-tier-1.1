@@ -194,6 +194,15 @@ def _tighten(text):
             if block_of[id(al)] is b and b.instrs.index(al) < k and al.index not in drop:
                 drop.add(al.index)
                 before[nxt.index].insert(0, al.line)
+        # An allocation with nothing of its query after it in its block
+        # (0.90.0: a stepped query's search, allocated in the entry): down to
+        # just before the query's first trace, which its block dominates.
+        ab = block_of[id(al)]
+        if al.index not in drop and not any(j in ops for j in ab.instrs[ab.instrs.index(al) + 1:]):
+            tr = next((i for i in ops if i.dxop == 179), None)
+            if tr is not None and ab.label in dom[block_of[id(tr)].label]:
+                drop.add(al.index)
+                before.setdefault(tr.index, []).insert(0, al.line)
         # The committed reads after the search, up to where it ends.
         mut = set(block_of[id(i)].label for i in ops if i.dxop in _MUTATE)
         if not mut:
@@ -266,6 +275,14 @@ def split(text, tightened=False):
         raise Unsupported('no RayQuery in the shader')
     S, cut1 = first
     dom = fn.dominators()
+
+    def retry(why):
+        """Tightened first (0.89.0), and split again; refused if that moves
+        nothing."""
+        t2 = None if tightened else _tighten(text)
+        if t2 is not None and t2 != text:
+            return split(t2, True)
+        raise Unsupported(why)
     for l in qblocks:
         if S.label not in dom[l]:
             raise Unsupported('a query op the first query does not dominate')
@@ -279,7 +296,21 @@ def split(text, tightened=False):
         raise Unsupported('the query region has no single exit')
     R = _reach(fn, S.label, P)
     if S.label in set(s for l in R for s in fn.block(l).successors()):
-        raise Unsupported('a query inside a loop, beside groupshared memory, barriers or wave ops')
+        # A loop wholly inside the region (0.90.0: a stepped search, which
+        # searches again behind an opaque hit): the region starts at its
+        # header, the whole loop in Q.
+        inner = None
+        for h, _latch, body in fn.natural_loops():
+            if S.label in body and body <= R and (inner is None or len(body) < len(inner[1])):
+                inner = (h, body)
+        hb = fn.block(inner[0]) if inner else None
+        if hb is None or any(i.is_phi for i in hb.instrs) or hb.label not in R or P in inner[1]:
+            return retry('a query inside a loop, beside groupshared memory, barriers or wave ops')
+        S, cut1 = hb, 0
+        R = _reach(fn, S.label, P)
+        for l in qblocks:
+            if S.label not in dom[l]:
+                raise Unsupported('a query op the first query does not dominate')
     for l in R:
         if S.label not in dom[l]:
             raise Unsupported('a block of the query region the query does not dominate')
@@ -300,7 +331,7 @@ def split(text, tightened=False):
             raise Unsupported('a query whose region ends at its loop\'s header')
     Bpart = _reach(fn, P, loop_h)
     if Bpart & R or S.label in Bpart:
-        raise Unsupported('the query region is reached again after its exit')
+        return retry('the query region is reached again after its exit')
     Pb = fn.block(P)
     # B's edges back to H, one resume code each.
     resume = [b.label for b in fn.blocks if b.label in Bpart and loop_h in b.successors()] if loop_h else []
@@ -487,6 +518,13 @@ def split(text, tightened=False):
             ty, n, el = _alloca_shape(defs[u])
             field[u] = K
             K += max(n, 1) * _DWORDS[el]
+    if loop_h:
+        # In a loop every part that uses a local array copies it in and out
+        # every round (0.90.0): what one round's Q or B writes the next
+        # round's parts read (a stepped query's last candidate, say).
+        for u in carried:
+            if u not in looparr:
+                looparr.append(u)
     for u in looparr:
         if u not in field:
             ty, n, el = _alloca_shape(defs[u])

@@ -120,7 +120,9 @@ def cmd_split(src, a, q, b):
     import split
     text = normalize(io.open(src, encoding='utf-8').read())
     try:
-        parts = split.split(text)
+        # Folded first, as the proxy does: the NVAPI fold and the stepping of
+        # a query whose Proceed body the split must run in compute (0.90.0).
+        parts = split.split(nvapi.fold(text))
     except rayquery.Unsupported as e:
         sys.stderr.write('REFUSED: %s\n' % e)
         return 2

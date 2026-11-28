@@ -4,6 +4,8 @@
 #include "nest_step.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <cstdlib>
 #include <map>
 #include <optional>
@@ -91,8 +93,10 @@ std::string Read(const std::string& f, bool committed, const std::string& h,
     if (it != Scalars().end()) {
         const std::string ty = it->second.ty;
         const int op = committed ? it->second.comm : it->second.cand;
-        return "  " + res + " = call " + ty + " @dx.op.rayQuery_StateScalar." + ty + "(i32 " +
-               std::to_string(op) + ", i32 " + h + ")";
+        // The overload is named f32 for a float (0.90.0: the stepped text is
+        // now assembled as it is, in the split's query part).
+        return "  " + res + " = call " + ty + " @dx.op.rayQuery_StateScalar." + (ty == "float" ? "f32" : ty) +
+               "(i32 " + std::to_string(op) + ", i32 " + h + ")";
     }
     if (f[0] == 'b') {
         const int op = committed ? kCommittedBary : kCandidateBary;
@@ -588,6 +592,124 @@ std::string StepQuery(const llm::Module& mod, const std::string& h, int k) {
 
 }  // namespace
 
+// The rotated Proceed loop (a guard Proceed() before it, one in its latch)
+// with ONE Proceed(), at a header of its own (0.90.0): the guard and the
+// latch both branch there, and two blocks after it go where each went,
+// chosen by whether the header was entered from the guard. A phi in a block
+// either went to takes its value through a phi at the header. Stepped, the
+// loop then makes one search a candidate, not two. Unchanged with no two such
+// sites. See _derotate in nest.py.
+std::string Derotate(const std::string& text, const std::string& h) {
+    llm::Module mod(text);
+    const llm::Function& fn = mod.functions[0];
+    struct Site { const llm::Block* b; const llm::Instr* i; std::string t, f; };
+    std::vector<Site> sites;
+    static const std::regex kBr(R"(^br i1 (%[\w.$-]+), label (%[\w.$-]+), label (%[\w.$-]+))");
+    auto uses = [&](const std::string& r) {
+        int n = 0;
+        for (const auto& bb : fn.blocks)
+            for (const auto& j : bb.instrs)
+                for (size_t at = j.body.find(r); at != std::string::npos; at = j.body.find(r, at + 1)) {
+                    const size_t e = at + r.size();
+                    if (e < j.body.size() && (std::isalnum((unsigned char)j.body[e]) || std::strchr("_.$-", j.body[e])))
+                        continue;
+                    ++n;
+                }
+        return n;
+    };
+    for (const auto& b : fn.blocks)
+        for (const auto& i : b.instrs) {
+            if (i.DxOp() != 180 || Handle(i) != h) continue;
+            const llm::Instr* t = b.Terminator();
+            std::smatch m;
+            const std::string tb = t ? t->body : std::string();
+            if (!std::regex_search(tb, m, kBr) || m[1].str() != i.result || uses(i.result) != 1) return text;
+            sites.push_back({ &b, &i, m[2].str(), m[3].str() });
+        }
+    if (sites.size() != 2) return text;
+    const auto dom = fn.Dominators();
+    if (!dom.at(sites[1].b->label).count(sites[0].b->label)) std::swap(sites[0], sites[1]);
+    const Site G = sites[0], L = sites[1];
+    if (!dom.at(L.b->label).count(G.b->label) || G.t == G.f || G.t == L.f || L.t == G.f || L.t == L.f)
+        return text;
+    std::map<int, std::optional<std::string>> edits;
+    // The guard may be the entry block, which has no label to name in a phi.
+    const std::string gl = G.b->index >= 0 ? G.b->label : std::string("%sp.pg");
+    edits[G.i->index] = std::nullopt;
+    edits[L.i->index] = std::nullopt;
+    edits[G.b->Terminator()->index] = std::string("  br label %sp.ph");
+    edits[L.b->Terminator()->index] = std::string("  br label %sp.ph");
+    auto trim = [](std::string v) {
+        while (!v.empty() && v.back() == ' ') v.pop_back();
+        while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+        return v;
+    };
+    std::vector<std::string> merged;
+    int n = 0;
+    const std::set<std::string> targets = { G.t, L.t, G.f, L.f };
+    static const std::regex kPhiTy(R"(^phi (\S+) )");
+    for (const auto& x : targets) {
+        const bool taken = x == G.t || x == L.t;
+        const std::string disp = taken ? "%sp.pt" : "%sp.pn";
+        const bool gx = x == (taken ? G.t : G.f);
+        const bool lx = x == (taken ? L.t : L.f);
+        for (const auto& i : fn.FindBlock(x)->instrs) {
+            if (!i.isPhi) continue;
+            std::vector<std::string> vg, vl;
+            for (const auto& in : i.phiIncoming) {
+                if (in.second == gl) vg.push_back(trim(in.first));
+                if (in.second == L.b->label) vl.push_back(trim(in.first));
+            }
+            if (vg.empty() && vl.empty()) continue;
+            std::smatch tm;
+            std::regex_search(i.body, tm, kPhiTy);
+            const std::string name = "%sp.m" + std::to_string(n++);
+            merged.push_back("  " + name + " = phi " + tm[1].str() + " [ " + (!vg.empty() && gx ? vg[0] : "undef") +
+                             ", " + gl + " ], [ " + (!vl.empty() && lx ? vl[0] : "undef") + ", " + L.b->label + " ]");
+            std::string l = i.line.substr(0, i.line.find('['));
+            while (!l.empty() && l.back() == ' ') l.pop_back();
+            bool first = true;
+            for (const auto& in : i.phiIncoming) {
+                if (in.second == gl || in.second == L.b->label) continue;
+                l += (first ? " [ " : ", [ ") + trim(in.first) + ", " + in.second + " ]";
+                first = false;
+            }
+            l += (first ? " [ " : ", [ ") + name + ", " + disp + " ]";
+            edits[i.index] = l;
+        }
+    }
+    std::string call = G.i->line;
+    {
+        const size_t at = call.find(G.i->result + " =");
+        if (at != std::string::npos) call.replace(at, G.i->result.size() + 2, "%sp.pr =");
+    }
+    std::vector<std::string> blocks = { "", "sp.ph:", "  %sp.pf = phi i1 [ true, " + gl + " ], [ false, " + L.b->label + " ]" };
+    blocks.insert(blocks.end(), merged.begin(), merged.end());
+    blocks.push_back(call);
+    blocks.push_back("  br i1 %sp.pr, label %sp.pt, label %sp.pn");
+    blocks.push_back("");
+    blocks.push_back("sp.pt:");
+    blocks.push_back(G.t == L.t ? "  br label " + G.t : "  br i1 %sp.pf, label " + G.t + ", label " + L.t);
+    blocks.push_back("");
+    blocks.push_back("sp.pn:");
+    blocks.push_back(G.f == L.f ? "  br label " + G.f : "  br i1 %sp.pf, label " + G.f + ", label " + L.f);
+    const int at = L.b->Terminator()->index;
+    std::vector<std::string> out;
+    for (size_t k = 0; k < mod.lines.size(); ++k) {
+        auto it = edits.find((int)k);
+        if (it != edits.end()) {
+            if (it->second) out.push_back(*it->second);
+        } else {
+            out.push_back(mod.lines[k]);
+        }
+        if ((int)k == fn.index && G.b->index < 0) out.push_back("sp.pg:");
+        if ((int)k == at) out.insert(out.end(), blocks.begin(), blocks.end());
+    }
+    std::string r;
+    for (size_t k = 0; k < out.size(); ++k) { if (k) r += "\n"; r += out[k]; }
+    return r;
+}
+
 bool StepNested(const std::string& in, std::string* out, std::string* why) {
     std::string text = in;
     try {
@@ -596,6 +718,13 @@ bool StepNested(const std::string& in, std::string* out, std::string* why) {
             const auto a = Analyze(m);
             if (a.ok || !a.nested) break;
             CheckBoxes(m.functions[0], a.outer);
+            if (a.derotate) {
+                // A barrier, wave op or groupshared access in the body
+                // (0.90.0): one search, at a header of its own.
+                llm::Module d(Derotate(text, a.outer.handle));
+                text = StepQuery(d, a.outer.handle, n);
+                continue;
+            }
             text = StepQuery(m, a.outer.handle, n);
         }
     } catch (const Unsupported& u) {

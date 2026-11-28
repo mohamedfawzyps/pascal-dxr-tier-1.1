@@ -535,7 +535,14 @@ $cases = @(
     # (0.89.0): the trace moved down, the committed reads up.
     @{ name = 'splitmid'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_mid.hlsl'); desc = 'a barrier between the trace and Proceed(), a wave op before a committed read' },
     @{ name = 'splitmidsm66'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_mid_sm66.hlsl', '--mixed', '--contrib'); desc = 'the same at 6.6 on a mixed scene' },
-    @{ name = 'splitmidind'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_mid.hlsl', '--indirect'); desc = 'the same, dispatched indirectly' }
+    @{ name = 'splitmidind'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_mid.hlsl', '--indirect'); desc = 'the same, dispatched indirectly' },
+    # A wave op and groupshared memory inside the Proceed body (0.90.0): the
+    # loop de-rotated and stepped, its body in compute, a candidate a round.
+    @{ name = 'splitbody'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_body.hlsl'); desc = 'a wave op and a groupshared read in the Proceed body' },
+    @{ name = 'splitbodystack'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_body_sm66.hlsl', '--geom', '--stack'); desc = 'the same at 6.6, two layers a ray' },
+    @{ name = 'splitbodymixed'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_body_sm66.hlsl', '--mixed', '--contrib'); desc = 'the same on a mixed scene' },
+    @{ name = 'splitbodyind'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_body.hlsl', '--indirect'); desc = 'the same, dispatched indirectly' },
+    @{ name = 'splitbodystale'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_body.hlsl', '--rebuild', '--gpuinst'); desc = 'the same, its scene GPU-written and rebuilt' }
 )
 
 $failed = 0
@@ -774,7 +781,8 @@ foreach ($p in @('1', '2')) {
 # =6: a split in a loop gets no round after the first.
 foreach ($pf in @(@('3', 'gs_around'), @('3', 'gs_around_sm66'), @('4', 'gs_shapes'), @('4', 'gs_shapes_sm66'),
                   @('5', 'gs_past'), @('5', 'gs_past_sm66'), @('6', 'gs_loop'), @('6', 'gs_loop_sm66'),
-                  @('1', 'gs_loop'), @('2', 'gs_loop_sm66'), @('1', 'gs_mid'), @('2', 'gs_mid_sm66'))) {
+                  @('1', 'gs_loop'), @('2', 'gs_loop_sm66'), @('1', 'gs_mid'), @('2', 'gs_mid_sm66'),
+                  @('6', 'gs_body'), @('1', 'gs_body_sm66'))) {
     $p = $pf[0]; $f = $pf[1]
     $x = @('--cs', "phase5\cases\split\$f.hlsl")
     & .\raytest.exe warp rayquery alpha dp_sp_a.bin @x | Out-Null

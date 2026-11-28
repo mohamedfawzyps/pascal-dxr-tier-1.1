@@ -83,8 +83,10 @@ def _read(f, committed, h, res):
     """The search's own accessor for field f, as a line defining res."""
     if f in _SCALAR:
         ty, c, k = _SCALAR[f]
+        # The overload is named f32 for a float (0.90.0: the stepped text is
+        # now assembled as it is, in the split's query part).
         return '  %s = call %s @dx.op.rayQuery_StateScalar.%s(i32 %d, i32 %s)' % (
-            res, ty, ty, k if committed else c, h)
+            res, ty, 'f32' if ty == 'float' else ty, k if committed else c, h)
     if f[0] == 'b':
         op = rq.COMMITTED_BARY if committed else rq.CANDIDATE_BARY
         return '  %s = call float @dx.op.rayQuery_StateVector.f32(i32 %d, i32 %s, i8 %s)' % (
@@ -194,8 +196,90 @@ def step(text):
                 return text
             mod = Module(text)
             _check_boxes(mod.functions[0], q)
+            if getattr(e, 'derotate', False):
+                # A barrier, wave op or groupshared access in the body
+                # (0.90.0): one search, at a header of its own.
+                mod = Module(_derotate(text, q.handle))
             text = _step_query(mod, q.handle, n)
     return text
+
+
+def _derotate(text, h):
+    """The rotated Proceed loop (a guard Proceed() before it, one in its latch)
+    with ONE Proceed(), at a header of its own (0.90.0): the guard and the latch
+    both branch there, and two blocks after it go where each went, chosen by
+    whether the header was entered from the guard. A phi in a block either
+    went to takes its value through a phi at the header. Stepped, the loop
+    then makes one search a candidate, not two. Unchanged with no two such
+    sites."""
+    mod = Module(text)
+    fn = mod.functions[0]
+    sites = []
+    for b in fn.blocks:
+        for i in b.instrs:
+            if i.dxop == rq.PROCEED and _handle(i) == h:
+                t = b.terminator
+                m = re.match(r'^br i1 (%[\w.$-]+), label (%[\w.$-]+), label (%[\w.$-]+)', t.body if t else '')
+                if not m or m.group(1) != i.result or \
+                        sum(len(re.findall(re.escape(i.result) + r'(?![\w.$-])', j.body))
+                            for bb in fn.blocks for j in bb.instrs) != 1:
+                    return text
+                sites.append((b, i, m.group(2), m.group(3)))
+    if len(sites) != 2:
+        return text
+    dom = fn.dominators()
+    if sites[0][0].label not in dom[sites[1][0].label]:
+        sites.reverse()
+    (G, gi, tg, fg), (L, li, tl, fl) = sites
+    if G.label not in dom[L.label] or {tg, tl} & {fg, fl}:
+        return text
+    edits, n = {}, [0]
+    # The guard may be the entry block, which has no label to name in a phi.
+    gl = G.label if G.header_line else '%sp.pg'
+    edits[gi.index] = None
+    edits[li.index] = None
+    edits[G.terminator.index] = '  br label %sp.ph'
+    edits[L.terminator.index] = '  br label %sp.ph'
+    merged = []
+    for x in sorted({tg, tl, fg, fl}):
+        disp = '%sp.pt' if x in (tg, tl) else '%sp.pn'
+        gx = x == (tg if disp == '%sp.pt' else fg)
+        lx = x == (tl if disp == '%sp.pt' else fl)
+        for i in fn.block(x).instrs:
+            if not i.is_phi:
+                continue
+            vg = [v.strip() for v, p in i.phi_incoming if p == gl]
+            vl = [v.strip() for v, p in i.phi_incoming if p == L.label]
+            if not vg and not vl:
+                continue
+            ty = re.match(r'^phi (\S+) ', i.body).group(1)
+            name = '%%sp.m%d' % n[0]
+            n[0] += 1
+            merged.append('  %s = phi %s [ %s, %s ], [ %s, %s ]'
+                          % (name, ty, vg[0] if vg and gx else 'undef', gl,
+                             vl[0] if vl and lx else 'undef', L.label))
+            keep = [(v.strip(), p) for v, p in i.phi_incoming if p not in (gl, L.label)]
+            keep.append((name, disp))
+            edits[i.index] = '%s %s' % (i.line[:i.line.index('[')].rstrip(),
+                                        ', '.join('[ %s, %s ]' % kv for kv in keep))
+    call = gi.line.replace(gi.result + ' =', '%sp.pr =', 1)
+    blocks = ['', 'sp.ph:', '  %%sp.pf = phi i1 [ true, %s ], [ false, %s ]' % (gl, L.label)] + merged + [
+        call, '  br i1 %sp.pr, label %sp.pt, label %sp.pn', '',
+        'sp.pt:', '  br label %s' % tg if tg == tl else '  br i1 %%sp.pf, label %s, label %s' % (tg, tl), '',
+        'sp.pn:', '  br label %s' % fg if fg == fl else '  br i1 %%sp.pf, label %s, label %s' % (fg, fl)]
+    at = L.terminator.index
+    out = []
+    for k, line in enumerate(mod.lines):
+        if k in edits:
+            if edits[k] is not None:
+                out.append(edits[k])
+        else:
+            out.append(line)
+        if k == fn.index and not G.header_line:
+            out.append('sp.pg:')
+        if k == at:
+            out += blocks
+    return '\n'.join(out)
 
 
 def _step_query(mod, h, k):

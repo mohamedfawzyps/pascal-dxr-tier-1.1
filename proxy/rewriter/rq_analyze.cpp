@@ -1087,7 +1087,13 @@ std::string Classify(Query& q) {
 AnalyzeResult Analyze(const llm::Module& m) {
     AnalyzeResult r;
     const std::string modErr = RejectModule(m);
-    if (!modErr.empty()) { r.error = modErr; return r; }
+    // Groupshared memory is refused after the queries are built (0.90.0), so
+    // a Proceed body that touches it is stepped first (see below).
+    std::string deferred;
+    if (!modErr.empty()) {
+        if (modErr.find("groupshared") == std::string::npos) { r.error = modErr; return r; }
+        deferred = modErr;
+    }
 
     std::vector<const llm::Function*> cands;
     for (const auto& f : m.functions)
@@ -1158,6 +1164,35 @@ AnalyzeResult Analyze(const llm::Module& m) {
             qs.push_back(q);
         }
     }
+    // A barrier, wave op or groupshared access inside a Proceed body (0.90.0):
+    // an any-hit's lanes are the driver's packing, not the compute wave's, so
+    // the body cannot become one. The query is stepped (nest_step.cpp), its
+    // loop de-rotated first so one search serves every Proceed(), and the body
+    // then runs where the shader does: in compute, one candidate a round, once
+    // the split takes it (0.88.0's loop).
+    {
+        static const std::regex kWaveOp(R"(dx\.op\.(wave|quad))");
+        for (const auto& q : qs) {
+            if (!q.hasLoop) continue;
+            for (const auto& label : q.loop.body) {
+                const llm::Block* blk = fn.FindBlock(label);
+                if (!blk) continue;
+                for (const auto& i : blk->instrs) {
+                    if (i.DxOp() == 80 || (!i.callee.empty() && std::regex_search(i.callee, kWaveOp)) ||
+                        i.body.find("addrspace(3)") != std::string::npos) {
+                        r.error = "the Proceed loop of " + q.handle + " holds " +
+                                  (i.result.empty() ? i.body.substr(0, 40) : i.result) +
+                                  ", which an any-hit shader cannot run as the compute shader does";
+                        r.nested = true;
+                        r.derotate = true;
+                        r.outer = q;
+                        return r;
+                    }
+                }
+            }
+        }
+    }
+    if (!deferred.empty()) { r.error = deferred; return r; }
     // Before the per-query checks, so a query nested in another's loop is
     // refused for THAT, not for whatever it happens to read there.
     if (qs.size() > 1) {

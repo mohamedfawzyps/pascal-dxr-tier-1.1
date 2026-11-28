@@ -242,6 +242,9 @@ struct AnalyzeResult {
     // outer query, which nest_step.cpp steps.
     bool nested = false;
     Query outer;
+    // ...and stepped with its loop de-rotated first: a barrier, wave op or
+    // groupshared access in its Proceed body (0.90.0).
+    bool derotate = false;
 };
 
 // The loop-body blocks a candidate of `kind` reaches (0 a triangle, 1 a

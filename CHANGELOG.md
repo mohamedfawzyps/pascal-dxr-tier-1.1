@@ -24,6 +24,51 @@ not.
 
 ---
 
+## 0.90.0
+
+**Plan step 5 f done: a barrier, wave op or groupshared access INSIDE the
+Proceed body.** An any-hit's lanes are the driver's packing, not the compute
+wave's (0.89.0), so the body cannot become one; until now such a query was
+refused and drew nothing.
+
+- **Stepped, its loop de-rotated, its body in compute.** The analysis now
+  flags such a query the way it flags a query nested in another's loop, and
+  the stepping pre-pass (0.79.0) takes it, de-rotating its loop first
+  (`_derotate` / `Derotate`): the guard and the latch both branch to a new
+  header holding the one `Proceed()`, two blocks after it go where each
+  went (chosen by a first-time flag), and every phi of those blocks takes its
+  value through a phi at the header. Stepped, each `Proceed()` is one search
+  for the next candidate, front to back (a legal order), at that header. The
+  split then has a query in a loop (0.88.0): the search in Q, the body in B,
+  one candidate a round, so in a round the lanes in the body are exactly the
+  threads with that many candidates, as in the original.
+- **What the split needed for it.** An allocation with nothing of its query
+  after it in its block (a search, allocated in the entry) moves down to its
+  trace. A loop wholly inside a query's region (the search searching again
+  behind an opaque hit) starts the region at its header, the whole loop in
+  Q. The tightening is tried before every region refusal, not only the
+  barrier one. **In a loop every part that uses a local array copies it in
+  and out every round:** the stepped search's last candidate is written by
+  one round's Q and read by the next round's, and the first build went round
+  forever (65536 rounds, cut off by name) because only arrays a later part
+  of the same round read were copied out.
+- **Found doing it:** the stepping pass called `rayQuery_StateScalar.float`
+  where the module declares `.f32`. Unseen since 0.79.0 because the lowering
+  always rewrote those calls before anything assembled the stepped text; the
+  split's Q is the first place it is assembled as it is. The groupshared
+  refusal of the analysis is now raised after the queries are built, so a
+  Proceed body touching groupshared memory is stepped first. Both rewriters,
+  byte-identical; the CLIs' `split` folds first, as the proxy does.
+- **Tests.** `gs_body` (a wave op and a groupshared read in the Proceed body,
+  the body testing the candidate's type; groupshared and barriers around the
+  query), at 6.5 and 6.6. Dispatch suite: `splitbody`, `splitbodystack` (two
+  layers a ray: several rounds), `splitbodymixed`, `splitbodyind`,
+  `splitbodystale`, all match WARP; poisons 6 and 1 diverge on it.
+  Rewriter checks 127 of 127 (the 0.79.0 nested cases included, after the
+  overload rename); dispatch suite 189 of 189 plus every gate.
+- Escher: all 845 dumped Unreal shader inputs lower byte-identically to
+  0.89.0.
+
 ## 0.89.0
 
 **Plan step 5 f, first half: a barrier, wave op or groupshared access

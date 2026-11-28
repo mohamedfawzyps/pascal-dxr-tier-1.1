@@ -469,7 +469,15 @@ def _imm(arg):
 
 def analyze(module, fn_name=None):
     """Return the single Query in the module, or raise Unsupported."""
-    _reject_module(module)
+    # Groupshared memory is refused after the queries are built (0.90.0), so a
+    # Proceed body that touches it is stepped first (see below).
+    deferred = None
+    try:
+        _reject_module(module)
+    except Unsupported as e:
+        if 'groupshared' not in str(e):
+            raise
+        deferred = e
 
     fn = module.function(fn_name) if fn_name else None
     if fn is None:
@@ -507,6 +515,27 @@ def analyze(module, fn_name=None):
                 _merge_traces(fn, q, owner)
             _mark_procedural_effects(module, fn, q)
             queries.append(q)
+    # A barrier, wave op or groupshared access inside a Proceed body (0.90.0):
+    # an any-hit's lanes are the driver's packing, not the compute wave's, so
+    # the body cannot become one. The query is stepped (nest.py), its loop
+    # de-rotated first so one search serves every Proceed(), and the body then
+    # runs where the shader does: in compute, one candidate a round, once the
+    # split takes it (0.88.0's loop).
+    for q in queries:
+        if not q.loop:
+            continue
+        for label in sorted(q.loop[2]):
+            blk = fn.block(label)
+            for i in (blk.instrs if blk else []):
+                if i.dxop == 80 or (i.callee and re.search(r'dx\.op\.(wave|quad)', i.callee)) or \
+                        'addrspace(3)' in i.body:
+                    e = Unsupported('the Proceed loop of %s holds %s, which an any-hit shader cannot run as '
+                                    'the compute shader does' % (q.handle, i.result or i.body[:40]))
+                    e.nested = q
+                    e.derotate = True
+                    raise e
+    if deferred is not None:
+        raise deferred
     # Before the per-query checks, so a query nested in another's loop is
     # refused for THAT, not for whatever it happens to read there.
     if len(queries) > 1:

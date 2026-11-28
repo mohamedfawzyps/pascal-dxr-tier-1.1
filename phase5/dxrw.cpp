@@ -156,7 +156,14 @@ int main(int argc, char** argv) {
         // wave ops, split at its query (0.84.0): <in.ll> <a.ll> <q.ll> <b.ll>.
         std::string raw;
         if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
-        auto s = rq::SplitAtQuery(llm::Normalize(raw));
+        // Folded first, as the proxy does: the NVAPI fold and the stepping of
+        // a query whose Proceed body the split must run in compute (0.90.0).
+        std::string folded, why;
+        if (!rq::FoldNvapi(llm::Normalize(raw), &folded, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        auto s = rq::SplitAtQuery(folded);
         if (!s.ok) { std::fprintf(stderr, "REFUSED: %s\n", s.error.c_str()); return 2; }
         if (!WriteAll(argv[3], s.a) || !WriteAll(argv[4], s.q) || !WriteAll(argv[5], s.b)) {
             std::printf("cannot write the parts\n");

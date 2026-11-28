@@ -258,11 +258,10 @@ shader by hand, check against WARP.
   phis at the header.
 - f. A barrier or wave op inside the query region. First half DONE 0.89.0:
   between the query's ops, outside its Proceed body, the trace moved down
-  and the committed reads up (`_tighten`). Next, the second half: inside
-  the Proceed body. An any-hit's lanes are not the compute wave's, so the
-  route is the 0.79.0 stepping with the body in compute, one step a round;
-  a rotated loop steps into two searches, so the split must take several
-  regions.
+  and the committed reads up (`_tighten`). Second half DONE 0.90.0: inside
+  the Proceed body, the query stepped with its loop de-rotated first (one
+  search at a header of its own), the body in compute one candidate a
+  round through 0.88.0's loop split. STEP 5 DONE.
 
 ### 6. Spec item 3, pixel, vertex, mesh, amplification (4 or more versions)
 

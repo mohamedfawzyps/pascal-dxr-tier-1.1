@@ -165,6 +165,15 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.90.0: PLAN STEP 5 DONE; A WAVE OP OR BARRIER INSIDE THE PROCEED BODY.**
+The query is stepped with its loop de-rotated first (one `Proceed()` at a
+header of its own), and the split runs the body in compute, one candidate a
+round. **In a loop every part copies the local arrays it uses in and out
+every round:** the first build went round forever because the stepped
+search's last key, written by one round's Q and read by the next, was never
+copied out. 5 dispatch cases match, poisons diverge. NEXT: plan step 6
+(RayQuery in pixel, vertex, mesh, amplification shaders).
+
 **0.89.0: PLAN STEP 5 f, FIRST HALF: A BARRIER OR WAVE OP BETWEEN THE
 QUERY'S OPS.** When the region would hold one, the trace moves down to its
 next op and the committed reads up to where the search ends, that block

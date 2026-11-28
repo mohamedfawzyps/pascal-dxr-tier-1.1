@@ -874,7 +874,8 @@ def main():
     for f in ('gs_orig', 'gs_orig_sm66', 'gs_save', 'gs_save_sm66', 'gs_around', 'gs_around_sm66',
               'gs_shapes', 'gs_shapes_sm66', 'gs_past', 'gs_past_sm66',   # 0.87.0: a path past P
               'gs_loop', 'gs_loop_sm66',   # 0.88.0: the query in a loop
-              'gs_mid', 'gs_mid_sm66'):    # 0.89.0: a barrier and a wave op between the query's ops
+              'gs_mid', 'gs_mid_sm66',     # 0.89.0: a barrier and a wave op between the query's ops
+              'gs_body', 'gs_body_sm66'):  # 0.90.0: a wave op in the Proceed body, stepped
         path = os.path.join('phase5', 'cases', 'split', f + '.ll')
         if not os.path.isfile(path):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
