@@ -357,6 +357,10 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   outputs deferred to the node and written by a last pass, part F, on the
   application's state, so the output merger sees them in primitive order.
   Next: an output before the query.
+- b. An output before the query DONE 0.96.0: A's outputs to node words, B
+  writing them first thing (F in a loop). DXC never emits the shape (it
+  merges returns into one exit after the query), so the cases are DXIL made
+  by hand. Next: the stream form `CreatePipelineState`.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

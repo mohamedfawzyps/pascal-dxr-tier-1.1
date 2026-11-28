@@ -24,6 +24,32 @@ not.
 
 ---
 
+## 0.96.0
+
+**Plan step 6 b, fifth part: a RayQuery pixel shader writing an output
+before its query is drawn.** Refused by name since 0.91.0.
+
+- **Part A's outputs wait in the node.** Each `storeOutput` A makes goes to
+  a word of its node, as B's do in a loop (0.95.0). Without a loop, part B
+  writes them first thing, its own writes after them, so a component both
+  write ends as B left it, as in the shader; with the query in a loop, part
+  F writes them with B's. Both rewriters, byte-identical.
+- **DXC never emits it:** it merges every return into one exit block after
+  the query (`ps_early`, a return before the query: the 0.87.0 path-around
+  shape, every output in part B; also at `-Od`, and behind `[branch]` with
+  writes). DXIL allows it, so the cases are made by hand from DXC's output,
+  in `phase6/cases/hand` (assembled and signed by the suite; `pstest --ps`
+  now takes a `.dxil` container on both WARP and the shim):
+  `hand/ps_out.ll` (`ps_base` with the target's fourth component written
+  before the query and not after it, the third before it and again after)
+  and `hand/ps_loop_out.ll` (`ps_loop` with an output before the loop).
+- **Tests.** Both hand cases match WARP, the first also as an indirect draw
+  of instanced commands; the third component matching proves the order.
+  `DXR_TIER11_SPLITPOISON=13` (B does not write A's outputs) diverges;
+  `ps_early` matches with its poisons. Rewriter checks 144 of 144: the
+  0.91.0 check that refused an output before the query is gone, the hand
+  cases split instead.
+
 ## 0.95.0
 
 **Plan step 6 b, fourth part: a RayQuery pixel shader with its query in a

@@ -165,6 +165,13 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.96.0: PLAN STEP 6 b, AN OUTPUT BEFORE A PIXEL SHADER'S QUERY.** Part A's
+`storeOutput`s go to node words; part B writes them first thing (its own
+after), part F in a loop. **DXC never emits this shape**: it merges every
+return into one exit after the query, so the tests are DXIL made by hand
+(`phase6/cases/hand`, `pstest --ps` takes a `.dxil`). Both match WARP,
+poison 13 diverges. NEXT: step 6 b, the stream form `CreatePipelineState`.
+
 **0.95.0: PLAN STEP 6 b, A QUERY IN A LOOP OF A RAYQUERY PIXEL SHADER.**
 Rounds of A, Q and B over the draw at submit, as 0.88.0 does over a
 dispatch, a later round's A finding its node by key. **Outputs from rounds

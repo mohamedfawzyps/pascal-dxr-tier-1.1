@@ -928,7 +928,7 @@ def main():
                                 'a groupshared variable of a shape the split does not save'))
     # 0.91.0: a RayQuery pixel shader, split across its draw.
     for f in ('ps_base', 'ps_noprim', 'ps_around', 'ps_base_sm66', 'ps_around_sm66', 'ps_inst', 'ps_draw',
-              'ps_deriv', 'ps_deriv_sm66', 'ps_loop', 'ps_loop_sm66'):
+              'ps_deriv', 'ps_deriv_sm66', 'ps_loop', 'ps_loop_sm66', 'ps_early', 'hand/ps_out', 'hand/ps_loop_out'):
         path = os.path.join('phase6', 'cases', f + '.ll')
         if not os.path.isfile(path):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
@@ -948,13 +948,8 @@ def main():
             continue
         ok.append(instvs_checks(f, path, 3))
     # ps_deriv was refused from 0.91.0 to 0.93.0; helper nodes (0.94.0) take it.
-    base = os.path.join('phase6', 'cases', 'ps_base.ll')
-    if os.path.isfile(base):
-        t = load(base)
-        ok.append(split_refuses('split, an output before the query', t.replace(
-            '  %v1 = call %dx.types.Handle', '  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, '
-            'float 0.000000e+00)  ; StoreOutput(outputSigId,rowIndex,colIndex,value)\n  %v1 = call %dx.types.Handle', 1),
-                                'a pixel shader writing an output before its query'))
+    # An output before the query was refused from 0.91.0 to 0.95.0; 0.96.0
+    # takes it (hand/ps_out, hand/ps_loop_out above).
     shapes = os.path.join('phase5', 'cases', 'split', 'gs_shapes.ll')
     if os.path.isfile(shapes):
         t = load(shapes)

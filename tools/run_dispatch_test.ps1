@@ -1196,12 +1196,30 @@ else {
            d = 'the query in a loop of a varying trip count, a discard after it' },
         @{ n = 'ps_loop_sm66';   x = @(); p = @('6', '7'); m = @{}; d = 'the same at Shader Model 6.6' },
         @{ n = 'ps_loop';        x = @('--count', '--inst', '3'); p = @('6', '7', '10', '11'); m = @{};
-           d = 'an indirect draw of instanced commands, a count buffer' })
+           d = 'an indirect draw of instanced commands, a count buffer' },
+        # 0.96.0: outputs written before the query, by hand (DXC merges every
+        # return into one exit after the query, as ps_early shows); =13 has B
+        # not write them.
+        @{ n = 'ps_early';       x = @(); p = @('7', '8'); m = @{ '13' = 'DXC wrote no output before the query' };
+           d = 'a return before the query, merged by DXC into the exit after it' },
+        @{ n = 'hand\ps_out';    f = 'phase6\cases\hand\ps_out.dxil'; x = @(); p = @('7', '8', '13'); m = @{};
+           d = 'by hand: one component written before the query only, one before and after it' },
+        @{ n = 'hand\ps_out';    f = 'phase6\cases\hand\ps_out.dxil'; x = @('--indirect', '--inst', '3');
+           p = @('7', '13'); m = @{}; d = 'the same, an indirect draw of instanced commands' },
+        @{ n = 'hand\ps_loop_out'; f = 'phase6\cases\hand\ps_loop_out.dxil'; x = @(); p = @('6', '7'); m = @{};
+           d = 'by hand: an output before a query in a loop, part F writing it' })
+    # 0.96.0: modules made by hand (phase6\cases\hand), DXIL DXC does not emit,
+    # assembled and signed here; pstest takes the container on both sides.
+    foreach ($h in Get-ChildItem phase6\cases\hand\*.ll) {
+        $said = & .\phase5out\dxilrt.exe asm $h.FullName ($h.FullName -replace '\.ll$', '.dxil') 2>&1 | Out-String
+        if ($said -notmatch 'validated and signed ok') { Write-Host "  FAIL: $($h.Name) does not assemble"; $failed++ }
+    }
     $k = 0
     foreach ($c in $psCases) {
         $k++
         $a = "ps_${k}_a.bin"; $b = "ps_${k}_b.bin"
-        $args6 = @('--ps', "phase6\cases\$($c.n).hlsl") + $c.x
+        $file = if ($c.f) { $c.f } else { "phase6\cases\$($c.n).hlsl" }
+        $args6 = @('--ps', $file) + $c.x
         & .\pstest.exe warp $a @args6 | Out-Null
         & .\pstest.exe hw $b @args6 | Out-Null
         $diff = & .\pstest.exe diff $a $b 2>&1

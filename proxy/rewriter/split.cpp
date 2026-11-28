@@ -1137,10 +1137,6 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     static const std::regex kWave(R"(dx\.op\.(wave|quad))");
     for (const auto& b : fn.blocks)
         for (const auto& i : b.instrs) {
-            if (ps && where[&i] == 'A' && i.DxOp() == 5) {
-                res.error = "a pixel shader writing an output before its query";
-                return res;
-            }
             if (where[&i] != 'Q') continue;
             if (ps && PsOnly(i.DxOp())) {
                 res.error = "a pixel shader op inside the query region, which runs in compute (dx.op " +
@@ -1442,19 +1438,28 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     unsigned wDone = 0, wDisc = 0;
     static const std::regex kStoreOut(
         R"RX(@dx\.op\.storeOutput\.(\w+)\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) ([^)]+)\))RX");
-    if (ps && !loopH.empty()) {
-        if (helpers) {
+    // An output A writes, before the query (0.96.0), waits in the node too: B
+    // writes it first thing (its own writes after it, as in the shader), or
+    // with the query in a loop part F does.
+    bool aOut = false;
+    if (ps)
+        for (const auto& b : fn.blocks)
+            for (const auto& i : b.instrs)
+                if (where[&i] == 'A' && i.DxOp() == 5) aOut = true;
+    if (ps && (!loopH.empty() || aOut)) {
+        if (helpers && !loopH.empty()) {
             res.error = "a pixel shader with its query in a loop taking a derivative after it of a value carried "
                         "across it";
             return res;
         }
-        wDone = K; wDisc = K + 1;
-        K += 2;
+        if (!loopH.empty()) {
+            wDone = K; wDisc = K + 1;
+            K += 2;
+        }
         static const std::regex kSo(R"RX(@dx\.op\.storeOutput\.(\w+)\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) )RX");
         for (const auto& b : fn.blocks) {
-            if (!Bpart.count(b.label)) continue;
             for (const auto& i : b.instrs) {
-                if (i.DxOp() != 5) continue;
+                if (i.DxOp() != 5 || !(where[&i] == 'A' || (!loopH.empty() && Bpart.count(b.label)))) continue;
                 std::smatch m;
                 if (!std::regex_search(i.body, m, kSo)) {
                     res.error = "a pixel shader writing an output at a row computed at run time, with its query in "
@@ -2011,6 +2016,21 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         return h;
     };
 
+    // A line of part A (split.py's a_line): an output it writes (0.96.0) goes
+    // to its word in the node, B or F writing it later.
+    auto aLine = [&](std::vector<std::string>& o, const std::string& line) {
+        std::smatch m;
+        if (aOut && std::regex_search(line, m, kStoreOut)) {
+            std::string v = m[6].str();
+            while (!v.empty() && v.back() == ' ') v.pop_back();
+            while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+            const auto ws = toWords(o, v, m[5].str());
+            rawStore(o, addr(o, outw[std::make_tuple(std::stoi(m[2].str()), std::stoi(m[3].str()),
+                                                     std::stoi(m[4].str()))]), ws[0]);
+            return;
+        }
+        o.push_back(line);
+    };
     // --- A ---
     const unsigned rc0 = 3 + (unsigned)past.size();   // the first resume code
     auto trim = [](std::string v) {
@@ -2158,7 +2178,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                     rawStore(o, "%sp.tb", "0");
                     line = "  br label %sp.ajoin";
                 }
-                o.push_back(inloop ? ren(line) : line);
+                aLine(o, inloop ? ren(line) : line);
             }
             if (&b == S) {
                 std::vector<std::string> tail = { "  br label %sp.atail", "", "sp.atail:" };
@@ -2214,7 +2234,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                 rawStore(A, "%sp.tb", "0");
             }
             if (&b == S) {
-                for (size_t k = 0; k < b.instrs.size() && k < cut1; ++k) A.push_back(b.instrs[k].line);
+                for (size_t k = 0; k < b.instrs.size() && k < cut1; ++k) aLine(A, b.instrs[k].line);
                 A.push_back("  br label %sp.atail");
                 A.push_back("");
                 A.push_back("sp.atail:");
@@ -2235,7 +2255,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                 }
                 A.push_back("  ret void");
             } else {
-                for (const auto& i : b.instrs) A.push_back(retarget(i.line, b));
+                for (const auto& i : b.instrs) aLine(A, retarget(i.line, b));
             }
             A.push_back("");
             if (isAround(b.label) && !leaveBlock(b, A)) return res;
@@ -2403,6 +2423,18 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     loadAll(Bt, 'B');
     localCopy(Bt, false, "sp.bgo", carry['B']);
     rebuilt(Bt, 'B');
+    // What A output (0.96.0), first thing: B's own writes come after, as in
+    // the shader. DXR_TIER11_SPLITPOISON=13, for the suite: not written.
+    if (aOut && loopH.empty() && !(pz && std::atoi(pz) == 13))
+        for (const auto& c : outs) {
+            const std::string w = fresh("w");
+            rawLoad(Bt, addr(Bt, outw[std::make_tuple(c.sid, c.row, c.col)]), w);
+            const std::string v = fresh("v");
+            fromWords(Bt, v, c.ty, { w });
+            Bt.push_back("  call void @dx.op.storeOutput." + c.ov + "(i32 5, i32 " + std::to_string(c.sid) + ", i32 " +
+                         std::to_string(c.row) + ", i8 " + std::to_string(c.col) + ", " + c.ty + " " + v +
+                         ")  ; StoreOutput(outputSigId,rowIndex,colIndex,value)");
+        }
     if (!past.empty()) {
         std::string sw = "  switch i32 %sp.al, label %" + P.substr(1) + " [ ";
         for (size_t k = 0; k < past.size(); ++k)

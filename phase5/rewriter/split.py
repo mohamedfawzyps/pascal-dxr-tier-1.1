@@ -616,8 +616,6 @@ def split(text, tightened=False, vsrows=0):
                 home[i.result] = b.label
     for b in fn.blocks:
         for k, i in enumerate(b.instrs):
-            if ps and where[id(i)] == 'A' and i.dxop == 5:
-                raise Unsupported('a pixel shader writing an output before its query')
             if where[id(i)] != 'Q':
                 continue
             if ps and i.dxop in _PS_ONLY:
@@ -851,19 +849,22 @@ def split(text, tightened=False, vsrows=0):
     # merger out of its primitive's order, so what B outputs waits in the node
     # for part F, the draw as the application made it: a word saying B
     # finished, one saying it discarded, then each output component it writes.
+    # An output A writes, before the query (0.96.0), waits in the node too:
+    # B writes it first thing (its own writes after it, as in the shader), or
+    # with the query in a loop part F does.
     outw, outs = {}, []
     w_done = w_disc = None
-    if ps and loop_h:
-        if helpers:
+    a_out = ps and any(where[id(i)] == 'A' and i.dxop == 5 for b in fn.blocks for i in b.instrs)
+    if ps and (loop_h or a_out):
+        if helpers and loop_h:
             raise Unsupported('a pixel shader with its query in a loop taking a derivative after it of a value '
                               'carried across it')
-        w_done, w_disc = K, K + 1
-        K += 2
+        if loop_h:
+            w_done, w_disc = K, K + 1
+            K += 2
         for b in fn.blocks:
-            if b.label not in Bpart:
-                continue
             for i in b.instrs:
-                if i.dxop != 5:
+                if i.dxop != 5 or not (where[id(i)] == 'A' or (loop_h and b.label in Bpart)):
                     continue
                 m = re.search(r'@dx\.op\.storeOutput\.(\w+)\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) ', i.body)
                 if not m:
@@ -1391,6 +1392,18 @@ def split(text, tightened=False, vsrows=0):
         k = A.index('@SPHELPERS@')
         return A[:k] + o + A[k + 1:]
 
+    def a_line(o, line):
+        """A line of part A: an output it writes (0.96.0) goes to its word in
+        the node, B or F writing it later."""
+        if a_out:
+            m = re.search(r'@dx\.op\.storeOutput\.\w+\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) ([^)]+)\)',
+                          line)
+            if m:
+                ws = to_words(o, m.group(5).strip(), m.group(4))
+                raw_store(o, addr(o, outw[(int(m.group(1)), int(m.group(2)), int(m.group(3)))]), ws[0])
+                return
+        o.append(line)
+
     # --- A ---
     rc0 = 3 + len(past)   # the first resume code
 
@@ -1478,7 +1491,7 @@ def split(text, tightened=False, vsrows=0):
                 if line.strip() == 'ret void':
                     raw_store(o, '%sp.tb', '0')
                     line = '  br label %sp.ajoin'
-                o.append(ren(line) if inloop else line)
+                a_line(o, ren(line) if inloop else line)
             if b is S:
                 tail = ['  br label %sp.atail', '', 'sp.atail:']
                 raw_store(tail, '%sp.tb', '1')
@@ -1530,7 +1543,8 @@ def split(text, tightened=False, vsrows=0):
                 prologue(A)
                 raw_store(A, '%sp.tb', '0')
             if b is S:
-                A += body_lines(b, lambda k, i: k < cut1)
+                for l in body_lines(b, lambda k, i: k < cut1):
+                    a_line(A, l)
                 A.append('  br label %sp.atail')
                 A += ['', 'sp.atail:']
                 collect('sp.atail')
@@ -1551,7 +1565,8 @@ def split(text, tightened=False, vsrows=0):
                     gs_copy(A, True, 'sp.ajoin')
                 A.append('  ret void')
             else:
-                A += [retarget(l, b) for l in body_lines(b, lambda k, i: True)]
+                for l in body_lines(b, lambda k, i: True):
+                    a_line(A, retarget(l, b))
             A.append('')
             if b.label in around:
                 A += leave_block(b)
@@ -1617,6 +1632,16 @@ def split(text, tightened=False, vsrows=0):
     load_all(Bt, 'B')
     local_copy(Bt, False, 'sp.bgo', carry['B'])
     rebuilt(Bt, 'B')
+    if a_out and not loop_h:
+        # What A output (0.96.0), first thing: B's own writes come after, as
+        # in the shader.
+        for sid, row, col, ov, ty in outs:
+            w = fresh('w')
+            raw_load(Bt, addr(Bt, outw[(sid, row, col)]), w)
+            v = fresh('v')
+            from_words(Bt, v, ty, [w])
+            Bt.append('  call void @dx.op.storeOutput.%s(i32 5, i32 %d, i32 %d, i8 %d, %s %s)  '
+                      '; StoreOutput(outputSigId,rowIndex,colIndex,value)' % (ov, sid, row, col, ty, v))
     if past:
         Bt.append('  switch i32 %%sp.al, label %%%s [ %s ]' % (
             P[1:], ' '.join('i32 %d, label %%sp.bgx%d' % (3 + k, k) for k in range(len(past)))))

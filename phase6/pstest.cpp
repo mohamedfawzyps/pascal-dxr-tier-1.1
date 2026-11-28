@@ -214,6 +214,14 @@ struct Dxc {
         if (!m) throw std::runtime_error("dxcompiler.dll");
         auto create = (DxcCreateInstanceProc)GetProcAddress(m, "DxcCreateInstance");
         HR(create(CLSID_DxcCompiler, IID_PPV_ARGS(&c)), "IDxcCompiler3");
+        HR(create(CLSID_DxcUtils, IID_PPV_ARGS(&u)), "IDxcUtils");
+    }
+    ComPtr<IDxcUtils> u;
+    // A container made by hand (0.96.0: phase6/cases/hand), signed already.
+    ComPtr<IDxcBlob> load(const std::string& bytes) {
+        ComPtr<IDxcBlobEncoding> b;
+        HR(u->CreateBlob(bytes.data(), (UINT32)bytes.size(), DXC_CP_ACP, &b), "CreateBlob");
+        return ComPtr<IDxcBlob>(b);
     }
     ComPtr<IDxcBlob> compile(const std::string& src, const wchar_t* target) {
         DxcBuffer buf{ src.data(), src.size(), DXC_CP_UTF8 };
@@ -495,7 +503,8 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
             std::fclose(fi);
             if (g_psFile.find("sm66") != std::string::npos) model = L"ps_6_6";
         }
-        auto ps = dxc.compile(src, model);
+        const bool dxil = g_psFile.size() > 5 && g_psFile.substr(g_psFile.size() - 5) == ".dxil";
+        auto ps = dxil ? dxc.load(src) : dxc.compile(src, model);
         auto p = pso(nullptr, ps.Get(), true, true);
         live.push_back(p);
         bindDraw(p.Get());
