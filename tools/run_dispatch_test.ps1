@@ -519,7 +519,12 @@ $cases = @(
     # local arrays carried into Q and B (Q writes one back).
     @{ name = 'splitshapes'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_shapes.hlsl'); desc = 'groupshared double and uint64_t, local float and uint64_t arrays' },
     @{ name = 'splitshapessm66'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_shapes_sm66.hlsl', '--geom', '--contrib'); desc = 'the same at 6.6 on four geometries' },
-    @{ name = 'splitshapesind'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_shapes.hlsl', '--indirect'); desc = 'the same, dispatched indirectly' }
+    @{ name = 'splitshapesind'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_shapes.hlsl', '--indirect'); desc = 'the same, dispatched indirectly' },
+    # A path around the query rejoining past P (0.87.0): the else of an if
+    # holding the query.
+    @{ name = 'splitpast'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_past.hlsl'); desc = 'an else-branch joining after the query rejoins, and a path around to P' },
+    @{ name = 'splitpastsm66'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_past_sm66.hlsl', '--mixed', '--contrib'); desc = 'the same at 6.6 on a mixed scene' },
+    @{ name = 'splitpastind'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_past.hlsl', '--indirect'); desc = 'the same, dispatched indirectly' }
 )
 
 $failed = 0
@@ -754,7 +759,9 @@ foreach ($p in @('1', '2')) {
 }
 # =3: a path around the query stores the alive flag 1, so Q runs for it.
 # =4: Q does not copy out the local arrays it may write.
-foreach ($pf in @(@('3', 'gs_around'), @('3', 'gs_around_sm66'), @('4', 'gs_shapes'), @('4', 'gs_shapes_sm66'))) {
+# =5: a path past P stores the alive flag 2, so B resumes it at P.
+foreach ($pf in @(@('3', 'gs_around'), @('3', 'gs_around_sm66'), @('4', 'gs_shapes'), @('4', 'gs_shapes_sm66'),
+                  @('5', 'gs_past'), @('5', 'gs_past_sm66'))) {
     $p = $pf[0]; $f = $pf[1]
     $x = @('--cs', "phase5\cases\split\$f.hlsl")
     & .\raytest.exe warp rayquery alpha dp_sp_a.bin @x | Out-Null

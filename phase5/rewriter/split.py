@@ -523,7 +523,12 @@ def split(text):
     # return) joins the query's path at sp.ajoin instead, so every thread of
     # the group takes A's barrier; it leaves the alive flag 0, so Q and B
     # return for it, as the original did.
+    # A path that joins past P (0.87.0), the else of an `if` holding the
+    # query: through a block of its own in A storing alive 3 + k, then B
+    # resumes it at that block, T, through a block standing in for the A
+    # block in T's phis.
     leave = set()
+    past = []   # (the A block, the B block it goes to)
     for b in fn.blocks:
         if b.label in R or b.label == P or b.label in Bpart:
             continue
@@ -532,16 +537,37 @@ def split(text):
                 continue
             if s == P or s in Bpart:
                 t = fn.block(s)
-                if len(t.instrs) != 1 or not t.instrs[0].body.startswith('ret void'):
-                    raise Unsupported('a path around the query that rejoins after where the query does')
-                leave.add(s)
+                if len(t.instrs) == 1 and t.instrs[0].body.startswith('ret void'):
+                    leave.add(s)
+                elif s != P and (b.label, s) not in past:
+                    past.append((b.label, s))
+                else:
+                    raise Unsupported('a path around the query that rejoins where it cannot resume')
 
     def retarget(line, b):
         for s in leave:
             line = re.sub(r'label %s(?![\w.$-])' % re.escape(s), 'label %sp.ajoin', line)
         if b.label in around:
             line = re.sub(r'label %s(?![\w.$-])' % re.escape(P), 'label %%sp.lv%d' % around.index(b.label), line)
+        for k, (x, t) in enumerate(past):
+            if x == b.label:
+                line = re.sub(r'label %s(?![\w.$-])' % re.escape(t), 'label %%sp.lx%d' % k, line)
         return line
+
+    def past_block(k):
+        """The edge k past P: alive 3 + k, and what B reads from A that this
+        edge reaches (a value it does not reach is not read on this path)."""
+        x = past[k][0]
+        o = ['sp.lx%d:' % k]
+        raw_store(o, '%sp.tb', '%d' % (3 + k))
+        for u in store['A']:
+            if u in loads['B'] and home[u] in dom[x]:
+                ws = to_words(o, u, _type_of(defs[u]))
+                for d, w in enumerate(ws):
+                    raw_store(o, addr(o, field[u] + d), w)
+        local_copy(o, True, 'sp.lx%d' % k, carry['B'])
+        o += ['  br label %sp.ajoin', '']
+        return o
 
     def leave_block(b):
         """The edge from `b` around the query to P: alive 2, what B reads
@@ -552,7 +578,7 @@ def split(text):
             if u not in loads['B']:
                 continue
             if home[u] not in dom[b.label]:
-                raise Unsupported('a value B reads does not reach the path around the query: %s' % u)
+                continue   # not read on this path: past it, past_block's edge
             ws = to_words(o, u, _type_of(defs[u]))
             for d, w in enumerate(ws):
                 raw_store(o, addr(o, field[u] + d), w)
@@ -586,6 +612,8 @@ def split(text):
             A += ['', 'sp.atail:']
             raw_store(A, '%sp.tb', '1')
             for u in store['A']:
+                if home[u] not in dom[S.label]:
+                    continue   # read only on a path past P (0.87.0)
                 ws = to_words(A, u, _type_of(defs[u]))
                 for d, w in enumerate(ws):
                     raw_store(A, addr(A, field[u] + d), w)
@@ -600,6 +628,9 @@ def split(text):
         A.append('')
         if b.label in around:
             A += leave_block(b)
+        for k, (x, _t) in enumerate(past):
+            if x == b.label:
+                A += past_block(k)
 
     # --- Q ---
     Q = ['sp.qentry:'] + [defs[u].line for u in carry['Q']]
@@ -652,13 +683,25 @@ def split(text):
     load_all(Bt, 'B')
     local_copy(Bt, False, 'sp.bgo', carry['B'])
     rebuilt(Bt, 'B')
-    Bt += ['  br label %%%s' % P[1:], '', Pb.header_line]
+    if past:
+        Bt.append('  switch i32 %%sp.al, label %%%s [ %s ]' % (
+            P[1:], ' '.join('i32 %d, label %%sp.bgx%d' % (3 + k, k) for k in range(len(past)))))
+        for k, (_x, t) in enumerate(past):
+            Bt += ['', 'sp.bgx%d:' % k, '  br label %s' % t]
+        Bt += ['', Pb.header_line]
+    else:
+        Bt += ['  br label %%%s' % P[1:], '', Pb.header_line]
     Bt += [i.line for i in Pb.instrs if not i.is_phi]
     Bt.append('')
     for b in fn.blocks:
         if b.label in Bpart and b.label != P:
             Bt.append(b.header_line)
-            Bt += body_lines(b, lambda k, i: True)
+            lines = body_lines(b, lambda k, i: True)
+            for k, (x, t) in enumerate(past):
+                if t == b.label:   # T's phis: the A block's edge comes from sp.bgxK now
+                    lines = [re.sub(r'(,\s*)%s(\s*\])' % re.escape(x), r'\g<1>%%sp.bgx%d\g<2>' % k, l)
+                             if l.lstrip().startswith('%') and ' = phi ' in l else l for l in lines]
+            Bt += lines
             Bt.append('')
 
     info = {'K': K, 'G': G, 'numthreads': nt, 'stored': len(store['A']) + len(store['Q']),

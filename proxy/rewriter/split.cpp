@@ -858,18 +858,26 @@ SplitResult SplitAtQuery(const std::string& text) {
     // return) joins the query's path at sp.ajoin instead, so every thread of
     // the group takes A's barrier; it leaves the alive flag 0, so Q and B
     // return for it, as the original did.
+    // A path that joins past P (0.87.0), the else of an `if` holding the
+    // query: through a block of its own in A storing alive 3 + k, then B
+    // resumes it at that block, T, through a block standing in for the A
+    // block in T's phis.
     std::set<std::string> leave;
+    std::vector<std::pair<std::string, std::string>> past;   // (the A block, the B block it goes to)
     for (const auto& b : fn.blocks) {
         if (R.count(b.label) || b.label == P || Bpart.count(b.label)) continue;
         for (const auto& s : b.Successors()) {
             if (s == P && isAround(b.label)) continue;
             if (s != P && !Bpart.count(s)) continue;
             const llm::Block* t = fn.FindBlock(s);
-            if (!t || t->instrs.size() != 1 || !StartsWith(t->instrs[0].body, "ret void")) {
-                res.error = "a path around the query that rejoins after where the query does";
+            if (t && t->instrs.size() == 1 && StartsWith(t->instrs[0].body, "ret void")) {
+                leave.insert(s);
+            } else if (s != P && std::find(past.begin(), past.end(), std::make_pair(b.label, s)) == past.end()) {
+                past.push_back({ b.label, s });
+            } else {
+                res.error = "a path around the query that rejoins where it cannot resume";
                 return res;
             }
-            leave.insert(s);
         }
     }
     auto relabel = [](std::string line, const std::string& from, const std::string& to) {
@@ -889,7 +897,25 @@ SplitResult SplitAtQuery(const std::string& text) {
     auto retarget = [&](std::string line, const llm::Block& b) {
         for (const auto& s : leave) line = relabel(line, s, "%sp.ajoin");
         if (isAround(b.label)) line = relabel(line, P, "%sp.lv" + std::to_string(aroundIndex(b.label)));
+        for (size_t k = 0; k < past.size(); ++k)
+            if (past[k].first == b.label) line = relabel(line, past[k].second, "%sp.lx" + std::to_string(k));
         return line;
+    };
+    // The edge k past P: alive 3 + k, and what B reads from A that this edge
+    // reaches (a value it does not reach is not read on this path).
+    auto pastBlock = [&](size_t k, std::vector<std::string>& o) {
+        const std::string& x = past[k].first;
+        o.push_back("sp.lx" + std::to_string(k) + ":");
+        rawStore(o, "%sp.tb", std::to_string(3 + k));
+        for (const auto& u : store['A']) {
+            if (std::find(loads['B'].begin(), loads['B'].end(), u) == loads['B'].end()) continue;
+            if (!dom[x].count(home[u])) continue;
+            auto ws = toWords(o, u, TypeOf(*defs[u]));
+            for (size_t d = 0; d < ws.size(); ++d) rawStore(o, addr(o, field[u] + (unsigned)d), ws[d]);
+        }
+        localCopy(o, true, "sp.lx" + std::to_string(k), carry['B']);
+        o.push_back("  br label %sp.ajoin");
+        o.push_back("");
     };
     // The edge from `b` around the query to P: alive 2, what B reads from A,
     // and P's phis as that edge gives them.
@@ -898,10 +924,7 @@ SplitResult SplitAtQuery(const std::string& text) {
         rawStore(o, "%sp.tb", "2");
         for (const auto& u : store['A']) {
             if (std::find(loads['B'].begin(), loads['B'].end(), u) == loads['B'].end()) continue;
-            if (!dom[b.label].count(home[u])) {
-                res.error = "a value B reads does not reach the path around the query: " + u;
-                return false;
-            }
+            if (!dom[b.label].count(home[u])) continue;   // not read on this path: past it, pastBlock's edge
             auto ws = toWords(o, u, TypeOf(*defs[u]));
             for (size_t d = 0; d < ws.size(); ++d) rawStore(o, addr(o, field[u] + (unsigned)d), ws[d]);
         }
@@ -951,6 +974,7 @@ SplitResult SplitAtQuery(const std::string& text) {
             A.push_back("sp.atail:");
             rawStore(A, "%sp.tb", "1");
             for (const auto& u : store['A']) {
+                if (!dom[S->label].count(home[u])) continue;   // read only on a path past P (0.87.0)
                 auto ws = toWords(A, u, TypeOf(*defs[u]));
                 for (size_t d = 0; d < ws.size(); ++d) rawStore(A, addr(A, field[u] + (unsigned)d), ws[d]);
             }
@@ -966,6 +990,8 @@ SplitResult SplitAtQuery(const std::string& text) {
         }
         A.push_back("");
         if (isAround(b.label) && !leaveBlock(b, A)) return res;
+        for (size_t k = 0; k < past.size(); ++k)
+            if (past[k].first == b.label) pastBlock(k, A);
     }
 
     // --- Q ---
@@ -1032,15 +1058,42 @@ SplitResult SplitAtQuery(const std::string& text) {
     loadAll(Bt, 'B');
     localCopy(Bt, false, "sp.bgo", carry['B']);
     rebuilt(Bt, 'B');
-    Bt.push_back("  br label %" + P.substr(1));
-    Bt.push_back("");
+    if (!past.empty()) {
+        std::string sw = "  switch i32 %sp.al, label %" + P.substr(1) + " [ ";
+        for (size_t k = 0; k < past.size(); ++k)
+            sw += (k ? " " : "") + std::string("i32 ") + std::to_string(3 + k) + ", label %sp.bgx" + std::to_string(k);
+        Bt.push_back(sw + " ]");
+        for (size_t k = 0; k < past.size(); ++k) {
+            Bt.push_back("");
+            Bt.push_back("sp.bgx" + std::to_string(k) + ":");
+            Bt.push_back("  br label " + past[k].second);
+        }
+        Bt.push_back("");
+    } else {
+        Bt.push_back("  br label %" + P.substr(1));
+        Bt.push_back("");
+    }
     Bt.push_back(header(*Pb));
     for (const auto& i : Pb->instrs) if (!i.isPhi) Bt.push_back(i.line);
     Bt.push_back("");
     for (const auto& b : fn.blocks)
         if (Bpart.count(b.label) && b.label != P) {
             Bt.push_back(header(b));
-            for (const auto& i : b.instrs) Bt.push_back(i.line);
+            for (const auto& i : b.instrs) {
+                std::string l = i.line;
+                // T's phis: the A block's edge comes from sp.bgxK now.
+                for (size_t k = 0; k < past.size(); ++k) {
+                    if (past[k].second != b.label) continue;
+                    size_t f = l.find_first_not_of(' ');
+                    if (f == std::string::npos || l[f] != '%' || l.find(" = phi ") == std::string::npos) continue;
+                    std::string x = past[k].first;
+                    std::string esc;
+                    for (char c : x) { if (std::strchr(".$\\^*+?()[]{}|", c)) esc += '\\'; esc += c; }
+                    const std::regex pat("(,\\s*)" + esc + "(\\s*\\])");
+                    l = std::regex_replace(l, pat, "$1%sp.bgx" + std::to_string(k) + "$2");
+                }
+                Bt.push_back(l);
+            }
             Bt.push_back("");
         }
 

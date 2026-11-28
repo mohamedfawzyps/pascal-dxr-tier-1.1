@@ -797,10 +797,13 @@ static std::shared_ptr<Dxr11RayQueryPso::SplitParts> MakeSplit(
     std::string partA = s.a;
     {
         // DXR_TIER11_SPLITPOISON=3, for the suite: a path around the query
-        // stores the alive flag 1, so Q runs the query for it too.
+        // stores the alive flag 1, so Q runs the query for it too. =5: a
+        // path past P stores 2, so B resumes it at P instead (0.87.0).
         char v[8] = {};
-        if (GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", v, sizeof(v)) && std::atoi(v) == 3) {
-            const std::string from = "i32 %sp.tb, i32 undef, i32 2,", to = "i32 %sp.tb, i32 undef, i32 1,";
+        const int p = GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", v, sizeof(v)) ? std::atoi(v) : 0;
+        if (p == 3 || p == 5) {
+            const std::string from = p == 3 ? "i32 %sp.tb, i32 undef, i32 2," : "i32 %sp.tb, i32 undef, i32 3,";
+            const std::string to = p == 3 ? "i32 %sp.tb, i32 undef, i32 1," : "i32 %sp.tb, i32 undef, i32 2,";
             for (size_t at = partA.find(from); at != std::string::npos; at = partA.find(from, at + to.size()))
                 partA.replace(at, from.size(), to);
         }

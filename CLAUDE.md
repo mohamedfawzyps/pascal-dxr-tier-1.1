@@ -165,6 +165,13 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.87.0: PLAN STEP 5 d, A PATH AROUND THE QUERY REJOINING PAST P.** The
+else of an `if` holding the query: the edge goes through a block of A
+storing alive 3 + k, and B switches on the flag, resuming at the join
+through a stand-in for the A block in its phis. A stores at its tail only
+what dominates the query block. 3 dispatch cases match, poison 5 diverges.
+NEXT: step 5 e (a query inside a loop, ops in the Proceed body).
+
 **0.86.0: PLAN STEP 5 c, OTHER SHAPES CROSS THE SPLIT.** DXC leaves
 groupshared and local arrays one-dimensional arrays of scalars (measured);
 every scalar element type is saved per group, and a local array (alloca) is

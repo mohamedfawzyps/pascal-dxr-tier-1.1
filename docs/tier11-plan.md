@@ -249,8 +249,11 @@ shader by hand, check against WARP.
   arrays one-dimensional arrays of scalars (measured,
   `split_shapes_ref.hlsl`); every scalar element type is saved, local
   arrays carried per thread (made again, filled, copied out by A and by Q).
-- d. Next: a path around the query joining past P, a query inside a loop,
-  a barrier or wave op inside the query region (the Proceed body).
+- d. A path around the query joining past P: DONE 0.87.0, through a block
+  of A storing alive 3 + k; B switches on the flag and resumes at that
+  block, through a stand-in for the A block in its phis.
+- e. Next: a query inside a loop, a barrier or wave op inside the query
+  region (the Proceed body).
 
 ### 6. Spec item 3, pixel, vertex, mesh, amplification (4 or more versions)
 

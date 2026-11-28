@@ -24,6 +24,34 @@ not.
 
 ---
 
+## 0.87.0
+
+**Plan step 5 d, first item: a path around the query that rejoins past
+where the query's control flow does** (P): the else-branch of an `if`
+holding the query, which until now was refused by name.
+
+- **Each such edge**, from a block X of part A to a block T of part B, goes
+  through a block of its own in A (`sp.lx<k>`) that stores the alive flag
+  3 + k and the values B reads that reach X, and copies out the local
+  arrays B reads. Part B loads its values once, then switches on the flag: 1
+  and 2 go to P, 3 + k to T through a block (`sp.bgx<k>`) that stands in
+  for X in T's phis, so a phi's value for that edge is the one A stored.
+- **What A stores at its tail is now only what reaches the query** (dominates
+  its block): a value read only past P is defined on the else-branch alone.
+  A value a leave block does not reach is not read on its path, so it is
+  skipped there instead of refused. Both rewriters, byte-identical.
+- **Tests.** `gs_past` (an inner `if` holding the query, whose false edge
+  joins at P, inside an outer `if` whose else-branch works in A and joins
+  past P; both divergent within a group, groupshared and barriers on both
+  sides), at 6.5 and 6.6. Dispatch suite: `splitpast`, `splitpastsm66`
+  (mixed scene), `splitpastind`, all match WARP;
+  `DXR_TIER11_SPLITPOISON=5` (the path past P stores alive 2, so B resumes
+  it at P) diverges on both and changes nothing where there is no such
+  path. Rewriter checks 121 of 121; dispatch suite 177 of 177 plus every
+  gate.
+- Escher: all 845 dumped Unreal shader inputs lower byte-identically to
+  0.86.0.
+
 ## 0.86.0
 
 **Plan step 5 c, first item: values of other shapes cross the split.**

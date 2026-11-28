@@ -872,7 +872,7 @@ def main():
     # 0.85.0: a path around the query that joins it at its exit.
     # 0.86.0: groupshared of other element types, local arrays carried.
     for f in ('gs_orig', 'gs_orig_sm66', 'gs_save', 'gs_save_sm66', 'gs_around', 'gs_around_sm66',
-              'gs_shapes', 'gs_shapes_sm66'):
+              'gs_shapes', 'gs_shapes_sm66', 'gs_past', 'gs_past_sm66'):   # 0.87.0: a path past P
         path = os.path.join('phase5', 'cases', 'split', f + '.ll')
         if not os.path.isfile(path):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
