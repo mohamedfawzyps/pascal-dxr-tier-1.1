@@ -165,6 +165,19 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.93.0: PLAN STEP 6 b, INDIRECT DRAWS OF A RAYQUERY PIXEL SHADER.** Pass 0
+is the application's `ExecuteIndirect` whole; passes 1 and 2 run its
+commands one by one, the command's index in the key (SV_PrimitiveID and
+SV_InstanceID start again every command); a count buffer is read by an
+`ExecuteIndirect` of the shim's own. **DRIVER FACT: a pixel shader that
+writes no UAV read a dword the shim changed between two draws STALE on the
+1070**, with transition and UAV barriers between, written by
+`WriteBufferImmediate` or by copy alike; by an atomic add of 0, right.
+**And 0.92.0 sized the node pool with a stale constant** (5-dword key, the
+rewriter writing 6), unseen inside the buffer's 64 KB rounding: a size two
+places compute must come from one. NEXT: step 6 b, a derivative of a
+carried value (helper nodes).
+
 **0.92.0: PLAN STEP 6 b, INSTANCED DRAWS OF A RAYQUERY PIXEL SHADER.** The
 shim rewrites the pipeline's vertex shader for its own passes to write its
 `SV_InstanceID` to a nointerpolation output `DXR_TIER11_INSTANCE` past its

@@ -130,7 +130,16 @@ struct Dxr11DrawPend {
     class Dxr11DrawPso* dp = nullptr;          // kept alive by `carrier`
     Microsoft::WRL::ComPtr<ID3D12PipelineState> carrier;
     Microsoft::WRL::ComPtr<ID3D12Resource> counter;
-    ~Dxr11DrawPend() {
+    // An indirect draw (0.93.0): pass 0 is the application's ExecuteIndirect
+    // whole; passes 1 and 2 run its commands one by one, each with its index
+    // in the pool header (dword 24), since SV_PrimitiveID and SV_InstanceID
+    // start again every command. `commands` is known at submit: maxCount, or
+    // what the count buffer let run (counter dword 8, captured in pass 0).
+    bool indirect = false;
+    Microsoft::WRL::ComPtr<ID3D12CommandSignature> sig;
+    Microsoft::WRL::ComPtr<ID3D12Resource> argBuf, countBuf;
+    UINT64 argOffset = 0, countOffset = 0;
+    UINT stride = 0, maxCount = 0, commands = 1;    ~Dxr11DrawPend() {
         gfx.ReleaseAll();
         for (auto* h : heaps) if (h) h->Release();
     }
@@ -432,6 +441,10 @@ private:
     void DispatchSplit(UINT x, UINT y, UINT z);
     // A draw with a RayQuery pixel shader's pipeline bound (0.91.0).
     void DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e);
+    // The same for an ExecuteIndirect of draws (0.93.0).
+    void DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset,
+                           ID3D12Resource* countBuf, UINT64 countOffset);
+    void DrawSplitCommon(std::shared_ptr<Dxr11DrawPend> pend);
     // After a capture borrowed the compute bindings: put them back.
     void RestoreComputeAfterCapture();
     // The scenes `sc` names, resolved through the bound compute root

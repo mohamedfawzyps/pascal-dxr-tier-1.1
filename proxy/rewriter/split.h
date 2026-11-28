@@ -24,6 +24,7 @@ struct SplitResult {
     bool loops = false;      // the query in a loop: A, Q, B repeat until no thread goes round (0.88.0)
     bool pixel = false;      // a pixel shader (0.91.0): A and B pixel shaders, Q a compute shader over the nodes
     int instRow = 0;         // the row the instance crosses from the vertex shader in (0.92.0)
+    unsigned nodeKey = 0;    // a pixel node's dwords before its fields: the key and the link (0.93.0)
 };
 
 // vsRows: for a pixel shader, the rows the vertex shader's outputs take

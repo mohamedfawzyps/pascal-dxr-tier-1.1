@@ -80,6 +80,7 @@ VO main(float4 p : POSITION, uint iid : SV_InstanceID) {
 }
 )";
 static UINT g_inst = 1;
+static bool g_indirect = false, g_count = false, g_indexed = false;   // 0.93.0
 
 // The ray of an invocation: through its pixel, offset by its primitive.
 #define RAY_CODE \
@@ -329,13 +330,59 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
 
     // Three triangles to draw (clip space, z the depth): far, nearer drawn
     // over it, behind both drawn last.
-    const float draw[3][3][4] = {
+    // A fourth, in front of all, only the command a count buffer holds back
+    // draws (--count, 0.93.0).
+    const float draw[4][3][4] = {
         { { -0.9f, -0.9f, 0.6f, 1 }, { -0.9f, 0.9f, 0.6f, 1 }, { 0.9f, -0.9f, 0.6f, 1 } },
         { { -0.5f, -0.6f, 0.3f, 1 }, { -0.2f, 0.7f, 0.3f, 1 }, { 0.8f, 0.1f, 0.3f, 1 } },
         { { -1.0f, 0.0f, 0.8f, 1 }, { 0.2f, 1.0f, 0.8f, 1 }, { 1.0f, -1.0f, 0.8f, 1 } },
+        { { -0.4f, -0.4f, 0.1f, 1 }, { 0.0f, 0.5f, 0.1f, 1 }, { 0.4f, -0.4f, 0.1f, 1 } },
     };
     auto vb = Upload(g, draw, sizeof(draw));
     D3D12_VERTEX_BUFFER_VIEW vbv{ vb->GetGPUVirtualAddress(), sizeof(draw), 16 };
+
+    // --indirect (0.93.0): the draw as an ExecuteIndirect of three commands,
+    // one triangle each, so every command's triangle is primitive 0; --count
+    // adds a fourth, the front triangle, which a count buffer of 3 holds
+    // back; --indexed draws indexed. All in default-heap buffers the GPU
+    // reads as arguments.
+    std::vector<ComPtr<ID3D12Resource>> held;
+    ComPtr<ID3D12CommandSignature> drawSig;
+    ComPtr<ID3D12Resource> argBuf, countBuf, ib;
+    D3D12_INDEX_BUFFER_VIEW ibv{};
+    UINT commands = 0;
+    if (g_indirect) {
+        commands = g_count ? 4 : 3;
+        D3D12_INDIRECT_ARGUMENT_DESC ad{};
+        ad.Type = g_indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        const UINT stride = g_indexed ? 20 : 16;
+        D3D12_COMMAND_SIGNATURE_DESC sd{ stride, 1, &ad, 0 };
+        HR(g.dev->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&drawSig)), "CreateCommandSignature");
+        std::vector<UINT> a;
+        for (UINT i = 0; i < commands; ++i) {
+            if (g_indexed) { a.push_back(3); a.push_back(g_inst); a.push_back(3 * i); a.push_back(0); a.push_back(0); }
+            else { a.push_back(3); a.push_back(g_inst); a.push_back(3 * i); a.push_back(0); }
+        }
+        auto put = [&](const void* data, size_t n, D3D12_RESOURCE_STATES st) {
+            auto up = Upload(g, data, n);
+            auto r = Buffer(g.dev.Get(), n, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+            g.list->CopyBufferRegion(r.Get(), 0, up.Get(), 0, n);
+            Barrier(g.list.Get(), r.Get(), D3D12_RESOURCE_STATE_COPY_DEST, st);
+            held.push_back(up);
+            return r;
+        };
+        argBuf = put(a.data(), a.size() * 4, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        if (g_count) {
+            const UINT c[4] = { 0, 3, 0, 0 };   // the count at offset 4
+            countBuf = put(c, sizeof(c), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        }
+        if (g_indexed) {
+            uint16_t idx[12];
+            for (int i = 0; i < 12; ++i) idx[i] = (uint16_t)i;
+            ib = put(idx, sizeof(idx), D3D12_RESOURCE_STATE_INDEX_BUFFER);
+            ibv = { ib->GetGPUVirtualAddress(), sizeof(idx), DXGI_FORMAT_R16_UINT };
+        }
+    }
 
     // Render target and depth.
     D3D12_HEAP_PROPERTIES hpd{}; hpd.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -428,7 +475,12 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         g.list->RSSetScissorRects(1, &sc);
         g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         g.list->IASetVertexBuffers(0, 1, &vbv);
-        g.list->DrawInstanced(9, g_inst, 0, 0);
+        if (g_indirect) {
+            if (g_indexed) g.list->IASetIndexBuffer(&ibv);
+            g.list->ExecuteIndirect(drawSig.Get(), commands, argBuf.Get(), 0, countBuf.Get(), countBuf ? 4 : 0);
+        } else {
+            g.list->DrawInstanced(9, g_inst, 0, 0);
+        }
     };
     std::vector<ComPtr<ID3D12PipelineState>> live;   // held until the list has run
     if (!split) {
@@ -527,6 +579,9 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--nokey") nokey = true;
             if (std::string(argv[i]) == "--ps" && i + 1 < argc) g_psFile = argv[++i];
             if (std::string(argv[i]) == "--inst" && i + 1 < argc) g_inst = (UINT)std::atoi(argv[++i]);
+            if (std::string(argv[i]) == "--indirect") g_indirect = true;
+            if (std::string(argv[i]) == "--count") g_indirect = g_count = true;
+            if (std::string(argv[i]) == "--indexed") g_indirect = g_indexed = true;
         }
         return Run(std::string(argv[1]) == "warp", argv[2], split, nokey);
     } catch (const std::exception& e) {

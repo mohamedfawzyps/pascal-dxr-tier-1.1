@@ -730,9 +730,14 @@ HRESULT STDMETHODCALLTYPE Dxr11Device::CreateCommandSignature(const D3D12_COMMAN
         // with a lowered RayQuery pipeline bound it has to be emulated. Tag it
         // so ExecuteIndirect knows its shape. See proxy/group_count.h.
         if (!m_tier11 && SUCCEEDED(hr) && ppvCommandSignature && *ppvCommandSignature &&
-            riid == __uuidof(ID3D12CommandSignature))
+            riid == __uuidof(ID3D12CommandSignature)) {
             groupcount::TagSignature(static_cast<ID3D12CommandSignature*>(*ppvCommandSignature),
                                      pDesc, pRootSignature);
+            // A draw signature too (0.93.0): an indirect draw of a split
+            // RayQuery pixel shader runs its commands one by one.
+            Dxr11DrawPso::TagSignature(static_cast<ID3D12CommandSignature*>(*ppvCommandSignature),
+                                       pDesc, pRootSignature);
+        }
         return hr;
     }
 

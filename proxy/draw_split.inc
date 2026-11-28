@@ -2,6 +2,8 @@
 // Included at the end of rq_pipeline.cpp, whose helpers it uses (the split's
 // assembly and root signature extension).
 
+#include "draw_count_cs.h"
+
 const GUID IID_Dxr11DrawPso =
     { 0x3d9a6f21, 0x7c4b, 0x4e85, { 0xb1, 0xd0, 0x5a, 0x2e, 0x8c, 0x47, 0xf9, 0x13 } };
 
@@ -41,6 +43,10 @@ Dxr11DrawPso::~Dxr11DrawPso() {
     for (auto& e : m_pool) e.first->Release();
     for (auto& e : m_counters) e.first->Release();
     for (auto& v : m_fills) for (auto* r : v) r->Release();
+    for (auto* r : m_countArgs) r->Release();
+    if (m_countSig) m_countSig->Release();
+    if (m_countPso) m_countPso->Release();
+    if (m_countRs) m_countRs->Release();
     if (pass1) pass1->Release();
     if (pass2) pass2->Release();
     if (qCarrier) qCarrier->Release();
@@ -114,6 +120,96 @@ ID3D12Resource* Dxr11DrawPso::Fill(ID3D12Device* dev, UINT64 bytes, bool ones) {
     return r;
 }
 
+// --- an indirect draw (0.93.0) ---
+
+// {8E41C2B7-5D06-4F93-A1E8-6B27D90C3F54}
+static const GUID kDrawSignatureTag =
+    { 0x8e41c2b7, 0x5d06, 0x4f93, { 0xa1, 0xe8, 0x6b, 0x27, 0xd9, 0x0c, 0x3f, 0x54 } };
+
+struct DrawSigTag {
+    UINT stride;
+    UINT rootArgs;
+};
+
+void Dxr11DrawPso::TagSignature(ID3D12CommandSignature* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc,
+                                ID3D12RootSignature* rootSig) {
+    if (!sig || !desc) return;
+    bool draw = false, roots = false;
+    for (UINT i = 0; i < desc->NumArgumentDescs; ++i)
+        switch (desc->pArgumentDescs[i].Type) {
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: draw = true; break;
+        case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+        case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: break;   // the vertex stage's input only
+        default: roots = true; break;   // constants or a root view: the pipeline's root arguments
+        }
+    if (!draw) return;
+    DrawSigTag t{ desc->ByteStride, (roots || rootSig) ? 1u : 0u };
+    sig->SetPrivateData(kDrawSignatureTag, sizeof(t), &t);
+}
+
+bool Dxr11DrawPso::DrawSignature(ID3D12CommandSignature* sig, UINT* stride, bool* rootArgs) {
+    if (!sig) return false;
+    DrawSigTag t{};
+    UINT size = sizeof(t);
+    if (FAILED(sig->GetPrivateData(kDrawSignatureTag, &size, &t)) || size != sizeof(t)) return false;
+    *stride = t.stride;
+    *rootArgs = t.rootArgs != 0;
+    return true;
+}
+
+bool Dxr11DrawPso::RecordCommandCount(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, UINT maxCount,
+                                      ID3D12Resource* countBuf, UINT64 countOffset, D3D12_GPU_VIRTUAL_ADDRESS out,
+                                      std::string* why) {
+    std::lock_guard<std::mutex> g(m_lock);
+    if (!m_countPso) {
+        if (FAILED(dev->CreateRootSignature(0, g_drawCountCS, sizeof(g_drawCountCS), IID_PPV_ARGS(&m_countRs)))) {
+            *why = "its command count capture's root signature could not be created";
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = m_countRs;
+        pd.CS = { g_drawCountCS, sizeof(g_drawCountCS) };
+        if (FAILED(dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&m_countPso)))) {
+            *why = "its command count capture's pipeline could not be created";
+            return false;
+        }
+        D3D12_INDIRECT_ARGUMENT_DESC ad[2] = {};
+        ad[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        ad[0].Constant.RootParameterIndex = 0;
+        ad[0].Constant.DestOffsetIn32BitValues = 0;
+        ad[0].Constant.Num32BitValuesToSet = 1;
+        ad[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC sd{ 16, 2, ad, 0 };
+        if (FAILED(dev->CreateCommandSignature(&sd, m_countRs, IID_PPV_ARGS(&m_countSig)))) {
+            *why = "its command count capture's signature could not be created";
+            return false;
+        }
+    }
+    // The arguments, {k + 1, 1, 1, 1} for command k, in an upload buffer
+    // (always in a state an ExecuteIndirect reads).
+    if (m_countArgs.empty() || m_countArgs.back()->GetDesc().Width < 16ull * maxCount) {
+        ID3D12Resource* r = DrawBuffer(dev, 16ull * maxCount, D3D12_HEAP_TYPE_UPLOAD);
+        void* p = nullptr;
+        D3D12_RANGE none{ 0, 0 };
+        if (!r || FAILED(r->Map(0, &none, &p)) || !p) {
+            if (r) r->Release();
+            *why = "its command count capture's arguments could not be created";
+            return false;
+        }
+        const UINT64 n = r->GetDesc().Width / 16;
+        auto* u = static_cast<UINT*>(p);
+        for (UINT64 k = 0; k < n; ++k) { u[4 * k] = (UINT)k + 1; u[4 * k + 1] = 1; u[4 * k + 2] = 1; u[4 * k + 3] = 1; }
+        r->Unmap(0, nullptr);
+        m_countArgs.push_back(r);
+    }
+    cl->SetComputeRootSignature(m_countRs);
+    cl->SetPipelineState(m_countPso);
+    cl->SetComputeRootUnorderedAccessView(1, out);
+    cl->ExecuteIndirect(m_countSig, maxCount, m_countArgs.back(), 0, countBuf, countOffset);
+    return true;
+}
+
 ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
                                              std::string* why) {
     auto fail = [&](const std::string& w) -> ID3D12PipelineState* {
@@ -152,6 +248,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     auto bail = [&](const std::string& w) { self->Release(); return fail(w); };
     if (!ExtendForSplit(dev, desc->pRootSignature, &self->rs, &self->param, &err)) return bail(err);
     self->K = s.K;
+    self->key = s.nodeKey;
 
     // Q: an ordinary RayQuery compute shader, lowered as any.
     D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};

@@ -24,6 +24,57 @@ not.
 
 ---
 
+## 0.93.0
+
+**Plan step 6 b, second part: an INDIRECT draw of a RayQuery pixel shader
+is drawn.** 0.91.0 refused every `ExecuteIndirect` with a split pixel
+shader bound.
+
+- **Each command is a draw of its own, so the key gains the draw.**
+  `SV_PrimitiveID` and `SV_InstanceID` start again every command, so two
+  commands covering one pixel shared a key. Pass 0 is the application's
+  `ExecuteIndirect` whole (counting needs no key); passes 1 and 2 run its
+  commands one by one, `ExecuteIndirect` of one command at its offset, with
+  the command's index written to pool header dword 24 before each. The node
+  key is now seven dwords: x, y, primitive, sample, instance, draw, next.
+  A direct draw is command 0.
+- **A count buffer is read without touching its state**, the way 0.39.0
+  reads indirect group counts: an `ExecuteIndirect` of the shim's own
+  (`proxy/draw_count.hlsl`, a root constant and one group a command,
+  `{k + 1, 1, 1, 1}` for command k) with the application's count buffer as
+  its count, each command an atomic max of k + 1. The application left that
+  buffer in the state an `ExecuteIndirect` reads, because it was about to
+  do exactly that. Read back with pass 0's count.
+- **DRIVER FACT, measured: part B read the index stale.** By a plain load,
+  222 to 658 pixels of the last command's triangle came out undrawn (B found
+  no node), in tile-shaped blocks, varying run to run, with transition
+  barriers and then UAV barriers between the commands too, and the index
+  written by `WriteBufferImmediate` or by `CopyBufferRegion` alike. By an
+  atomic add of 0: 0 pixels, 3 of 3. Part B writes no UAV, part A does, and
+  A labelled its nodes right. Both parts now read the index by the atomic.
+  A helper lane's atomic returns nothing defined; it finds no node, which it
+  has none of anyway.
+- **FIXED, a bug of 0.92.0: the node pool was sized with a 5-dword key**
+  (`Dxr11DrawPso::kKey`, a constant left at 0.91.0's value) while the
+  rewriter wrote 6: every node past the first ran 4 bytes further, the last
+  ones past the pool's end, inside the 64 KB rounding of the buffer, which
+  is why no test saw it. The proxy now takes the key size from the split
+  (`SplitResult::nodeKey`).
+- **Refused by name**, the next part of step 6 b: a draw signature that sets
+  root arguments (constants or root views per command), since the query
+  part, one compute dispatch over every command's nodes, would need the
+  values each command sets; and more than 1048576 commands.
+- **Tests.** `pstest --indirect` (three commands, one triangle each, so every
+  triangle is primitive 0), `--count` (a fourth command, the front triangle,
+  that a count buffer of 3 holds back), `--indexed` (`DRAW_INDEXED`). New
+  case `ps_draw`, its ray from the pixel, its depth and its primitive, so
+  overlapping commands at one pixel trace different rays. Matching WARP:
+  `ps_draw` direct, indirect, counted, indexed, counted and indexed;
+  `ps_inst` indirect and instanced; `ps_around` counted.
+  `DXR_TIER11_SPLITPOISON=10` (the key without the draw) diverges at 2145
+  pixels; `=11` (the count buffer ignored, pass 0 included) diverges.
+  Rewriter checks 139 of 139; Escher 845 of 845 byte-identical to 0.92.0.
+
 ## 0.92.0
 
 **Plan step 6 b, first part: an INSTANCED draw of a RayQuery pixel shader

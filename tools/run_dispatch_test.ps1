@@ -1150,47 +1150,60 @@ else {
     # 0.92.0: the same cases instanced (--inst 3: three instances moved by
     # SV_InstanceID, each at its own depth, overlapping at one pixel with one
     # primitive id); =9 leaves the instance out of the key.
+    # 0.93.0: indirect draws (--indirect: an ExecuteIndirect of three
+    # commands, one triangle each, so every command's triangle is primitive
+    # 0; --count: a fourth command, the front triangle, a count buffer of 3
+    # holds back; --indexed: DRAW_INDEXED); =10 leaves the draw out of the
+    # key, =11 ignores the count buffer.
+    # x: pstest's arguments; p: the poisons that must diverge; m: those that
+    # cannot show in this case, and why.
+    $noInst = 'its ray does not depend on the instance'
+    $noDraw = 'its ray is the same for every command at a pixel'
     $psCases = @(
-        @{ n = 'ps_base';        i = 1; d = 'the ray from the pixel and SV_PrimitiveID' },
-        @{ n = 'ps_noprim';      i = 1; d = 'no SV_PrimitiveID read (the split adds it); a coordinate made again after the query, its derivative' },
-        @{ n = 'ps_around';      i = 1; d = 'a discard, the query on one side of a branch, an alpha-tested Proceed loop' },
-        @{ n = 'ps_base_sm66';   i = 1; d = 'the first at Shader Model 6.6' },
-        @{ n = 'ps_around_sm66'; i = 1; d = 'the third at Shader Model 6.6' },
+        @{ n = 'ps_base';        x = @(); p = @('7', '8'); m = @{}; d = 'the ray from the pixel and SV_PrimitiveID' },
+        @{ n = 'ps_noprim';      x = @(); p = @('7'); m = @{ '8' = 'its ray does not depend on the primitive' };
+           d = 'no SV_PrimitiveID read (the split adds it); a coordinate made again after the query, its derivative' },
+        @{ n = 'ps_around';      x = @(); p = @('7', '8'); m = @{}; d = 'a discard, the query on one side of a branch, an alpha-tested Proceed loop' },
+        @{ n = 'ps_base_sm66';   x = @(); p = @('7', '8'); m = @{}; d = 'the first at Shader Model 6.6' },
+        @{ n = 'ps_around_sm66'; x = @(); p = @('7', '8'); m = @{}; d = 'the third at Shader Model 6.6' },
+        @{ n = 'ps_draw';        x = @(); p = @('7', '8'); m = @{}; d = 'the ray from the pixel, its depth and SV_PrimitiveID' },
         # Not ps_noprim: its frac(uv.x * 7) amplifies how WARP and NVIDIA
         # interpolate differently (162 pixels apart with no query at all).
-        @{ n = 'ps_inst';        i = 3; d = 'instanced, the ray from a coordinate each instance has its own of' },
-        @{ n = 'ps_base';        i = 3; d = 'instanced' },
-        @{ n = 'ps_around';      i = 3; d = 'instanced' },
-        @{ n = 'ps_around_sm66'; i = 3; d = 'instanced, at Shader Model 6.6' })
+        @{ n = 'ps_inst';        x = @('--inst', '3'); p = @('7', '9'); m = @{};
+           d = 'instanced, the ray from a coordinate each instance has its own of' },
+        @{ n = 'ps_base';        x = @('--inst', '3'); p = @('7'); m = @{ '9' = $noInst }; d = 'instanced' },
+        @{ n = 'ps_around';      x = @('--inst', '3'); p = @('7'); m = @{ '9' = $noInst }; d = 'instanced' },
+        @{ n = 'ps_around_sm66'; x = @('--inst', '3'); p = @('7'); m = @{ '9' = $noInst }; d = 'instanced, at Shader Model 6.6' },
+        @{ n = 'ps_draw';        x = @('--indirect'); p = @('7', '10'); m = @{}; d = 'an indirect draw of three commands' },
+        @{ n = 'ps_draw';        x = @('--count'); p = @('7', '10', '11'); m = @{}; d = 'four commands, a count buffer of 3' },
+        @{ n = 'ps_draw';        x = @('--indexed'); p = @('7', '10'); m = @{}; d = 'indirect DRAW_INDEXED' },
+        @{ n = 'ps_draw';        x = @('--count', '--indexed'); p = @('7', '10', '11'); m = @{}; d = 'indexed, with a count buffer' },
+        @{ n = 'ps_inst';        x = @('--indirect', '--inst', '3'); p = @('7', '9'); m = @{ '10' = $noDraw };
+           d = 'an indirect draw of instanced commands' },
+        @{ n = 'ps_around';      x = @('--count'); p = @('7', '11'); m = @{ '10' = $noDraw };
+           d = 'a discard and an alpha-tested loop, with a count buffer' })
+    $k = 0
     foreach ($c in $psCases) {
-        $tag = "$($c.n)_i$($c.i)"
-        $a = "ps_${tag}_a.bin"; $b = "ps_${tag}_b.bin"
-        $args6 = @('--ps', "phase6\cases\$($c.n).hlsl", '--inst', "$($c.i)")
+        $k++
+        $a = "ps_${k}_a.bin"; $b = "ps_${k}_b.bin"
+        $args6 = @('--ps', "phase6\cases\$($c.n).hlsl") + $c.x
         & .\pstest.exe warp $a @args6 | Out-Null
         & .\pstest.exe hw $b @args6 | Out-Null
         $diff = & .\pstest.exe diff $a $b 2>&1
         $line = ($diff | Select-String 'pixels drawn').Line
-        $name = if ($c.i -gt 1) { "$($c.n) x$($c.i)" } else { $c.n }
+        $name = (@($c.n) + $c.x) -join ' '
         if ($diff -match 'RESULT: MATCH') { Write-Host "  $name : PASS ($($c.d)): $line" }
         else { Write-Host "  $name : FAIL ($($c.d)): $line"; $failed++ }
-        $poisons = if ($c.i -gt 1) { @('7', '9') } else { @('7', '8') }
-        foreach ($p in $poisons) {
+        foreach ($p in @($c.p) + @($c.m.Keys)) {
             $env:DXR_TIER11_SPLITPOISON = $p
             & .\pstest.exe hw $b @args6 | Out-Null
             Remove-Item env:DXR_TIER11_SPLITPOISON
             $diff = & .\pstest.exe diff $a $b 2>&1
-            if ($diff -match 'RESULT: DIVERGE') { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: diverges" }
-            elseif ($p -eq '8' -and $c.n -eq 'ps_noprim') {
-                # Its ray reads no primitive, so another primitive's node at
-                # the pixel holds the same answer: not a check this case can make.
-                Write-Host "  $name, DXR_TIER11_SPLITPOISON=8: matches, its ray does not depend on the primitive"
+            if ($c.m.ContainsKey($p)) {
+                if ($diff -match 'RESULT: MATCH') { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: matches, $($c.m[$p])" }
+                else { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: diverges (expected to match: $($c.m[$p]))"; $failed++ }
             }
-            elseif ($p -eq '9' -and $c.n -ne 'ps_inst') {
-                # Its ray is the pixel's and the primitive's, the same for
-                # every instance there: another instance's node holds the same.
-                # ps_inst is the case that can see it.
-                Write-Host "  $name, DXR_TIER11_SPLITPOISON=9: matches, its ray does not depend on the instance"
-            }
+            elseif ($diff -match 'RESULT: DIVERGE') { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: diverges" }
             else { Write-Host "  POISON NOT SEEN: $name, DXR_TIER11_SPLITPOISON=$p"; $failed++ }
         }
         Remove-Item $a, $b -ErrorAction SilentlyContinue

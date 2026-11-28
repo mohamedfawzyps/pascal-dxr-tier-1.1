@@ -396,15 +396,20 @@ void SplitUavBarrier(ID3D12GraphicsCommandList4* cl) {
     cl->ResourceBarrier(1, &br);
 }
 
-void SplitHeader(ID3D12GraphicsCommandList4* cl, ID3D12Resource* scratch, UINT n, const UINT* v) {
+// `n` (up to 9) dwords from dword `at` of the scratch buffer.
+void SplitHeaderAt(ID3D12GraphicsCommandList4* cl, ID3D12Resource* scratch, UINT at, UINT n, const UINT* v) {
     SplitTransition(cl, scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER hdr[5];
-    for (UINT i = 0; i < n; ++i) {
-        hdr[i].Dest = scratch->GetGPUVirtualAddress() + 4 * i;
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER hdr[9];
+    for (UINT i = 0; i < n && i < 9; ++i) {
+        hdr[i].Dest = scratch->GetGPUVirtualAddress() + 4ull * (at + i);
         hdr[i].Value = v[i];
     }
-    cl->WriteBufferImmediate(n, hdr, nullptr);
+    cl->WriteBufferImmediate(n < 9 ? n : 9, hdr, nullptr);
     SplitTransition(cl, scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+
+void SplitHeader(ID3D12GraphicsCommandList4* cl, ID3D12Resource* scratch, UINT n, const UINT* v) {
+    SplitHeaderAt(cl, scratch, 0, n, v);
 }
 
 }  // namespace
@@ -534,9 +539,22 @@ void BindDrawPass(ID3D12GraphicsCommandList4* cl, const Dxr11GfxState& g, Dxr11D
     cl->SetPipelineState(pso);
 }
 
-void IssueDraw(ID3D12GraphicsCommandList4* cl, const Dxr11DrawPend& d) {
-    if (d.indexed) cl->DrawIndexedInstanced(d.args[0], d.args[1], d.args[2], (INT)d.args[3], d.args[4]);
-    else cl->DrawInstanced(d.args[0], d.args[1], d.args[2], d.args[4]);
+// Passes 1 and 2. An indirect draw runs its commands one by one, each with
+// its index at pool header dword 24 (0.93.0); a direct draw is command 0.
+void IssueDraw(ID3D12GraphicsCommandList4* cl, const Dxr11DrawPend& d, ID3D12Resource* scratch) {
+    if (!d.indirect) {
+        if (d.indexed) cl->DrawIndexedInstanced(d.args[0], d.args[1], d.args[2], (INT)d.args[3], d.args[4]);
+        else cl->DrawInstanced(d.args[0], d.args[1], d.args[2], d.args[4]);
+        return;
+    }
+    for (UINT i = 0; i < d.commands; ++i) {
+        // Through COPY_DEST and back: every draw before it, which reads the
+        // index, has finished. The parts read it by an atomic (split.cpp):
+        // by a plain load part B read it stale on the 1070. Command 0 too:
+        // pass 2 follows pass 1's last.
+        SplitHeaderAt(cl, scratch, 6, 1, &i);
+        cl->ExecuteIndirect(d.sig.Get(), 1, d.argBuf.Get(), d.argOffset + (UINT64)i * d.stride, nullptr, 0);
+    }
 }
 
 void RefuseDraw(const char* why) {
@@ -550,20 +568,51 @@ void RefuseDraw(const char* why) {
 }  // namespace
 
 void Dxr11CommandList::DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e) {
-    Dxr11DrawPso* dp = m_drawPso;
     if (!a || !b) return;
     // An instanced draw needs nothing more (0.92.0): the vertex shader of
     // every pass writes its instance into the key.
+    auto pend = std::make_shared<Dxr11DrawPend>();
+    pend->indexed = indexed;
+    pend->args[0] = a; pend->args[1] = b; pend->args[2] = c; pend->args[3] = (UINT)d; pend->args[4] = e;
+    DrawSplitCommon(pend);
+}
+
+// An ExecuteIndirect of draws (0.93.0). A signature that sets root arguments
+// is refused by name: the query part, a compute dispatch over every
+// command's nodes at once, would need the values each command sets.
+void Dxr11CommandList::DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args,
+                                         UINT64 argOffset, ID3D12Resource* countBuf, UINT64 countOffset) {
+    UINT stride = 0;
+    bool rootArgs = false;
+    if (!Dxr11DrawPso::DrawSignature(sig, &stride, &rootArgs))
+        return RefuseDraw("an ExecuteIndirect whose signature is not a draw signature this shim saw created");
+    if (rootArgs)
+        return RefuseDraw("an ExecuteIndirect whose signature sets root arguments, which the query part would "
+                          "need per command (the next part of plan step 6)");
+    if (!maxCount || !args) return;
+    if (maxCount > (1u << 20)) return RefuseDraw("an ExecuteIndirect of more than 1048576 commands");
+    auto pend = std::make_shared<Dxr11DrawPend>();
+    pend->indirect = true;
+    pend->sig = sig;
+    pend->argBuf = args;
+    pend->argOffset = argOffset;
+    pend->countBuf = countBuf;
+    pend->countOffset = countOffset;
+    pend->stride = stride;
+    pend->maxCount = maxCount;
+    pend->commands = maxCount;
+    DrawSplitCommon(pend);
+}
+
+void Dxr11CommandList::DrawSplitCommon(std::shared_ptr<Dxr11DrawPend> pend) {
+    Dxr11DrawPso* dp = m_drawPso;
     ID3D12Device5* dev = RealDevice();
     if (!dev || !m_allocator) return RefuseDraw("no device or allocator (was Reset called?)");
     if (!m_gfx.rootSig) return RefuseDraw("no graphics root signature bound");
-    auto pend = std::make_shared<Dxr11DrawPend>();
     pend->gfx = m_gfx;
     pend->gfx.Retain();
     pend->heaps = m_bindings.heaps;
     for (auto* h : pend->heaps) if (h) h->AddRef();
-    pend->indexed = indexed;
-    pend->args[0] = a; pend->args[1] = b; pend->args[2] = c; pend->args[3] = (UINT)d; pend->args[4] = e;
     pend->dp = dp;
     pend->carrier = m_gfx.pso;
     pend->counter = dp->Counter(dev, this);
@@ -608,19 +657,39 @@ void Dxr11CommandList::DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UI
     pd.bindings = qb;
     pd.bindings.Retain();
 
-    // Pass 0: part A in its count mode.
-    const UINT hdr[4] = { 0, 0, 0, 1 };
-    SplitHeader(m_real, pend->counter.Get(), 4, hdr);
+    // Pass 0: part A in its count mode; an indirect draw's ExecuteIndirect
+    // whole (counting needs no key). Dword 8 receives the commands a count
+    // buffer lets run.
+    const UINT hdr[9] = { 0, 0, 0, 1, 0, 0, 0, 0, 0 };
+    SplitHeader(m_real, pend->counter.Get(), 9, hdr);
     BindDrawPass(m_real, pend->gfx, dp, pend->counter.Get(), dp->pass1);
-    IssueDraw(m_real, *pend);
+    // =11 ignores the count buffer here too, or the pool would have no room
+    // for the commands it held back, and their nodes would draw nothing.
+    const bool noCount = SplitPoison() == 11;
+    if (pend->indirect)
+        m_real->ExecuteIndirect(pend->sig.Get(), pend->maxCount, pend->argBuf.Get(), pend->argOffset,
+                                noCount ? nullptr : pend->countBuf.Get(), noCount ? 0 : pend->countOffset);
+    else
+        IssueDraw(m_real, *pend, pend->counter.Get());
     SplitUavBarrier(m_real);
+    if (pend->countBuf) {
+        std::string why;
+        if (!dp->RecordCommandCount(m_real, dev, pend->maxCount, pend->countBuf.Get(), pend->countOffset,
+                                    pend->counter->GetGPUVirtualAddress() + 32, &why)) {
+            m_gfx.Replay(m_real);
+            RestoreComputeAfterCapture();
+            return RefuseDraw(why.c_str());
+        }
+        SplitUavBarrier(m_real);
+    }
     SplitTransition(m_real, pend->counter.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE);
-    m_real->CopyBufferRegion(readback.Get(), 0, pend->counter.Get(), 0, 4);
+    m_real->CopyBufferRegion(readback.Get(), 0, pend->counter.Get(), 0, 36);
     SplitTransition(m_real, pend->counter.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // The application's state back, for whatever it records after the draw.
     m_gfx.Replay(m_real);
+    if (pend->countBuf) RestoreComputeAfterCapture();
     m_openPendings.push_back(pd);
 }
 
@@ -633,7 +702,7 @@ static bool DrawBefore(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, Dxr11D
     UINT heads = 1;
     while (heads < count && heads < 0x40000000u) heads <<= 1;
     const UINT cap = count + 1;   // node 0, then one a counted invocation
-    const UINT64 stride = 4ull * (dp->K + Dxr11DrawPso::kKey);
+    const UINT64 stride = 4ull * (dp->K + dp->key);
     const UINT64 nb = 32 + 4ull * heads;
     const UINT64 bytes = nb + (UINT64)(cap + 1) * stride;   // and a spare past the end
     if (bytes > 0xFFFFFFF0ull) {
@@ -651,12 +720,13 @@ static bool DrawBefore(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, Dxr11D
     cl->CopyBufferRegion(scratch, 32, ones, 0, 4ull * heads);
     cl->CopyBufferRegion(scratch, nb, zeros, 0, stride);
     SplitTransition(cl, scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    const UINT hdr[4] = { 1, cap, heads - 1, 0 };
-    SplitHeader(cl, scratch, 4, hdr);
+    // The draw at dword 6 (byte 24) 0: a direct draw is command 0.
+    const UINT hdr[7] = { 1, cap, heads - 1, 0, 0, 0, 0 };
+    SplitHeader(cl, scratch, 7, hdr);
     if (!d.heaps.empty()) cl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
     d.gfx.Replay(cl);
     BindDrawPass(cl, d.gfx, dp, scratch, dp->pass1);
-    if (SplitPoison() != 7) IssueDraw(cl, d);   // =7, for the suite: no pass 1
+    if (SplitPoison() != 7) IssueDraw(cl, d, scratch);   // =7, for the suite: no pass 1
     SplitUavBarrier(cl);
     *out = scratch;
     return true;
@@ -668,7 +738,7 @@ static void DrawAfter(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Re
     SplitUavBarrier(cl);
     d.gfx.Replay(cl);
     BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->pass2);
-    IssueDraw(cl, d);
+    IssueDraw(cl, d, scratch);
     SplitUavBarrier(cl);
     gpuhold::Use(scratch, owner);
     dstats::Add(dstats::kDrawSplit);
@@ -944,14 +1014,9 @@ void STDMETHODCALLTYPE Dxr11CommandList::EndEvent() { FWD(EndEvent()); }
 void STDMETHODCALLTYPE Dxr11CommandList::ExecuteIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset, ID3D12Resource* countBuf, UINT64 countOffset) {
     Dxr11CommandSignature* ours = Dxr11CommandSignature::From(sig);
     if (!ours && m_drawPso) {
-        // An indirect draw of a RayQuery pixel shader (0.91.0): its arguments
-        // would have to be read back before pass 0, the next part of plan
-        // step 6.
-        dstats::Add(dstats::kRefusedDraw);
-        static LONG once = 0;
-        if (InterlockedCompareExchange(&once, 1, 0) == 0)
-            ProxyLog("[dxr-tier-11-proxy-log] ExecuteIndirect draw of a RayQuery pixel shader REFUSED: an "
-                     "indirect draw is not split yet. Nothing is drawn for it.\n");
+        // An indirect draw of a RayQuery pixel shader (0.93.0).
+        WorkBarrier();
+        DrawSplitIndirect(sig, maxCount, args, argOffset, countBuf, countOffset);
         return;
     }
     if (!ours && m_rqPso) {
@@ -2070,9 +2135,19 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                     // A draw of a RayQuery pixel shader (0.91.0): pass 0's count
                     // of its invocations, so a node each, 64 a group of the query.
                     void* mp = nullptr;
-                    D3D12_RANGE rr{ 0, 4 };
+                    D3D12_RANGE rr{ 0, 36 };
                     if (SUCCEEDED(pend.readback->Map(0, &rr, &mp)) && mp) {
                         std::memcpy(&drawCount, mp, 4);
+                        // An indirect draw (0.93.0): the commands a count
+                        // buffer let run, dword 8.
+                        Dxr11DrawPend& dd = *pend.rqDraw;
+                        // DXR_TIER11_SPLITPOISON=11, for the suite: the
+                        // count buffer ignored, every command run.
+                        if (dd.indirect && dd.countBuf && SplitPoison() != 11) {
+                            UINT ran = 0;
+                            std::memcpy(&ran, static_cast<const char*>(mp) + 32, 4);
+                            dd.commands = ran < dd.maxCount ? ran : dd.maxCount;
+                        }
                         D3D12_RANGE nw{ 0, 0 };
                         pend.readback->Unmap(0, &nw);
                     }

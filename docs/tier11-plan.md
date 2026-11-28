@@ -339,6 +339,13 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   `DXR_TIER11_INSTANCE` past its outputs, the key six dwords with the
   instance. `ps_inst` instanced matches WARP, poison 9 (no instance in the
   key) diverges. Next: indirect draws.
+- b. Indirect draws DONE 0.93.0: pass 0 the application's
+  `ExecuteIndirect` whole, passes 1 and 2 one command at a time with its
+  index at pool header dword 24 (read by an atomic: a plain load in part B
+  read it stale on the 1070), the key seven dwords with the draw; a count
+  buffer read by an `ExecuteIndirect` of the shim's own. Refused by name: a
+  signature setting root arguments (the query part would need them per
+  command). Next: a derivative of a carried value (helper nodes).
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

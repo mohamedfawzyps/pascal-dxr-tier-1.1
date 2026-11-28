@@ -59,7 +59,11 @@ _PS_ONLY = {4, 5, 60, 61, 64, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 12
 # What takes a derivative across the quad: a helper lane has no node, so a
 # value it loads from one is not its own.
 _PS_QUAD = {60, 61, 64, 81, 83, 84, 85, 86, 122, 123}
-_PS_KEY = 6        # dwords of a node before its fields: x, y, primitive, sample, instance, next
+# Dwords of a node before its fields: x, y, primitive, sample, instance, the
+# draw (0.93.0: the command of an indirect draw, which the shim writes to
+# header dword 24 before each; SV_PrimitiveID and SV_InstanceID start again
+# every command), next.
+_PS_KEY = 7
 # Pure instructions a pixel shader's later part makes again from its inputs
 # rather than loading (0.91.0): what B computes from them a helper lane then
 # computes too, so derivatives of them stay right. No division: made again
@@ -940,13 +944,18 @@ def split(text, tightened=False, vsrows=0):
             o.append('  %sp.ks = call i32 @dx.op.sampleIndex.i32(i32 90)  ; SampleIndex()')
         else:
             o.append('  %sp.ks = add i32 0, 0')
+        # The draw (0.93.0), header dword 24, by an atomic add of 0: part B,
+        # which writes no UAV, read it stale by a plain load on the 1070
+        # (measured, barriers between the commands notwithstanding).
+        atomic(o, '%sp.kd', 0, '24', '0')
         o += ['  %sp.kx = fptoui float %sp.px to i32', '  %sp.ky = fptoui float %sp.py to i32',
               '  %sp.k1 = mul i32 %sp.kx, 73856093', '  %sp.k2 = mul i32 %sp.ky, 19349663',
               '  %sp.k3 = xor i32 %sp.k1, %sp.k2', '  %sp.k4 = xor i32 %sp.k3, %sp.kp',
               '  %sp.k6 = mul i32 %sp.ki, 83492791', '  %sp.k7 = xor i32 %sp.k4, %sp.k6',
-              '  %sp.kh = and i32 %sp.k7, %sp.mask', '  %sp.k5 = shl i32 %sp.kh, 2',
+              '  %sp.k8 = mul i32 %sp.kd, 50331653', '  %sp.k9 = xor i32 %sp.k7, %sp.k8',
+              '  %sp.kh = and i32 %sp.k9, %sp.mask', '  %sp.k5 = shl i32 %sp.kh, 2',
               '  %%sp.ho = add i32 %%sp.k5, %d' % _HDR]
-        keys = ('%sp.kx', '%sp.ky', '%sp.kp', '%sp.ks', '%sp.ki')
+        keys = ('%sp.kx', '%sp.ky', '%sp.kp', '%sp.ks', '%sp.ki', '%sp.kd')
         if which == 'A':
             atomic(o, '%sp.n0', 0, '0', '1')
             o += ['  %sp.ok = icmp ult i32 %sp.n0, %sp.cap', '  %sp.n = select i1 %sp.ok, i32 %sp.n0, i32 %sp.cap',
@@ -976,7 +985,7 @@ def split(text, tightened=False, vsrows=0):
             e = fresh('k'); o.append('  %s = icmp eq i32 %s, %s' % (e, w, v)); eqs.append(e)
         o += ['  %%sp.e1 = and i1 %s, %s' % (eqs[0], eqs[1]), '  %%sp.e2 = and i1 %%sp.e1, %s' % eqs[2],
               '  %%sp.e3 = and i1 %%sp.e2, %s' % eqs[3], '  %%sp.e4 = and i1 %%sp.e3, %s' % eqs[4],
-              '  br i1 %sp.e4, label %sp.bz, label %sp.bc', '', 'sp.bc:']
+              '  %%sp.e5 = and i1 %%sp.e4, %s' % eqs[5], '  br i1 %sp.e5, label %sp.bz, label %sp.bc', '', 'sp.bc:']
         a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * len(keys)))
         raw_load(o, a, '%sp.bx')
         o += ['  br label %sp.bl', '', 'sp.bz:', '  %sp.bf = phi i32 [ 0, %sp.bl ], [ %sp.bn, %sp.bk ]',

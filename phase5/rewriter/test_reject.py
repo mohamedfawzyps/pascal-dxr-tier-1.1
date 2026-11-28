@@ -920,7 +920,7 @@ def main():
             'global [64 x double]', 'global [64 x %dx.types.Handle]'),
                                 'a groupshared variable of a shape the split does not save'))
     # 0.91.0: a RayQuery pixel shader, split across its draw.
-    for f in ('ps_base', 'ps_noprim', 'ps_around', 'ps_base_sm66', 'ps_around_sm66', 'ps_inst'):
+    for f in ('ps_base', 'ps_noprim', 'ps_around', 'ps_base_sm66', 'ps_around_sm66', 'ps_inst', 'ps_draw'):
         path = os.path.join('phase6', 'cases', f + '.ll')
         if not os.path.isfile(path):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)

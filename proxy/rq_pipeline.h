@@ -385,7 +385,25 @@ public:
     ID3D12RootSignature* rs = nullptr;      // the application's, extended
     UINT param = 0;                         // the scratch buffer's root parameter
     UINT K = 0;                             // a node's field dwords, its flag included
-    static const UINT kKey = 5;             // and the dwords before them
+    // And the dwords before them, the key and the link, from the split
+    // (rq::SplitResult::nodeKey). A constant here was left at 0.91.0's 5
+    // when 0.92.0 made the key 6: the pool came out short.
+    UINT key = 0;
+
+    // An indirect draw (0.93.0). Draw command signatures are tagged when the
+    // application creates them: their stride, whether they set root
+    // arguments, whether they draw indexed.
+    static void TagSignature(ID3D12CommandSignature* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc,
+                             ID3D12RootSignature* rootSig);
+    static bool DrawSignature(ID3D12CommandSignature* sig, UINT* stride, bool* rootArgs);
+    // The number of commands a count buffer lets run, read without touching
+    // the buffer's state: an ExecuteIndirect of the shim's own, {k + 1, one
+    // group} a command, with the application's count buffer as its count,
+    // each command an atomic max of k + 1 into `out` (a UAV address). False
+    // when the capture cannot be made.
+    bool RecordCommandCount(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, UINT maxCount,
+                            ID3D12Resource* countBuf, UINT64 countOffset, D3D12_GPU_VIRTUAL_ADDRESS out,
+                            std::string* why);
 
     // A scratch buffer of at least `bytes` no other list can still read, now
     // used by `owner`; the pass 0 counter likewise (64 bytes). Null when it
@@ -395,13 +413,18 @@ public:
     // Upload buffers to fill a pool's list heads (0xFFFFFFFF) and node 0
     // (zeros) from: at least `bytes`, kept until this object dies.
     ID3D12Resource* Fill(ID3D12Device* dev, UINT64 bytes, bool ones);
-
 private:
     Dxr11DrawPso() = default;
     ~Dxr11DrawPso();
     std::mutex m_lock;
     std::vector<std::pair<ID3D12Resource*, const void*>> m_pool, m_counters;
     std::vector<ID3D12Resource*> m_fills[2];
+    // The command count capture (0.93.0): its pipeline, signature, and
+    // argument buffers (the smaller ones kept: a list may still read them).
+    ID3D12RootSignature* m_countRs = nullptr;
+    ID3D12PipelineState* m_countPso = nullptr;
+    ID3D12CommandSignature* m_countSig = nullptr;
+    std::vector<ID3D12Resource*> m_countArgs;
     LONG m_refs = 1;
 };
 

@@ -44,7 +44,9 @@ bool PsQuad(int op) {
     static const std::set<int> k = { 60, 61, 64, 81, 83, 84, 85, 86, 122, 123 };
     return k.count(op) != 0;
 }
-const unsigned kPsKey = 6;   // dwords of a node before its fields: x, y, primitive, sample, instance, next
+// Dwords of a node before its fields: x, y, primitive, sample, instance, the
+// draw (0.93.0, header dword 24), next.
+const unsigned kPsKey = 7;
 // Pure instructions a pixel shader's later part makes again from its inputs.
 bool Pure(const std::string& body) {
     static const char* k[] = { "add ", "sub ", "mul ", "shl ", "lshr ", "ashr ", "and ", "or ", "xor ", "fadd ",
@@ -1484,6 +1486,8 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     // =9 (0.92.0): the same for the instance, so an invocation can take
     // another instance's node at its pixel and primitive.
     const bool poison9 = pz && std::atoi(pz) == 9;
+    // =10 (0.93.0): the same for the draw, the command of an indirect draw.
+    const bool poison10 = pz && std::atoi(pz) == 10;
     // A pixel shader's node (0.91.0), split.py's ps_prologue.
     auto psPrologue = [&](std::vector<std::string>& o, char which) {
         rawLoad(o, "4", "%sp.cap");
@@ -1521,16 +1525,25 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                     ", i32 0, i8 0, i32 undef)" + li);
         o.push_back(perSample ? "  %sp.ks = call i32 @dx.op.sampleIndex.i32(i32 90)  ; SampleIndex()"
                               : "  %sp.ks = add i32 0, 0");
+        // The draw (0.93.0): the command of an indirect draw, header dword 24,
+        // read by an atomic add of 0. MEASURED on the 1070: part B, which
+        // writes no UAV, read it stale by a plain load in 222 to 658 pixels of
+        // the last command, with copy, transition and UAV barriers between
+        // the commands; by the atomic, 0. A helper lane's atomic returns
+        // nothing defined: it finds no node, as it has none anyway.
+        atomic(o, "%sp.kd", 0, "24", "0");
         push(o, { "  %sp.kx = fptoui float %sp.px to i32", "  %sp.ky = fptoui float %sp.py to i32",
                   "  %sp.k1 = mul i32 %sp.kx, 73856093", "  %sp.k2 = mul i32 %sp.ky, 19349663",
                   "  %sp.k3 = xor i32 %sp.k1, %sp.k2",
                   poison8 ? "  %sp.k4 = xor i32 %sp.k3, 0" : "  %sp.k4 = xor i32 %sp.k3, %sp.kp",
                   poison9 ? "  %sp.k6 = mul i32 0, 83492791" : "  %sp.k6 = mul i32 %sp.ki, 83492791",
                   "  %sp.k7 = xor i32 %sp.k4, %sp.k6",
-                  "  %sp.kh = and i32 %sp.k7, %sp.mask", "  %sp.k5 = shl i32 %sp.kh, 2",
+                  poison10 ? "  %sp.k8 = mul i32 0, 50331653" : "  %sp.k8 = mul i32 %sp.kd, 50331653",
+                  "  %sp.k9 = xor i32 %sp.k7, %sp.k8",
+                  "  %sp.kh = and i32 %sp.k9, %sp.mask", "  %sp.k5 = shl i32 %sp.kh, 2",
                   "  %sp.ho = add i32 %sp.k5, " + std::to_string(kHdr) });
-        static const char* keys[] = { "%sp.kx", "%sp.ky", "%sp.kp", "%sp.ks", "%sp.ki" };
-        const int nkeys = 5;
+        static const char* keys[] = { "%sp.kx", "%sp.ky", "%sp.kp", "%sp.ks", "%sp.ki", "%sp.kd" };
+        const int nkeys = 6;
         const std::string nextOff = std::to_string(4 * nkeys);
         if (which == 'A') {
             atomic(o, "%sp.n0", 0, "0", "1");
@@ -1568,9 +1581,11 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         }
         const std::string primEq = poison8 ? std::string("true") : eqs[2];
         const std::string instEq = poison9 ? std::string("true") : eqs[4];
+        const std::string drawEq = poison10 ? std::string("true") : eqs[5];
         push(o, { "  %sp.e1 = and i1 " + eqs[0] + ", " + eqs[1], "  %sp.e2 = and i1 %sp.e1, " + primEq,
                   "  %sp.e3 = and i1 %sp.e2, " + eqs[3], "  %sp.e4 = and i1 %sp.e3, " + instEq,
-                  "  br i1 %sp.e4, label %sp.bz, label %sp.bc", "", "sp.bc:" });
+                  "  %sp.e5 = and i1 %sp.e4, " + drawEq,
+                  "  br i1 %sp.e5, label %sp.bz, label %sp.bc", "", "sp.bc:" });
         const std::string a = fresh("a");
         o.push_back("  " + a + " = add i32 %sp.nd, " + nextOff);
         rawLoad(o, a, "%sp.bx");
@@ -2206,6 +2221,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         return res;
     if (ps) {
         res.pixel = true;
+        res.nodeKey = kPsKey;
         res.a = PsEntry(res.a, false, false);
         res.q = PsEntry(res.q, true, true);
     }
