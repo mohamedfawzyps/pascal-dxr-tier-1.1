@@ -1,0 +1,504 @@
+// Plan step 6 probe (0.91.0): RayQuery in a PIXEL shader, split across the
+// draw. A pixel shader cannot run in a raygen, so its query has to run
+// somewhere else, between two passes of the same draw:
+//
+//   pass 1  the draw with the part before the query: colour and depth
+//           writes off, depth test on, so it runs every invocation the real
+//           draw runs (and some it does not); each invocation stores its
+//           live values in a node of a per-pixel linked list, keyed by
+//           (pixel, primitive)
+//   Q       a RayQuery COMPUTE shader over the nodes, lowered by the shim
+//   pass 2  the real draw: each invocation finds its node by key and goes on
+//           from the query
+//
+// WARP runs the original pixel shader natively (Tier 1.1) as the ground
+// truth. Three triangles in one draw: a far one, a nearer one drawn over it
+// (overdraw that passes the depth test), and one behind both drawn last
+// (rejected where they cover it). The ray depends on the primitive, so a
+// lookup that ignores the primitive draws the wrong one.
+//
+//   pstest.exe warp out.bin              the original pixel shader
+//   pstest.exe hw out.bin --split        the hand split, through the shim
+//   pstest.exe hw out.bin --split --nokey  poison: the key ignores the primitive
+//   pstest.exe hw out.bin                the original on the 1070 (expected to fail)
+//   pstest.exe diff a.bin b.bin
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <dxcapi.h>
+#include <wrl/client.h>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <string>
+#include <vector>
+#include <stdexcept>
+
+using Microsoft::WRL::ComPtr;
+
+#if defined(D3D12_SDK_VERSION) && !defined(DXRTEST_AGILITY_VERSION)
+  #define DXRTEST_AGILITY_VERSION D3D12_SDK_VERSION
+#endif
+#ifndef DXRTEST_AGILITY_VERSION
+  #define DXRTEST_AGILITY_VERSION 619u
+#endif
+extern "C" { __declspec(dllexport) extern const UINT D3D12SDKVersion = DXRTEST_AGILITY_VERSION; }
+extern "C" { __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\"; }
+
+static const UINT kW = 128, kH = 128;
+static const UINT kNodes = kW * kH * 4;          // room for 4 invocations a pixel
+static const UINT kNodeBase = 4 + kW * kH * 4;   // counter, then the list heads
+static const UINT kNodeBytes = 32;
+
+static void HR(HRESULT hr, const char* what) {
+    if (FAILED(hr)) {
+        char b[256];
+        std::snprintf(b, sizeof(b), "%s failed (hr=0x%08X)", what, (unsigned)hr);
+        throw std::runtime_error(b);
+    }
+}
+
+// --- shaders -----------------------------------------------------------
+static const char* kVS = R"(
+float4 main(float4 p : POSITION) : SV_Position { return p; }
+)";
+
+// The ray of an invocation: through its pixel, offset by its primitive.
+#define RAY_CODE \
+    "    RayDesc r;\n" \
+    "    r.Origin = float3((pos.x / W) * 3.0 - 1.5 + prim * 0.25, (1.0 - pos.y / H) * 3.0 - 1.5, 2.0);\n" \
+    "    r.Direction = float3(0, 0, -1); r.TMin = 0; r.TMax = 10;\n"
+
+static const std::string kPS = std::string(R"(
+RaytracingAccelerationStructure scene : register(t0);
+cbuffer C : register(b0) { uint W; uint H; };
+float4 main(float4 pos : SV_Position, uint prim : SV_PrimitiveID) : SV_Target {
+)") + RAY_CODE + R"(
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(scene, 0, 0xFF, r);
+    q.Proceed();
+    const bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    return float4(hit ? q.CommittedRayT() : -1.0, (float)prim, pos.z, hit ? q.CommittedTriangleBarycentrics().x : 0.0);
+}
+)";
+
+// Pass 1: the part before the query, its live values into a node.
+static const std::string kPSA = std::string(R"(
+RWByteAddressBuffer buf : register(u0);
+cbuffer C : register(b0) { uint W; uint H; };
+void main(float4 pos : SV_Position, uint prim : SV_PrimitiveID) {
+)") + RAY_CODE + R"(
+    const uint x = (uint)pos.x, y = (uint)pos.y;
+    uint n;
+    buf.InterlockedAdd(0, 1, n);
+    if (n >= )" + std::to_string(kNodes) + R"() return;
+    const uint b = )" + std::to_string(kNodeBase) + R"( + n * 32;
+    buf.Store3(b, uint3(x, y, prim));
+    buf.Store2(b + 12, asuint(r.Origin.xy));
+    uint prev;
+    buf.InterlockedExchange(4 + (y * W + x) * 4, n, prev);
+    buf.Store(b + 28, prev);
+}
+)";
+
+// Q: the query of every node, a RayQuery compute shader the shim lowers.
+static const std::string kQ = std::string(R"(
+RaytracingAccelerationStructure scene : register(t0);
+RWByteAddressBuffer buf : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 t : SV_DispatchThreadID) {
+    if (t.x >= buf.Load(0) || t.x >= )") + std::to_string(kNodes) + R"() return;
+    const uint b = )" + std::to_string(kNodeBase) + R"( + t.x * 32;
+    RayDesc r;
+    r.Origin = float3(asfloat(buf.Load2(b + 12)), 2.0);
+    r.Direction = float3(0, 0, -1); r.TMin = 0; r.TMax = 10;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(scene, 0, 0xFF, r);
+    q.Proceed();
+    const bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    buf.Store3(b + 16, uint3(asuint(hit ? q.CommittedRayT() : -1.0),
+                             asuint(hit ? q.CommittedTriangleBarycentrics().x : 0.0), hit ? 1u : 0u));
+}
+)";
+
+// Pass 2: the real draw, from the query on, its node found by key.
+static std::string PSB(bool nokey) {
+    return std::string(R"(
+RWByteAddressBuffer buf : register(u0);
+cbuffer C : register(b0) { uint W; uint H; };
+float4 main(float4 pos : SV_Position, uint prim : SV_PrimitiveID) : SV_Target {
+    const uint x = (uint)pos.x, y = (uint)pos.y;
+    uint n = buf.Load(4 + (y * W + x) * 4);
+    uint b = 0;
+    [loop] while (n != 0xFFFFFFFF) {
+        b = )") + std::to_string(kNodeBase) + R"( + n * 32;
+        if ()" + (nokey ? "true" : "buf.Load(b + 8) == prim") + R"() break;
+        n = buf.Load(b + 28);
+    }
+    if (n == 0xFFFFFFFF) return float4(-7, -7, -7, -7);   // no node: never drawn when right
+    const uint3 v = buf.Load3(b + 16);
+    return float4(asfloat(v.x), (float)prim, pos.z, asfloat(v.y));
+}
+)";
+}
+
+// --- the D3D12 plumbing ---------------------------------------------------
+struct Gpu {
+    ComPtr<ID3D12Device5> dev;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList4> list;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 fv = 0;
+    HANDLE evt = nullptr;
+    void flush() {
+        HR(list->Close(), "Close");
+        ID3D12CommandList* l[] = { list.Get() };
+        queue->ExecuteCommandLists(1, l);
+        HR(queue->Signal(fence.Get(), ++fv), "Signal");
+        if (fence->GetCompletedValue() < fv) {
+            fence->SetEventOnCompletion(fv, evt);
+            WaitForSingleObject(evt, INFINITE);
+        }
+        HR(alloc->Reset(), "alloc Reset");
+        HR(list->Reset(alloc.Get(), nullptr), "list Reset");
+    }
+};
+
+static ComPtr<ID3D12Resource> Buffer(ID3D12Device* d, UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES st,
+                                     D3D12_RESOURCE_FLAGS f = D3D12_RESOURCE_FLAG_NONE) {
+    D3D12_HEAP_PROPERTIES hp{}; hp.Type = heap;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = size; rd.Height = 1;
+    rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; rd.Flags = f;
+    ComPtr<ID3D12Resource> r;
+    HR(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r)), "buffer");
+    return r;
+}
+
+static void Barrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+    D3D12_RESOURCE_BARRIER br{}; br.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    br.Transition.pResource = r; br.Transition.StateBefore = a; br.Transition.StateAfter = b;
+    br.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    cl->ResourceBarrier(1, &br);
+}
+static void UavBarrier(ID3D12GraphicsCommandList* cl) {
+    D3D12_RESOURCE_BARRIER br{}; br.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    cl->ResourceBarrier(1, &br);
+}
+
+struct Dxc {
+    ComPtr<IDxcCompiler3> c;
+    void init() {
+        HMODULE m = LoadLibraryW(L"dxcompiler.dll");
+        if (!m) throw std::runtime_error("dxcompiler.dll");
+        auto create = (DxcCreateInstanceProc)GetProcAddress(m, "DxcCreateInstance");
+        HR(create(CLSID_DxcCompiler, IID_PPV_ARGS(&c)), "IDxcCompiler3");
+    }
+    ComPtr<IDxcBlob> compile(const std::string& src, const wchar_t* target) {
+        DxcBuffer buf{ src.data(), src.size(), DXC_CP_UTF8 };
+        const wchar_t* args[] = { L"-T", target, L"-E", L"main" };
+        ComPtr<IDxcResult> res;
+        HR(c->Compile(&buf, args, 4, nullptr, IID_PPV_ARGS(&res)), "Compile");
+        HRESULT st = E_FAIL; res->GetStatus(&st);
+        if (FAILED(st)) {
+            ComPtr<IDxcBlobUtf8> e;
+            res->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&e), nullptr);
+            std::fprintf(stderr, "%s\n", e ? e->GetStringPointer() : "");
+            HR(st, "shader compile");
+        }
+        ComPtr<IDxcBlob> o;
+        res->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&o), nullptr);
+        return o;
+    }
+};
+
+static ComPtr<ID3D12Resource> BuildAS(Gpu& g, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& in,
+                                      std::vector<ComPtr<ID3D12Resource>>& keep) {
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO pi{};
+    g.dev->GetRaytracingAccelerationStructurePrebuildInfo(&in, &pi);
+    auto scratch = Buffer(g.dev.Get(), pi.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    auto as = Buffer(g.dev.Get(), pi.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+                     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC d{};
+    d.Inputs = in;
+    d.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+    d.DestAccelerationStructureData = as->GetGPUVirtualAddress();
+    g.list->BuildRaytracingAccelerationStructure(&d, 0, nullptr);
+    UavBarrier(g.list.Get());
+    keep.push_back(scratch);
+    return as;
+}
+
+static ComPtr<ID3D12Resource> Upload(Gpu& g, const void* data, size_t n) {
+    auto b = Buffer(g.dev.Get(), n, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    void* p = nullptr; D3D12_RANGE none{ 0, 0 };
+    HR(b->Map(0, &none, &p), "Map"); std::memcpy(p, data, n); b->Unmap(0, nullptr);
+    return b;
+}
+
+static int Run(bool warp, const char* outPath, bool split, bool nokey) {
+    ComPtr<IDXGIFactory4> f;
+    HR(CreateDXGIFactory1(IID_PPV_ARGS(&f)), "factory");
+    ComPtr<IDXGIAdapter1> ad;
+    if (warp) HR(f->EnumWarpAdapter(IID_PPV_ARGS(&ad)), "warp");
+    else HR(f->EnumAdapters1(0, &ad), "adapter");
+    Gpu g;
+    const bool debug = GetEnvironmentVariableA("DXR_TIER11_DEBUGLAYER", nullptr, 0) > 0;
+    if (debug) {
+        ComPtr<ID3D12Debug> dbg;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) dbg->EnableDebugLayer();
+    }
+    struct Drain {
+        ID3D12Device* d = nullptr;
+        ~Drain() {
+            ComPtr<ID3D12InfoQueue> q;
+            if (!d || FAILED(d->QueryInterface(IID_PPV_ARGS(&q)))) return;
+            for (UINT64 i = 0; i < q->GetNumStoredMessages(); ++i) {
+                SIZE_T n = 0; q->GetMessage(i, nullptr, &n);
+                std::vector<char> b(n); auto* m = (D3D12_MESSAGE*)b.data();
+                q->GetMessage(i, m, &n);
+                if (m->Severity <= D3D12_MESSAGE_SEVERITY_WARNING) std::printf("  debug: %s\n", m->pDescription);
+            }
+        }
+    } drain;
+    HR(D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g.dev)), "D3D12CreateDevice");
+    drain.d = g.dev.Get();
+    D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    HR(g.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g.queue)), "queue");
+    HR(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g.alloc)), "alloc");
+    HR(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.alloc.Get(), nullptr, IID_PPV_ARGS(&g.list)), "list");
+    HR(g.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.fence)), "fence");
+    g.evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
+    g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5));
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
+    g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7));
+    std::printf("[%s] RaytracingTier 0x%x, MeshShaderTier %d\n", warp ? "warp" : "hw",
+                (unsigned)o5.RaytracingTier, (int)o7.MeshShaderTier);
+
+    // The ray scene: one triangle at z = 0, as raytest's.
+    std::vector<ComPtr<ID3D12Resource>> keep;
+    const float tri[9] = { 0, 1, 0, 1, -1, 0, -1, -1, 0 };
+    auto vbAs = Upload(g, tri, sizeof(tri));
+    D3D12_RAYTRACING_GEOMETRY_DESC geo{};
+    geo.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    geo.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geo.Triangles.VertexBuffer.StartAddress = vbAs->GetGPUVirtualAddress();
+    geo.Triangles.VertexBuffer.StrideInBytes = 12;
+    geo.Triangles.VertexCount = 3;
+    geo.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS bi{};
+    bi.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    bi.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    bi.NumDescs = 1; bi.pGeometryDescs = &geo;
+    auto blas = BuildAS(g, bi, keep);
+    D3D12_RAYTRACING_INSTANCE_DESC inst{};
+    inst.Transform[0][0] = inst.Transform[1][1] = inst.Transform[2][2] = 1.0f;
+    inst.InstanceMask = 0xFF;
+    inst.AccelerationStructure = blas->GetGPUVirtualAddress();
+    auto instBuf = Upload(g, &inst, sizeof(inst));
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS ti{};
+    ti.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    ti.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    ti.NumDescs = 1; ti.InstanceDescs = instBuf->GetGPUVirtualAddress();
+    auto tlas = BuildAS(g, ti, keep);
+    g.flush();
+
+    // Three triangles to draw (clip space, z the depth): far, nearer drawn
+    // over it, behind both drawn last.
+    const float draw[3][3][4] = {
+        { { -0.9f, -0.9f, 0.6f, 1 }, { -0.9f, 0.9f, 0.6f, 1 }, { 0.9f, -0.9f, 0.6f, 1 } },
+        { { -0.5f, -0.6f, 0.3f, 1 }, { -0.2f, 0.7f, 0.3f, 1 }, { 0.8f, 0.1f, 0.3f, 1 } },
+        { { -1.0f, 0.0f, 0.8f, 1 }, { 0.2f, 1.0f, 0.8f, 1 }, { 1.0f, -1.0f, 0.8f, 1 } },
+    };
+    auto vb = Upload(g, draw, sizeof(draw));
+    D3D12_VERTEX_BUFFER_VIEW vbv{ vb->GetGPUVirtualAddress(), sizeof(draw), 16 };
+
+    // Render target and depth.
+    D3D12_HEAP_PROPERTIES hpd{}; hpd.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; td.Width = kW; td.Height = kH;
+    td.DepthOrArraySize = 1; td.MipLevels = 1; td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    const float clear[4] = { -9, -9, -9, -9 };
+    D3D12_CLEAR_VALUE cv{}; cv.Format = td.Format; std::memcpy(cv.Color, clear, sizeof(clear));
+    ComPtr<ID3D12Resource> rt, ds;
+    HR(g.dev->CreateCommittedResource(&hpd, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv,
+                                       IID_PPV_ARGS(&rt)), "rt");
+    td.Format = DXGI_FORMAT_D32_FLOAT; td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    D3D12_CLEAR_VALUE dv{}; dv.Format = td.Format; dv.DepthStencil.Depth = 1.0f;
+    HR(g.dev->CreateCommittedResource(&hpd, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dv,
+                                       IID_PPV_ARGS(&ds)), "ds");
+    ComPtr<ID3D12DescriptorHeap> rtvH, dsvH;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.NumDescriptors = 1; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    HR(g.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvH)), "rtv heap");
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    HR(g.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsvH)), "dsv heap");
+    g.dev->CreateRenderTargetView(rt.Get(), nullptr, rtvH->GetCPUDescriptorHandleForHeapStart());
+    g.dev->CreateDepthStencilView(ds.Get(), nullptr, dsvH->GetCPUDescriptorHandleForHeapStart());
+
+    // Root signature: t0 the scene, u0 the node buffer, b0 two constants.
+    D3D12_ROOT_PARAMETER rp[3] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[2].Constants.Num32BitValues = 2;
+    rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rsd{ 3, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+    ComPtr<ID3DBlob> rsb, err;
+    HR(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err), "serialize rs");
+    ComPtr<ID3D12RootSignature> rs;
+    HR(g.dev->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs)), "rs");
+
+    Dxc dxc; dxc.init();
+    auto vs = dxc.compile(kVS, L"vs_6_5");
+    D3D12_INPUT_ELEMENT_DESC ie{ "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,
+                                 D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+    auto pso = [&](ID3DBlob*, IDxcBlob* ps, bool colour, bool depthWrite) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = rs.Get();
+        d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+        d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = colour ? D3D12_COLOR_WRITE_ENABLE_ALL : 0;
+        d.SampleMask = 0xFFFFFFFF;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.DepthStencilState.DepthEnable = TRUE;
+        d.DepthStencilState.DepthWriteMask = depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+        d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        d.InputLayout = { &ie, 1 };
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        d.SampleDesc.Count = 1;
+        ComPtr<ID3D12PipelineState> p;
+        HR(g.dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p)), "CreateGraphicsPipelineState");
+        return p;
+    };
+
+    // The node buffer: counter 0, every list head empty.
+    const UINT bufBytes = kNodeBase + kNodes * kNodeBytes;
+    auto nodes = Buffer(g.dev.Get(), bufBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    std::vector<uint32_t> init(kNodeBase / 4, 0xFFFFFFFFu);
+    init[0] = 0;
+    auto initBuf = Upload(g, init.data(), init.size() * 4);
+    g.list->CopyBufferRegion(nodes.Get(), 0, initBuf.Get(), 0, init.size() * 4);
+    Barrier(g.list.Get(), nodes.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    auto rtvh = rtvH->GetCPUDescriptorHandleForHeapStart();
+    auto dsvh = dsvH->GetCPUDescriptorHandleForHeapStart();
+    g.list->ClearRenderTargetView(rtvh, clear, 0, nullptr);
+    g.list->ClearDepthStencilView(dsvh, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    D3D12_VIEWPORT vp{ 0, 0, (float)kW, (float)kH, 0, 1 };
+    D3D12_RECT sc{ 0, 0, (LONG)kW, (LONG)kH };
+    const UINT wh[2] = { kW, kH };
+    auto bindDraw = [&](ID3D12PipelineState* p) {
+        g.list->SetPipelineState(p);
+        g.list->SetGraphicsRootSignature(rs.Get());
+        g.list->SetGraphicsRootShaderResourceView(0, tlas->GetGPUVirtualAddress());
+        g.list->SetGraphicsRootUnorderedAccessView(1, nodes->GetGPUVirtualAddress());
+        g.list->SetGraphicsRoot32BitConstants(2, 2, wh, 0);
+        g.list->OMSetRenderTargets(1, &rtvh, FALSE, &dsvh);
+        g.list->RSSetViewports(1, &vp);
+        g.list->RSSetScissorRects(1, &sc);
+        g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g.list->IASetVertexBuffers(0, 1, &vbv);
+        g.list->DrawInstanced(9, 1, 0, 0);
+    };
+    std::vector<ComPtr<ID3D12PipelineState>> live;   // held until the list has run
+    if (!split) {
+        auto ps = dxc.compile(kPS, L"ps_6_5");
+        auto p = pso(nullptr, ps.Get(), true, true);
+        live.push_back(p);
+        bindDraw(p.Get());
+    } else {
+        auto psa = dxc.compile(kPSA, L"ps_6_5");
+        auto psb = dxc.compile(PSB(nokey), L"ps_6_5");
+        auto q = dxc.compile(kQ, L"cs_6_5");
+        auto p1 = pso(nullptr, psa.Get(), false, false);
+        auto p2 = pso(nullptr, psb.Get(), true, true);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+        cd.pRootSignature = rs.Get();
+        cd.CS = { q->GetBufferPointer(), q->GetBufferSize() };
+        ComPtr<ID3D12PipelineState> pq;
+        HR(g.dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pq)), "CreateComputePipelineState (Q)");
+        live.push_back(p1); live.push_back(p2); live.push_back(pq);
+        bindDraw(p1.Get());                       // pass 1
+        UavBarrier(g.list.Get());
+        g.list->SetPipelineState(pq.Get());       // the queries
+        g.list->SetComputeRootSignature(rs.Get());
+        g.list->SetComputeRootShaderResourceView(0, tlas->GetGPUVirtualAddress());
+        g.list->SetComputeRootUnorderedAccessView(1, nodes->GetGPUVirtualAddress());
+        g.list->Dispatch((kNodes + 63) / 64, 1, 1);
+        UavBarrier(g.list.Get());
+        bindDraw(p2.Get());                       // pass 2
+    }
+    // Read the target back.
+    const UINT pitch = kW * 16;
+    auto rb = Buffer(g.dev.Get(), (UINT64)pitch * kH, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    Barrier(g.list.Get(), rt.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+    dst.pResource = rb.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R32G32B32A32_FLOAT, kW, kH, 1, pitch };
+    src.pResource = rt.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    g.flush();
+    void* p = nullptr;
+    HR(rb->Map(0, nullptr, &p), "map readback");
+    FILE* fo = std::fopen(outPath, "wb");
+    if (!fo) throw std::runtime_error("cannot write the output");
+    std::fwrite(p, 1, (size_t)pitch * kH, fo);
+    std::fclose(fo);
+    rb->Unmap(0, nullptr);
+    std::printf("[%s] wrote %s\n", warp ? "warp" : "hw", outPath);
+    return 0;
+}
+
+static int Diff(const char* a, const char* b) {
+    auto read = [](const char* path) {
+        std::vector<float> v(kW * kH * 4);
+        FILE* f = std::fopen(path, "rb");
+        if (!f || std::fread(v.data(), 4, v.size(), f) != v.size()) throw std::runtime_error("cannot read input");
+        std::fclose(f);
+        return v;
+    };
+    auto x = read(a), y = read(b);
+    UINT bad = 0, drawn = 0, hits = 0, prims[3] = { 0, 0, 0 };
+    for (UINT i = 0; i < kW * kH; ++i) {
+        bool same = true;
+        for (int c = 0; c < 4; ++c) if (std::fabs(x[i * 4 + c] - y[i * 4 + c]) > 1e-4f) same = false;
+        if (!same) ++bad;
+        if (x[i * 4] > -8.5f) {
+            ++drawn;
+            if (x[i * 4] >= 0) ++hits;
+            const int pr = (int)x[i * 4 + 1];
+            if (pr >= 0 && pr < 3) ++prims[pr];
+        }
+    }
+    std::printf("pixels drawn %u (primitive 0/1/2: %u %u %u), of them hit %u; pixels differing %u\n", drawn,
+                prims[0], prims[1], prims[2], hits, bad);
+    std::printf("RESULT: %s\n", bad ? "DIVERGE" : "MATCH");
+    return bad ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        if (argc >= 4 && std::string(argv[1]) == "diff") return Diff(argv[2], argv[3]);
+        if (argc < 3) { std::printf("pstest.exe warp|hw out.bin [--split] [--nokey] | diff a b\n"); return 2; }
+        bool split = false, nokey = false;
+        for (int i = 3; i < argc; ++i) {
+            if (std::string(argv[i]) == "--split") split = true;
+            if (std::string(argv[i]) == "--nokey") nokey = true;
+        }
+        return Run(std::string(argv[1]) == "warp", argv[2], split, nokey);
+    } catch (const std::exception& e) {
+        std::printf("[FATAL] %s\n", e.what());
+        return 1;
+    }
+}

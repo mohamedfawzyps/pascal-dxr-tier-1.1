@@ -165,6 +165,15 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**PLAN STEP 6 PROBE (2026-11-28, no version): A RAYQUERY PIXEL SHADER
+SPLIT ACROSS ITS DRAW MATCHES WARP ON THE 1070.** `phase6/pstest.cpp`:
+pass 1 (the part before the query) writes a node per invocation into
+per-pixel lists keyed by (pixel, primitive), Q is a compute shader the shim
+lowers, pass 2 finds its node; 10478 pixels, 0 differ, the keyless poison
+2060. The 1070's `MeshShaderTier` is 0. **`CreateGraphicsPipelineState`
+forwards a RayQuery pixel shader unexamined, nothing logged.** Design per
+stage in docs/tier11-plan.md step 6. NEXT: build the pixel split.
+
 **0.90.0: PLAN STEP 5 DONE; A WAVE OP OR BARRIER INSIDE THE PROCEED BODY.**
 The query is stepped with its loop de-rotated first (one `Proceed()` at a
 header of its own), and the split runs the body in compute, one candidate a

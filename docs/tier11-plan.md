@@ -271,6 +271,57 @@ invocation's ray and live values (colour and depth writes and UAVs off), a
 parts: a key per invocation that is the same in both passes, overdraw,
 helper lanes. Probe first on one pixel shader; decide per stage.
 
+- Probe DONE (2026-11-28): `phase6/pstest.cpp` (`build_phase6.bat`). One
+  draw of three triangles (overdraw passing the depth test, and a triangle
+  behind drawn last), a pixel shader whose ray depends on the pixel and
+  `SV_PrimitiveID`. WARP runs it natively; on the 1070 the hand split runs
+  pass 1 (the part before the query, colour and depth writes off, each
+  invocation a node {x, y, primitive, ray} in a per-pixel linked list:
+  an atomic counter, list heads, a node pool), Q (an ordinary RayQuery
+  compute shader over the nodes, lowered by the shim), pass 2 (the real
+  draw, its node found by key). 10478 pixels drawn, 0 differ; a key that
+  ignores the primitive differs at 2060. The same split on WARP matches
+  too. Measured on the way: the 1070 reports `MeshShaderTier` 0 (WARP 1).
+  And a gap: `CreateGraphicsPipelineState` forwards without looking, so a
+  RayQuery pixel shader on the 1070 fails with E_INVALIDARG and the log
+  says nothing (the stream form `CreatePipelineState` does detect).
+- Design it decides, per stage:
+  - **Pixel.** Split as in step 5: A, Q (a compute shader over the nodes),
+    B. Pass 1 is the application's draw with the A part, colour and depth
+    writes off and the depth test OFF (a pixel shader writing UAVs runs
+    late-z, every fragment, so pass 1 runs exactly those; one without runs
+    a superset, harmless). Pass 2 is the draw as recorded, with B. The
+    key is (x, y, sample index when the shader runs per sample, primitive,
+    instance): `SV_PrimitiveID` restarts every instance, so the shim adds a
+    `nointerpolation` instance id output to the stage before the pixel
+    shader. Helper lanes write nothing to a UAV, yet B's derivatives need
+    their values: in pass 1 each live lane also writes the node of each
+    helper in its quad (`QuadReadAcross*` of the helper's A values,
+    `IsHelperLane()`, A compiled at 6.6). Pool size: the counter is read
+    back at submit, and a draw that overflowed runs again with a larger
+    pool (the step 5 rounds). The draw's whole state (targets, viewports,
+    blend, stencil, the vertex stage) is replayed for pass 2 as the
+    indirect split already replays graphics state.
+  - **Vertex.** Same split, key (`SV_VertexID`, `SV_InstanceID`), nodes
+    in a table hashed by key, sized from the draw's index and instance
+    counts. Pass 1 is the draw with the A vertex shader, no pixel shader,
+    point topology over the same vertices (every index once or more; a
+    vertex shader may already run more than once per vertex, so a repeat
+    is legal). The later stages (hull, domain, geometry) run in pass 2
+    only.
+  - **Mesh and amplification.** Their inputs are group and thread ids,
+    the amplification payload and resources, so A runs as a COMPUTE
+    shader over the same groups (numthreads kept, so groupshared and wave
+    ops stay as step 5 has them), then Q, then the application's
+    `DispatchMesh` with B; an amplification shader's payload crosses as
+    a value. Not reachable on the 1070 (tier 0: no application can create
+    a mesh pipeline there); reachable on a Turing GTX 16 card (mesh tier 1,
+    ray tracing tier 1.0). Tested on WARP, which has both, through a knob
+    making the shim split there (to be added): no Tier 1.0 card here has
+    mesh shaders.
+  - Order: pixel (with detection on `CreateGraphicsPipelineState` first),
+    then vertex, then mesh and amplification.
+
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 
 These cannot call `TraceRay` in DXR 1.0, and no lowering is known. A
