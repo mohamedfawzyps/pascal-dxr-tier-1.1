@@ -114,15 +114,32 @@ def cmd_pointraygen(src, dst, queries, mult):
     return 0
 
 
-def cmd_split(src, a, q, b):
+def cmd_instvs(src, dst, row):
+    """The vertex shader before a split pixel shader, writing its instance at
+    `row` (0.92.0): see split.instance_vs."""
+    import split
+    text = normalize(io.open(src, encoding='utf-8').read())
+    try:
+        out = split.instance_vs(text, row)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('instance %s -> %s at row %d (outputs took %d rows)' % (src, dst, row, split.vs_rows(text)))
+    return 0
+
+
+def cmd_split(src, a, q, b, vsrows=0):
     """A RayQuery compute shader beside groupshared memory, barriers or wave
-    ops, split at its query (0.84.0): see split.py."""
+    ops, split at its query (0.84.0): see split.py. `vsrows`: the rows the
+    vertex shader's outputs take, for a pixel shader (0.92.0)."""
     import split
     text = normalize(io.open(src, encoding='utf-8').read())
     try:
         # Folded first, as the proxy does: the NVAPI fold and the stepping of
         # a query whose Proceed body the split must run in compute (0.90.0).
-        parts = split.split(nvapi.fold(text))
+        parts = split.split(nvapi.fold(text), vsrows=vsrows)
     except rayquery.Unsupported as e:
         sys.stderr.write('REFUSED: %s\n' % e)
         return 2
@@ -132,7 +149,8 @@ def cmd_split(src, a, q, b):
     i = parts[3]
     print('split %s: %d dwords a thread (%d values stored), %d a group (%s)%s'
           % (src, i['K'], i['stored'], i['G'], ', '.join(i['saved']) or 'no groupshared saved',
-             ', in a loop' if i.get('loop') else ''))
+             ', in a loop' if i.get('loop') else '') +
+          (', the instance at row %d' % i['inst_row'] if i.get('pixel') else ''))
     return 0
 
 
@@ -165,7 +183,9 @@ def main(argv):
     if len(argv) >= 6 and argv[1] == 'lowerraygen':
         return cmd_lowerraygen(argv[2], argv[3], argv[4], argv[5])
     if len(argv) >= 6 and argv[1] == 'split':
-        return cmd_split(argv[2], argv[3], argv[4], argv[5])
+        return cmd_split(argv[2], argv[3], argv[4], argv[5], int(argv[6]) if len(argv) >= 7 else 0)
+    if len(argv) >= 5 and argv[1] == 'instvs':
+        return cmd_instvs(argv[2], argv[3], int(argv[4]))
     if len(argv) >= 6 and argv[1] == 'pointraygen':
         return cmd_pointraygen(argv[2], argv[3], int(argv[4]), int(argv[5]))
     print(__doc__)

@@ -67,4 +67,5 @@ phase5/outcpp/
 release/
 benchout/
 phase6/cases/*.ll
+phase6/cases/vs/*.ll
 phase6/cases/*.dxil

@@ -233,19 +233,45 @@ def raygen_checks(f, path, fn='RayGen'):
     return good
 
 
-def split_checks(f, path):
+def instvs_checks(f, path, row):
+    """The vertex shader before a split pixel shader, passing the instance on
+    (0.92.0), in both rewriters: identical and valid."""
+    import subprocess
+    import tempfile
+    d = tempfile.mkdtemp()
+    py, cc = os.path.join(d, 'p.ll'), os.path.join(d, 'c.ll')
+    r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'instvs', path, py,
+                         str(row)], capture_output=True, text=True)
+    r2 = subprocess.run([DXRW, 'instvs', path, cc, str(row)], capture_output=True, text=True)
+    name = 'instance vs (%s)' % f
+    if r1.returncode or r2.returncode:
+        print('  FAILED   %-34s %s %s' % (name, r1.stderr.strip()[:60], r2.stderr.strip()[:60]))
+        return False
+    same = io.open(py, encoding='utf-8').read() == io.open(cc, encoding='utf-8').read()
+    r = subprocess.run([os.path.join('phase5out', 'dxilrt.exe'), 'asm', py, py + '.dxil'], capture_output=True, text=True)
+    valid = 'validated and signed ok' in r.stdout + r.stderr
+    good = same and valid
+    print('  %s %-34s %s' % ('ok      ' if good else 'FAILED  ', name,
+                             'identical, valid, the instance at row %d' % row if good else
+                             'identical=%s valid=%s' % (same, valid)))
+    return good
+
+
+def split_checks(f, path, vsrows=None):
     """The split at a query (0.84.0) in both rewriters, compared; all three
-    parts valid; the query part lowered by both and valid too."""
+    parts valid; the query part lowered by both and valid too. `vsrows`: a
+    pixel shader's, the rows its vertex shader's outputs take (0.92.0)."""
     import subprocess
     import tempfile
     import rghost
     d = tempfile.mkdtemp()
     py = [os.path.join(d, 'p_%s.ll' % p) for p in 'aqb']
     cc = [os.path.join(d, 'c_%s.ll' % p) for p in 'aqb']
-    r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'split', path] + py,
-                        capture_output=True, text=True)
-    r2 = subprocess.run([DXRW, 'split', path] + cc, capture_output=True, text=True)
-    name = 'split (%s)' % f
+    extra = [str(vsrows)] if vsrows is not None else []
+    r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'split', path] + py +
+                        extra, capture_output=True, text=True)
+    r2 = subprocess.run([DXRW, 'split', path] + cc + extra, capture_output=True, text=True)
+    name = 'split (%s%s)' % (f, ', vs rows %d' % vsrows if vsrows is not None else '')
     if r1.returncode or r2.returncode:
         print('  FAILED   %-34s %s %s' % (name, r1.stderr.strip()[:60], r2.stderr.strip()[:60]))
         return False
@@ -894,13 +920,25 @@ def main():
             'global [64 x double]', 'global [64 x %dx.types.Handle]'),
                                 'a groupshared variable of a shape the split does not save'))
     # 0.91.0: a RayQuery pixel shader, split across its draw.
-    for f in ('ps_base', 'ps_noprim', 'ps_around', 'ps_base_sm66', 'ps_around_sm66'):
+    for f in ('ps_base', 'ps_noprim', 'ps_around', 'ps_base_sm66', 'ps_around_sm66', 'ps_inst'):
         path = os.path.join('phase6', 'cases', f + '.ll')
         if not os.path.isfile(path):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
             ok.append(False)
             continue
         ok.append(split_checks(f, path))
+    # 0.92.0: the instance placed past a vertex shader's outputs, and the
+    # vertex shader rewritten to write it, reading SV_InstanceID or not.
+    noprim = os.path.join('phase6', 'cases', 'ps_noprim.ll')
+    if os.path.isfile(noprim):
+        ok.append(split_checks('ps_noprim', noprim, 4))
+    for f in ('vs_plain', 'vs_iid'):
+        path = os.path.join('phase6', 'cases', 'vs', f + '.ll')
+        if not os.path.isfile(path):
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
+            continue
+        ok.append(instvs_checks(f, path, 3))
     deriv = os.path.join('phase6', 'cases', 'ps_deriv.ll')
     if os.path.isfile(deriv):
         ok.append(split_refuses('split, a derivative of a carried value', load(deriv),

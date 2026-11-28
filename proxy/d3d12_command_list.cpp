@@ -552,10 +552,8 @@ void RefuseDraw(const char* why) {
 void Dxr11CommandList::DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e) {
     Dxr11DrawPso* dp = m_drawPso;
     if (!a || !b) return;
-    // SV_PrimitiveID starts again every instance, so an instanced draw's key
-    // needs the instance id, which the stage before the pixel shader would
-    // have to pass on.
-    if (b > 1) return RefuseDraw("an instanced draw, whose key needs the instance (the next part of plan step 6)");
+    // An instanced draw needs nothing more (0.92.0): the vertex shader of
+    // every pass writes its instance into the key.
     ID3D12Device5* dev = RealDevice();
     if (!dev || !m_allocator) return RefuseDraw("no device or allocator (was Reset called?)");
     if (!m_gfx.rootSig) return RefuseDraw("no graphics root signature bound");

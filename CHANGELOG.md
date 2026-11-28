@@ -24,6 +24,44 @@ not.
 
 ---
 
+## 0.92.0
+
+**Plan step 6 b, first part: an INSTANCED draw of a RayQuery pixel shader
+is drawn.** 0.91.0 refused it by name: `SV_PrimitiveID` starts again every
+instance, so two instances covering one pixel with one primitive id shared
+a key, and nothing in a pixel shader says which instance it belongs to.
+
+- **The vertex shader passes the instance on.** At
+  `CreateGraphicsPipelineState` the shim rewrites the pipeline's vertex
+  shader (`instance_vs` in `split.py`, `InstanceVs` in `split.cpp`,
+  byte-identical) for all three of its own passes: its `SV_InstanceID`
+  (added to its inputs when it does not read it) written to a
+  nointerpolation output `DXR_TIER11_INSTANCE`, in the first row past its
+  own outputs and the pixel shader's inputs. The pixel shader's parts read
+  it there; `SV_PrimitiveID`, when added, shares that row, as DXC packs
+  the two (`vs_ref` / `ps_ref`, measured). The vertex shader's stale
+  view-id state is dropped (optional, measured to validate). A key node is
+  now six dwords: x, y, primitive, sample, instance, next. A non-instanced
+  draw is the same path with instance 0.
+- **Tests.** `pstest --inst N` draws N instances, each moved by its
+  `SV_InstanceID` and at its own depth, the texture coordinate from the
+  vertex before it moved so that instances at one pixel differ. New case
+  `ps_inst` (its ray from that coordinate): 13020 pixels, matches WARP;
+  `DXR_TIER11_SPLITPOISON=9` (the key without the instance, C++ rewriter)
+  diverges at 2926, `=7` at all. `ps_base`, `ps_around` and
+  `ps_around_sm66` instanced match too; =9 cannot show there, their rays
+  are the pixel's and primitive's, the same for every instance. Not
+  `ps_noprim` instanced: its `frac(uv.x * 7)` amplifies how WARP and
+  NVIDIA interpolate a moved coordinate, 162 pixels apart with no query
+  and no shim involved (measured with a query-free control). Rewriter
+  checks: the split placed past a vertex shader's rows, and the vertex
+  shader rewrite with and without `SV_InstanceID`, 138 of 138.
+- Still refused by name, the rest of step 6 b: indirect draws, a derivative
+  of a carried value, a query in a loop of a pixel shader, an output before
+  the query, the stream form `CreatePipelineState`, geometry and
+  tessellation stages, a pixel shader without `SV_Position`; and now a
+  vertex stage that is not DXIL or has no signature.
+
 ## 0.91.0
 
 **Plan step 6 a: a RayQuery PIXEL shader, unmodified, draws on the 1070.**

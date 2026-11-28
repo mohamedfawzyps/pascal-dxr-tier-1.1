@@ -81,6 +81,11 @@ for %%f in ("%~dp0phase6\cases\*sm66.hlsl") do (
     "%DXC%" -T ps_6_6 -E main -Fc "%~dp0phase6\cases\%%~nf.ll" -Fo "%~dp0phase6\cases\%%~nf.dxil" "%%f" >nul 2>&1
     if exist "%~dp0phase6\cases\%%~nf.ll" (echo   ok  case phase6\%%~nf ^(ps_6_6^))
 )
+rem The vertex shaders the split rewrites to pass the instance on (0.92.0).
+for %%f in ("%~dp0phase6\cases\vs\*.hlsl") do (
+    "%DXC%" -T vs_6_5 -E main -Fc "%~dp0phase6\cases\vs\%%~nf.ll" "%%f" >nul 2>&1
+    if exist "%~dp0phase6\cases\vs\%%~nf.ll" (echo   ok  case phase6\vs\%%~nf ^(vs_6_5^))
+)
 
 echo.
 echo Disassembly in phase5\dxil\*.ll, containers in phase5\dxil\*.dxil

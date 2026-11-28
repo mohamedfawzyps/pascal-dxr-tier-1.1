@@ -68,6 +68,19 @@ struct VO { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 VO main(float4 p : POSITION) { VO o; o.p = p; o.uv = p.xy * 0.5 + 0.5; return o; }
 )";
 
+// --inst N (0.92.0): N instances, each moved by its SV_InstanceID and at its
+// own depth, so instances overlap at one pixel with one primitive id.
+static const char* kVSInst = R"(
+struct VO { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+VO main(float4 p : POSITION, uint iid : SV_InstanceID) {
+    VO o; o.p = p;
+    o.p.x += iid * 0.12; o.p.y += iid * 0.07; o.p.z += 0.07 * ((iid * 2) % 3);
+    // From the vertex before it moved: at one pixel each instance has its own.
+    o.uv = p.xy * 0.5 + 0.5; return o;
+}
+)";
+static UINT g_inst = 1;
+
 // The ray of an invocation: through its pixel, offset by its primitive.
 #define RAY_CODE \
     "    RayDesc r;\n" \
@@ -360,7 +373,7 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     HR(g.dev->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs)), "rs");
 
     Dxc dxc; dxc.init();
-    auto vs = dxc.compile(kVS, L"vs_6_5");
+    auto vs = dxc.compile(g_inst > 1 ? kVSInst : kVS, L"vs_6_5");
     D3D12_INPUT_ELEMENT_DESC ie{ "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,
                                  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
     auto pso = [&](ID3DBlob*, IDxcBlob* ps, bool colour, bool depthWrite) {
@@ -415,7 +428,7 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         g.list->RSSetScissorRects(1, &sc);
         g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         g.list->IASetVertexBuffers(0, 1, &vbv);
-        g.list->DrawInstanced(9, 1, 0, 0);
+        g.list->DrawInstanced(9, g_inst, 0, 0);
     };
     std::vector<ComPtr<ID3D12PipelineState>> live;   // held until the list has run
     if (!split) {
@@ -513,6 +526,7 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--split") split = true;
             if (std::string(argv[i]) == "--nokey") nokey = true;
             if (std::string(argv[i]) == "--ps" && i + 1 < argc) g_psFile = argv[++i];
+            if (std::string(argv[i]) == "--inst" && i + 1 < argc) g_inst = (UINT)std::atoi(argv[++i]);
         }
         return Run(std::string(argv[1]) == "warp", argv[2], split, nokey);
     } catch (const std::exception& e) {

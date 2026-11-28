@@ -59,7 +59,7 @@ _PS_ONLY = {4, 5, 60, 61, 64, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 12
 # What takes a derivative across the quad: a helper lane has no node, so a
 # value it loads from one is not its own.
 _PS_QUAD = {60, 61, 64, 81, 83, 84, 85, 86, 122, 123}
-_PS_KEY = 5        # dwords of a node before its fields: x, y, primitive, sample, next
+_PS_KEY = 6        # dwords of a node before its fields: x, y, primitive, sample, instance, next
 # Pure instructions a pixel shader's later part makes again from its inputs
 # rather than loading (0.91.0): what B computes from them a helper lane then
 # computes too, so derivatives of them stay right. No division: made again
@@ -286,12 +286,42 @@ def _set_node(text, nid, body):
     return '\n'.join('!%d = !{%s}' % (nid, body) if re.match(r'^!%d = ' % nid, l) else l for l in text.split('\n'))
 
 
-def _ps_prepare(text):
+INSTANCE_SEMANTIC = 'DXR_TIER11_INSTANCE'
+
+
+def _sig_rows(md, elems):
+    """The rows a signature's packed elements take."""
+    row = 0
+    for e in elems:
+        f = split_args(md[int(e[1:])])
+        start = int(f[8].split()[1])
+        if start >= 0:
+            row = max(row, start + int(f[6].split()[1]))
+    return row
+
+
+def vs_rows(text):
+    """The rows a vertex shader's outputs take (0.92.0): the instance the
+    shim adds goes in the first row after them, in both stages."""
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M)
+    entry = split_args(md[int(ep.group(1))])
+    if entry[2] == 'null':
+        return 0
+    sig = split_args(md[int(entry[2][1:])])
+    return _sig_rows(md, split_args(md[int(sig[1][1:])])) if sig[1] != 'null' else 0
+
+
+def _ps_prepare(text, vsrows=0):
     """A pixel shader's key inputs (0.91.0): (text, SV_Position's element,
-    SV_PrimitiveID's, per sample). SV_PrimitiveID is added when the shader
-    does not read it, after its other inputs: the rasterizer makes it, so
-    nothing before the pixel shader has to (shapes from DXC, no geometry
-    shader)."""
+    SV_PrimitiveID's, the instance's, per sample). SV_PrimitiveID is added
+    when the shader does not read it: the rasterizer makes it, so nothing
+    before the pixel shader has to. The instance (0.92.0) is a
+    nointerpolation input DXR_TIER11_INSTANCE the vertex shader the shim
+    rewrites writes (`instance_vs`): SV_PrimitiveID starts again each
+    instance. Both go in the first row past the pixel shader's inputs and
+    the vertex shader's outputs (`vsrows`), instance then primitive, as DXC
+    packs them (shapes from DXC, no geometry shader)."""
     md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
     ep = re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M)
     entry = split_args(md[int(ep.group(1))])
@@ -299,9 +329,8 @@ def _ps_prepare(text):
         raise Unsupported('a pixel shader with no signature')
     sig = split_args(md[int(entry[2][1:])])
     ins = split_args(md[int(sig[0][1:])]) if sig[0] != 'null' else []
-    pos = prim = None
+    pos = prim = inst = None
     per_sample = 'dx.op.sampleIndex' in text or 'dx.op.evalSampleIndex' in text
-    row = 0
     for e in ins:
         f = split_args(md[int(e[1:])])
         name = f[1]
@@ -309,23 +338,92 @@ def _ps_prepare(text):
             pos = int(f[0].split()[1])
         if name == '!"SV_PrimitiveID"':
             prim = int(f[0].split()[1])
+        if name == '!"%s"' % INSTANCE_SEMANTIC:
+            inst, row = int(f[0].split()[1]), int(f[8].split()[1])
         if f[5].split()[1] in ('6', '7'):
             per_sample = True
-        start = int(f[8].split()[1])
-        if start >= 0:
-            row = max(row, start + int(f[6].split()[1]))
     if pos is None:
         raise Unsupported('a pixel shader that does not read SV_Position')
-    if prim is None:
-        prim = len(ins)
+    if inst is None:
+        row = max(_sig_rows(md, ins), vsrows)
+        if row > 31:
+            raise Unsupported('a pixel shader whose stages pass 32 rows already')
         nxt = max(md) + 1
-        add = ['!%d = !{i32 %d, !"SV_PrimitiveID", i8 5, i8 10, !%d, i8 1, i32 1, i8 1, i32 %d, i8 0, !%d}'
-               % (nxt, prim, nxt + 1, row, nxt + 2), '!%d = !{i32 0}' % (nxt + 1), '!%d = !{i32 3, i32 1}' % (nxt + 2),
-               '!%d = !{%s}' % (nxt + 3, ', '.join(ins + ['!%d' % nxt])),
-               '!%d = !{%s}' % (nxt + 4, ', '.join(['!%d' % (nxt + 3)] + sig[1:]))]
-        text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['!%d' % (nxt + 4)] + entry[3:]))
+        add = ['!%d = !{i32 0}' % nxt, '!%d = !{i32 3, i32 1}' % (nxt + 1)]
+        news = []
+        inst = len(ins)
+        add.append('!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 1, i32 %d, i8 0, !%d}'
+                   % (nxt + 2, inst, INSTANCE_SEMANTIC, nxt, row, nxt + 1))
+        news.append('!%d' % (nxt + 2))
+        if prim is None:
+            prim = len(ins) + 1
+            add.append('!%d = !{i32 %d, !"SV_PrimitiveID", i8 5, i8 10, !%d, i8 1, i32 1, i8 1, i32 %d, i8 1, !%d}'
+                       % (nxt + 3, prim, nxt, row, nxt + 1))
+            news.append('!%d' % (nxt + 3))
+        add += ['!%d = !{%s}' % (nxt + 4, ', '.join(ins + news)),
+                '!%d = !{%s}' % (nxt + 5, ', '.join(['!%d' % (nxt + 4)] + sig[1:]))]
+        text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['!%d' % (nxt + 5)] + entry[3:]))
         text = text.rstrip('\n') + '\n' + '\n'.join(add) + '\n'
-    return text, pos, prim, per_sample
+    elif prim is None:
+        raise Unsupported('a pixel shader with the shim\'s instance input and no SV_PrimitiveID')
+    return text, pos, prim, inst, per_sample, row
+
+
+def instance_vs(text, row):
+    """The vertex shader before a split pixel shader (0.92.0), writing its
+    SV_InstanceID (added to its inputs when it does not read it) to a
+    nointerpolation output DXR_TIER11_INSTANCE at `row`, the row the pixel
+    shader's parts read it from: the key of an invocation needs its
+    instance, which nothing in a pixel shader gives."""
+    if not re.search(r'^!\d+ = !\{!"vs", i32 \d+, i32 \d+\}', text, re.M):
+        raise Unsupported('a pixel shader split after a stage that is not a vertex shader')
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M)
+    entry = split_args(md[int(ep.group(1))])
+    if entry[2] == 'null':
+        raise Unsupported('a vertex shader with no signature')
+    sig = split_args(md[int(entry[2][1:])])
+    ins = split_args(md[int(sig[0][1:])]) if sig[0] != 'null' else []
+    outs = split_args(md[int(sig[1][1:])]) if sig[1] != 'null' else []
+    iid = None
+    for e in ins:
+        f = split_args(md[int(e[1:])])
+        if f[3] == 'i8 2':
+            iid = int(f[0].split()[1])
+    nxt = max(md) + 1
+    add = ['!%d = !{i32 0}' % nxt, '!%d = !{i32 3, i32 1}' % (nxt + 1)]
+    ins2 = ins
+    if iid is None:
+        iid = len(ins)
+        add.append('!%d = !{i32 %d, !"SV_InstanceID", i8 5, i8 2, !%d, i8 0, i32 1, i8 1, i32 %d, i8 0, !%d}'
+                   % (nxt + 2, iid, nxt, _sig_rows(md, ins), nxt + 1))
+        ins2 = ins + ['!%d' % (nxt + 2)]
+    oid = len(outs)
+    add += ['!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 1, i32 %d, i8 0, !%d}'
+            % (nxt + 3, oid, INSTANCE_SEMANTIC, nxt, row, nxt + 1),
+            '!%d = !{%s}' % (nxt + 4, ', '.join(ins2)),
+            '!%d = !{%s}' % (nxt + 5, ', '.join(outs + ['!%d' % (nxt + 3)])),
+            '!%d = !{%s}' % (nxt + 6, ', '.join(['!%d' % (nxt + 4), '!%d' % (nxt + 5)] + sig[2:]))]
+    text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['!%d' % (nxt + 6)] + entry[3:]))
+    # The dependence of outputs on inputs: stale now, and optional.
+    lines = [l for l in text.split('\n') if not l.startswith('!dx.viewIdState = ')]
+    fi = next(k for k, l in enumerate(lines) if l.startswith('define void @'))
+    at = fi + 1
+    if lines[at].endswith(':'):
+        at += 1
+    lines[at:at] = ['  %%sp.vi = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  '
+                    '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % iid,
+                    '  call void @dx.op.storeOutput.i32(i32 5, i32 %d, i32 0, i8 0, i32 %%sp.vi)  '
+                    '; StoreOutput(outputSigId,rowIndex,colIndex,value)' % oid]
+    adds = []
+    for key, d in (('@dx.op.loadInput.i32(', 'declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #RQNONE'),
+                   ('@dx.op.storeOutput.i32(', 'declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) #RQNW')):
+        if not any(l.startswith('declare ') and key in l for l in lines):
+            adds += ['', '; Function Attrs: ' + _ATTR_TEXT[d.rsplit(' ', 1)[1]], d]
+    last = max(k for k, l in enumerate(lines) if l.startswith('declare ') or l == '}')
+    lines[last + 1:last + 1] = adds
+    text = '\n'.join(lines)
+    return _resolve_attrs(text.rstrip('\n') + '\n' + '\n'.join(add) + '\n')
 
 
 def _ps_entry(text, outputs, cs_props=None):
@@ -364,10 +462,10 @@ def _ps_entry(text, outputs, cs_props=None):
     return text.rstrip('\n') + '\n' + '\n'.join(add) + '\n'
 
 
-def split(text, tightened=False):
+def split(text, tightened=False, vsrows=0):
     if _pixel(text):
-        text, pos_id, prim_id, per_sample = _ps_prepare(text)
-        ps_inputs = (pos_id, prim_id)
+        text, pos_id, prim_id, inst_id, per_sample, inst_row = _ps_prepare(text, vsrows)
+        ps_inputs = (pos_id, prim_id, inst_id)
     else:
         ps_inputs, per_sample = None, False
     m = Module(text)
@@ -401,7 +499,7 @@ def split(text, tightened=False):
         nothing."""
         t2 = None if tightened else _tighten(text)
         if t2 is not None and t2 != text:
-            return split(t2, True)
+            return split(t2, True, vsrows)
         raise Unsupported(why)
     for l in qblocks:
         if S.label not in dom[l]:
@@ -498,7 +596,7 @@ def split(text, tightened=False):
                 # Between the query's ops, not in its body: tightened (0.89.0).
                 t2 = None if tightened else _tighten(text)
                 if t2 is not None and t2 != text:
-                    return split(t2, True)
+                    return split(t2, True, vsrows)
                 raise Unsupported(bad)
 
     # What each part needs from before it: rebuilt, or stored and loaded.
@@ -829,13 +927,15 @@ def split(text, tightened=False):
                   'sp.acount:']
             atomic(o, '%sp.c0', 0, '0', '1')
             o += ['  ret void', '', 'sp.anode:']
-        pos, prim = ps_inputs
+        pos, prim, inst = ps_inputs
         o.append('  %%sp.px = call float @dx.op.loadInput.f32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  '
                  '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % pos)
         o.append('  %%sp.py = call float @dx.op.loadInput.f32(i32 4, i32 %d, i32 0, i8 1, i32 undef)  '
                  '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % pos)
         o.append('  %%sp.kp = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  '
                  '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % prim)
+        o.append('  %%sp.ki = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  '
+                 '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % inst)
         if per_sample:
             o.append('  %sp.ks = call i32 @dx.op.sampleIndex.i32(i32 90)  ; SampleIndex()')
         else:
@@ -843,37 +943,41 @@ def split(text, tightened=False):
         o += ['  %sp.kx = fptoui float %sp.px to i32', '  %sp.ky = fptoui float %sp.py to i32',
               '  %sp.k1 = mul i32 %sp.kx, 73856093', '  %sp.k2 = mul i32 %sp.ky, 19349663',
               '  %sp.k3 = xor i32 %sp.k1, %sp.k2', '  %sp.k4 = xor i32 %sp.k3, %sp.kp',
-              '  %sp.kh = and i32 %sp.k4, %sp.mask', '  %sp.k5 = shl i32 %sp.kh, 2',
+              '  %sp.k6 = mul i32 %sp.ki, 83492791', '  %sp.k7 = xor i32 %sp.k4, %sp.k6',
+              '  %sp.kh = and i32 %sp.k7, %sp.mask', '  %sp.k5 = shl i32 %sp.kh, 2',
               '  %%sp.ho = add i32 %%sp.k5, %d' % _HDR]
+        keys = ('%sp.kx', '%sp.ky', '%sp.kp', '%sp.ks', '%sp.ki')
         if which == 'A':
             atomic(o, '%sp.n0', 0, '0', '1')
             o += ['  %sp.ok = icmp ult i32 %sp.n0, %sp.cap', '  %sp.n = select i1 %sp.ok, i32 %sp.n0, i32 %sp.cap',
                   '  %%sp.s1 = mul i32 %%sp.n, %d' % stride, '  %sp.nd = add i32 %sp.nb, %sp.s1',
                   '  %%sp.tb = add i32 %%sp.nd, %d' % (4 * _PS_KEY)]
-            for k, v in enumerate(('%sp.kx', '%sp.ky', '%sp.kp', '%sp.ks')):
+            for k, v in enumerate(keys):
                 a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * k))
                 raw_store(o, a, v)
             # A node past the pool's end is never linked: its head is a
             # spare dword of the header.
             o.append('  %sp.hl = select i1 %sp.ok, i32 %sp.ho, i32 20')
             atomic(o, '%sp.hp', 8, '%sp.hl', '%sp.n')
-            a = fresh('a'); o.append('  %s = add i32 %%sp.nd, 16' % a)
+            a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * len(keys)))
             raw_store(o, a, '%sp.hp')
             return
-        # B: walk the list for the node of this pixel, primitive and sample.
+        # B: walk the list for the node of this pixel, primitive, sample and
+        # instance.
         raw_load(o, '%sp.ho', '%sp.f0')
         o += ['  br label %sp.bl', '', 'sp.bl:',
               '  %sp.bn = phi i32 [ %sp.f0, %sp.bentry ], [ %sp.bx, %sp.bc ]',
               '  %sp.be = icmp eq i32 %sp.bn, -1', '  br i1 %sp.be, label %sp.bz, label %sp.bk', '', 'sp.bk:',
               '  %%sp.s1 = mul i32 %%sp.bn, %d' % stride, '  %sp.nd = add i32 %sp.nb, %sp.s1']
         eqs = []
-        for k, v in enumerate(('%sp.kx', '%sp.ky', '%sp.kp', '%sp.ks')):
+        for k, v in enumerate(keys):
             a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * k))
             w = fresh('l'); raw_load(o, a, w)
             e = fresh('k'); o.append('  %s = icmp eq i32 %s, %s' % (e, w, v)); eqs.append(e)
         o += ['  %%sp.e1 = and i1 %s, %s' % (eqs[0], eqs[1]), '  %%sp.e2 = and i1 %%sp.e1, %s' % eqs[2],
-              '  %%sp.e3 = and i1 %%sp.e2, %s' % eqs[3], '  br i1 %sp.e3, label %sp.bz, label %sp.bc', '', 'sp.bc:']
-        a = fresh('a'); o.append('  %s = add i32 %%sp.nd, 16' % a)
+              '  %%sp.e3 = and i1 %%sp.e2, %s' % eqs[3], '  %%sp.e4 = and i1 %%sp.e3, %s' % eqs[4],
+              '  br i1 %sp.e4, label %sp.bz, label %sp.bc', '', 'sp.bc:']
+        a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * len(keys)))
         raw_load(o, a, '%sp.bx')
         o += ['  br label %sp.bl', '', 'sp.bz:', '  %sp.bf = phi i32 [ 0, %sp.bl ], [ %sp.bn, %sp.bk ]',
               '  %%sp.s3 = mul i32 %%sp.bf, %d' % stride, '  %sp.s4 = add i32 %sp.nb, %sp.s3',
@@ -1385,6 +1489,7 @@ def split(text, tightened=False):
             'saved': [g for g, _t, _n, _e, _o in saved], 'loop': bool(loop_h)}
     if ps:
         info['pixel'] = True
+        info['inst_row'] = inst_row
         return (_ps_entry(_module(text, fn, A, sm66), False), _ps_entry(_module(text, fn, Q, sm66), True, True),
                 _module(text, fn, Bt, sm66), info)
     return (_module(text, fn, A, sm66), _module(text, fn, Q, sm66), _module(text, fn, Bt, sm66), info)

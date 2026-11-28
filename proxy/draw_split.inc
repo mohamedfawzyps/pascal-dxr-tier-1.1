@@ -128,13 +128,24 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     if (!dxch::Disassemble(desc->PS.pShaderBytecode, (size_t)desc->PS.BytecodeLength, &text, &err))
         return fail("it could not be disassembled: " + err);
     if (!rq::FoldNvapi(llm::Normalize(text), &folded, &err)) return fail(err);
-    const rq::SplitResult s = rq::SplitAtQuery(folded);
+    // The vertex shader passes the instance on (0.92.0): SV_PrimitiveID
+    // starts again each instance, so the key needs it, and nothing in a pixel
+    // shader gives it. Its row is past the vertex shader's outputs.
+    if (!desc->VS.pShaderBytecode) return fail("no vertex shader");
+    std::string vsText;
+    if (!dxch::Disassemble(desc->VS.pShaderBytecode, (size_t)desc->VS.BytecodeLength, &vsText, &err))
+        return fail("its vertex shader could not be disassembled: " + err);
+    vsText = llm::Normalize(vsText);
+    const rq::SplitResult s = rq::SplitAtQuery(folded, rq::VsOutputRows(vsText));
     if (!s.ok) return fail(s.error);
     if (!s.pixel) return fail("the split did not take it for a pixel shader");
-    std::vector<uint8_t> a, b, qb;
+    std::string vsOut;
+    if (!rq::InstanceVs(vsText, s.instRow, &vsOut, &err)) return fail(err);
+    std::vector<uint8_t> a, b, qb, vs;
     if (!AssembleParts(s.a, &a, &err)) return fail("the part before the query does not assemble: " + err);
     if (!AssembleParts(s.b, &b, &err)) return fail("the part after the query does not assemble: " + err);
     if (!AssembleParts(s.q, &qb, &err)) return fail("the query part does not assemble: " + err);
+    if (!AssembleParts(vsOut, &vs, &err)) return fail("the vertex shader passing the instance does not assemble: " + err);
 
     auto* self = new (std::nothrow) Dxr11DrawPso();
     if (!self) return fail("out of memory");
@@ -161,6 +172,8 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     // Pass 1 (and 0): part A, nothing written but the nodes, nothing tested.
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d1 = *desc;
     d1.pRootSignature = self->rs;
+    d1.VS.pShaderBytecode = vs.data();
+    d1.VS.BytecodeLength = vs.size();
     d1.PS.pShaderBytecode = a.data();
     d1.PS.BytecodeLength = a.size();
     d1.CachedPSO = {};
@@ -174,6 +187,8 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     // Pass 2: the draw as the application made it, part B.
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d2 = *desc;
     d2.pRootSignature = self->rs;
+    d2.VS.pShaderBytecode = vs.data();
+    d2.VS.BytecodeLength = vs.size();
     d2.PS.pShaderBytecode = b.data();
     d2.PS.BytecodeLength = b.size();
     d2.CachedPSO = {};

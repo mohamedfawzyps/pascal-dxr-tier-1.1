@@ -23,8 +23,17 @@ struct SplitResult {
     std::vector<std::string> saved;
     bool loops = false;      // the query in a loop: A, Q, B repeat until no thread goes round (0.88.0)
     bool pixel = false;      // a pixel shader (0.91.0): A and B pixel shaders, Q a compute shader over the nodes
+    int instRow = 0;         // the row the instance crosses from the vertex shader in (0.92.0)
 };
 
-SplitResult SplitAtQuery(const std::string& text);
+// vsRows: for a pixel shader, the rows the vertex shader's outputs take
+// (VsOutputRows), so the instance input goes past them.
+SplitResult SplitAtQuery(const std::string& text, int vsRows = 0);
+
+// The vertex shader before a split pixel shader (0.92.0), writing its
+// SV_InstanceID to a nointerpolation output DXR_TIER11_INSTANCE at `row`
+// (SplitResult::instRow). Mirrors split.py's instance_vs.
+int VsOutputRows(const std::string& text);
+bool InstanceVs(const std::string& text, int row, std::string* out, std::string* why);
 
 }  // namespace rq

@@ -1147,32 +1147,51 @@ Write-Host '=== a RayQuery pixel shader, split across its draw (pstest) ==='
 if (-not (Test-Path .\pstest.exe)) { Write-Host '  pstest.exe missing; run build_phase6.bat first.'; $failed++ }
 else {
     $env:DXR_TIER11 = '1'
+    # 0.92.0: the same cases instanced (--inst 3: three instances moved by
+    # SV_InstanceID, each at its own depth, overlapping at one pixel with one
+    # primitive id); =9 leaves the instance out of the key.
     $psCases = @(
-        @{ n = 'ps_base';        d = 'the ray from the pixel and SV_PrimitiveID' },
-        @{ n = 'ps_noprim';      d = 'no SV_PrimitiveID read (the split adds it); a coordinate made again after the query, its derivative' },
-        @{ n = 'ps_around';      d = 'a discard, the query on one side of a branch, an alpha-tested Proceed loop' },
-        @{ n = 'ps_base_sm66';   d = 'the first at Shader Model 6.6' },
-        @{ n = 'ps_around_sm66'; d = 'the third at Shader Model 6.6' })
+        @{ n = 'ps_base';        i = 1; d = 'the ray from the pixel and SV_PrimitiveID' },
+        @{ n = 'ps_noprim';      i = 1; d = 'no SV_PrimitiveID read (the split adds it); a coordinate made again after the query, its derivative' },
+        @{ n = 'ps_around';      i = 1; d = 'a discard, the query on one side of a branch, an alpha-tested Proceed loop' },
+        @{ n = 'ps_base_sm66';   i = 1; d = 'the first at Shader Model 6.6' },
+        @{ n = 'ps_around_sm66'; i = 1; d = 'the third at Shader Model 6.6' },
+        # Not ps_noprim: its frac(uv.x * 7) amplifies how WARP and NVIDIA
+        # interpolate differently (162 pixels apart with no query at all).
+        @{ n = 'ps_inst';        i = 3; d = 'instanced, the ray from a coordinate each instance has its own of' },
+        @{ n = 'ps_base';        i = 3; d = 'instanced' },
+        @{ n = 'ps_around';      i = 3; d = 'instanced' },
+        @{ n = 'ps_around_sm66'; i = 3; d = 'instanced, at Shader Model 6.6' })
     foreach ($c in $psCases) {
-        $a = "ps_$($c.n)_a.bin"; $b = "ps_$($c.n)_b.bin"
-        & .\pstest.exe warp $a --ps "phase6\cases\$($c.n).hlsl" | Out-Null
-        & .\pstest.exe hw $b --ps "phase6\cases\$($c.n).hlsl" | Out-Null
+        $tag = "$($c.n)_i$($c.i)"
+        $a = "ps_${tag}_a.bin"; $b = "ps_${tag}_b.bin"
+        $args6 = @('--ps', "phase6\cases\$($c.n).hlsl", '--inst', "$($c.i)")
+        & .\pstest.exe warp $a @args6 | Out-Null
+        & .\pstest.exe hw $b @args6 | Out-Null
         $diff = & .\pstest.exe diff $a $b 2>&1
         $line = ($diff | Select-String 'pixels drawn').Line
-        if ($diff -match 'RESULT: MATCH') { Write-Host "  $($c.n) : PASS ($($c.d)): $line" }
-        else { Write-Host "  $($c.n) : FAIL ($($c.d)): $line"; $failed++ }
-        foreach ($p in @('7', '8')) {
+        $name = if ($c.i -gt 1) { "$($c.n) x$($c.i)" } else { $c.n }
+        if ($diff -match 'RESULT: MATCH') { Write-Host "  $name : PASS ($($c.d)): $line" }
+        else { Write-Host "  $name : FAIL ($($c.d)): $line"; $failed++ }
+        $poisons = if ($c.i -gt 1) { @('7', '9') } else { @('7', '8') }
+        foreach ($p in $poisons) {
             $env:DXR_TIER11_SPLITPOISON = $p
-            & .\pstest.exe hw $b --ps "phase6\cases\$($c.n).hlsl" | Out-Null
+            & .\pstest.exe hw $b @args6 | Out-Null
             Remove-Item env:DXR_TIER11_SPLITPOISON
             $diff = & .\pstest.exe diff $a $b 2>&1
-            if ($diff -match 'RESULT: DIVERGE') { Write-Host "  $($c.n), DXR_TIER11_SPLITPOISON=${p}: diverges" }
+            if ($diff -match 'RESULT: DIVERGE') { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: diverges" }
             elseif ($p -eq '8' -and $c.n -eq 'ps_noprim') {
                 # Its ray reads no primitive, so another primitive's node at
                 # the pixel holds the same answer: not a check this case can make.
-                Write-Host "  $($c.n), DXR_TIER11_SPLITPOISON=8: matches, its ray does not depend on the primitive"
+                Write-Host "  $name, DXR_TIER11_SPLITPOISON=8: matches, its ray does not depend on the primitive"
             }
-            else { Write-Host "  POISON NOT SEEN: $($c.n), DXR_TIER11_SPLITPOISON=$p"; $failed++ }
+            elseif ($p -eq '9' -and $c.n -ne 'ps_inst') {
+                # Its ray is the pixel's and the primitive's, the same for
+                # every instance there: another instance's node holds the same.
+                # ps_inst is the case that can see it.
+                Write-Host "  $name, DXR_TIER11_SPLITPOISON=9: matches, its ray does not depend on the instance"
+            }
+            else { Write-Host "  POISON NOT SEEN: $name, DXR_TIER11_SPLITPOISON=$p"; $failed++ }
         }
         Remove-Item $a, $b -ErrorAction SilentlyContinue
     }

@@ -334,6 +334,11 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   of a pixel shader (the rounds of 0.88.0 over passes), an output before the
   query, the stream form `CreatePipelineState`, geometry and tessellation
   stages, a pixel shader without `SV_Position`.
+- b. Instanced draws DONE 0.92.0: the vertex shader of the shim's passes
+  rewritten to write its `SV_InstanceID` to a nointerpolation
+  `DXR_TIER11_INSTANCE` past its outputs, the key six dwords with the
+  instance. `ps_inst` instanced matches WARP, poison 9 (no instance in the
+  key) diverges. Next: indirect draws.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

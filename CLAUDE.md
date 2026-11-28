@@ -165,6 +165,16 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.92.0: PLAN STEP 6 b, INSTANCED DRAWS OF A RAYQUERY PIXEL SHADER.** The
+shim rewrites the pipeline's vertex shader for its own passes to write its
+`SV_InstanceID` to a nointerpolation output `DXR_TIER11_INSTANCE` past its
+outputs (`instance_vs` / `InstanceVs`), and the key gains the instance.
+`ps_inst` instanced matches WARP, poison 9 diverges. **A test of an
+interpolated value against WARP needs a query-free control:** `ps_noprim`
+instanced is 162 pixels apart with no query at all, NVIDIA and WARP
+interpolating a moved coordinate differently, amplified by `frac(x * 7)`.
+NEXT: step 6 b, indirect draws.
+
 **0.91.0: PLAN STEP 6 a, A RAYQUERY PIXEL SHADER, UNMODIFIED, DRAWS ON THE
 1070.** `CreateGraphicsPipelineState` splits it across its draw: pass 0
 counts the invocations (part A in a count mode, read back, the draw to

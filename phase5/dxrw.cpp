@@ -163,7 +163,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
             return 2;
         }
-        auto s = rq::SplitAtQuery(folded);
+        // [vsrows]: the rows the vertex shader's outputs take, for a pixel
+        // shader (0.92.0).
+        auto s = rq::SplitAtQuery(folded, argc >= 7 ? std::atoi(argv[6]) : 0);
         if (!s.ok) { std::fprintf(stderr, "REFUSED: %s\n", s.error.c_str()); return 2; }
         if (!WriteAll(argv[3], s.a) || !WriteAll(argv[4], s.q) || !WriteAll(argv[5], s.b)) {
             std::printf("cannot write the parts\n");
@@ -171,9 +173,26 @@ int main(int argc, char** argv) {
         }
         std::string saved;
         for (const auto& n : s.saved) saved += (saved.empty() ? "" : ", ") + n;
-        std::printf("split %s: %u dwords a thread (%u values stored), %u a group (%s)%s\n", argv[2], s.K,
+        std::printf("split %s: %u dwords a thread (%u values stored), %u a group (%s)%s%s\n", argv[2], s.K,
                     s.stored, s.G, saved.empty() ? "no groupshared saved" : saved.c_str(),
-                    s.loops ? ", in a loop" : "");
+                    s.loops ? ", in a loop" : "",
+                    s.pixel ? (", the instance at row " + std::to_string(s.instRow)).c_str() : "");
+        return 0;
+    }
+    if (argc >= 5 && std::string(argv[1]) == "instvs") {
+        // The vertex shader before a split pixel shader, writing its instance
+        // at <row> (0.92.0): <in.ll> <out.ll> <row>.
+        std::string raw;
+        if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
+        const std::string text = llm::Normalize(raw);
+        std::string out, why;
+        if (!rq::InstanceVs(text, std::atoi(argv[4]), &out, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        if (!WriteAll(argv[3], out)) { std::printf("cannot write %s\n", argv[3]); return 1; }
+        std::printf("instance %s -> %s at row %d (outputs took %d rows)\n", argv[2], argv[3], std::atoi(argv[4]),
+                    rq::VsOutputRows(text));
         return 0;
     }
     if (argc >= 6 && std::string(argv[1]) == "pointraygen") {
