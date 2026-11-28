@@ -1189,7 +1189,14 @@ else {
            d = 'ddx and ddy of the result and of a carried product, at Shader Model 6.6' },
         @{ n = 'ps_deriv';       x = @('--inst', '3'); p = @('7', '12'); m = @{}; d = 'instanced' },
         @{ n = 'ps_deriv_sm66';  x = @('--indirect', '--inst', '3'); p = @('7', '12'); m = @{};
-           d = 'an indirect draw of instanced commands' })
+           d = 'an indirect draw of instanced commands' },
+        # 0.95.0: the query in a loop, rounds of A, Q and B over the draw,
+        # the outputs written by part F; =6 stops after the first round.
+        @{ n = 'ps_loop';        x = @(); p = @('6', '7'); m = @{};
+           d = 'the query in a loop of a varying trip count, a discard after it' },
+        @{ n = 'ps_loop_sm66';   x = @(); p = @('6', '7'); m = @{}; d = 'the same at Shader Model 6.6' },
+        @{ n = 'ps_loop';        x = @('--count', '--inst', '3'); p = @('6', '7', '10', '11'); m = @{};
+           d = 'an indirect draw of instanced commands, a count buffer' })
     $k = 0
     foreach ($c in $psCases) {
         $k++

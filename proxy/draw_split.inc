@@ -49,6 +49,7 @@ Dxr11DrawPso::~Dxr11DrawPso() {
     if (m_countRs) m_countRs->Release();
     if (pass1) pass1->Release();
     if (pass2) pass2->Release();
+    if (passB) passB->Release();
     if (qCarrier) qCarrier->Release();
     if (rs) rs->Release();
 }
@@ -237,9 +238,11 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     if (!s.pixel) return fail("the split did not take it for a pixel shader");
     std::string vsOut;
     if (!rq::InstanceVs(vsText, s.instRow, &vsOut, &err)) return fail(err);
-    std::vector<uint8_t> a, b, qb, vs;
+    std::vector<uint8_t> a, b, qb, vs, fpart;
     if (!AssembleParts(s.a, &a, &err)) return fail("the part before the query does not assemble: " + err);
     if (!AssembleParts(s.b, &b, &err)) return fail("the part after the query does not assemble: " + err);
+    if (s.loops && !AssembleParts(s.f, &fpart, &err))
+        return fail("the part writing the outputs does not assemble: " + err);
     if (!AssembleParts(s.q, &qb, &err)) return fail("the query part does not assemble: " + err);
     if (!AssembleParts(vsOut, &vs, &err)) return fail("the vertex shader passing the instance does not assemble: " + err);
 
@@ -281,13 +284,24 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     d1.DepthStencilState.StencilEnable = FALSE;
     HRESULT hr = dev->CreateGraphicsPipelineState(&d1, IID_PPV_ARGS(&self->pass1));
     if (FAILED(hr)) return bail(hrText("its first pass", hr));
-    // Pass 2: the draw as the application made it, part B.
+    self->loops = s.loops;
+    if (s.loops) {
+        // The query in a loop (0.95.0): B every round as A runs, nothing
+        // written but the nodes, nothing tested.
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC db = d1;
+        db.PS.pShaderBytecode = b.data();
+        db.PS.BytecodeLength = b.size();
+        hr = dev->CreateGraphicsPipelineState(&db, IID_PPV_ARGS(&self->passB));
+        if (FAILED(hr)) return bail(hrText("its rounds' second pass", hr));
+    }
+    // Pass 2: the draw as the application made it, part B; with the query in
+    // a loop, part F.
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d2 = *desc;
     d2.pRootSignature = self->rs;
     d2.VS.pShaderBytecode = vs.data();
     d2.VS.BytecodeLength = vs.size();
-    d2.PS.pShaderBytecode = b.data();
-    d2.PS.BytecodeLength = b.size();
+    d2.PS.pShaderBytecode = s.loops ? fpart.data() : b.data();
+    d2.PS.BytecodeLength = s.loops ? fpart.size() : b.size();
     d2.CachedPSO = {};
     hr = dev->CreateGraphicsPipelineState(&d2, IID_PPV_ARGS(&self->pass2));
     if (FAILED(hr)) return bail(hrText("its second pass", hr));
@@ -306,6 +320,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     carrier->SetPrivateDataInterface(IID_Dxr11DrawPso, self);
     self->Release();   // the carrier holds it
     ProxyLog("[dxr-tier-11-proxy-log] RayQuery pixel shader SPLIT across its draw: %u dwords a node "
-             "(%u values carried past the query)\n", s.K, s.stored);
+             "(%u values carried past the query)%s\n", s.K, s.stored,
+             s.loops ? ", the query in a loop: drawn in rounds, its outputs written by a last pass" : "");
     return carrier;
 }

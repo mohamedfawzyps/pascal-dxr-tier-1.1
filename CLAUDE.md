@@ -165,6 +165,15 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.95.0: PLAN STEP 6 b, A QUERY IN A LOOP OF A RAYQUERY PIXEL SHADER.**
+Rounds of A, Q and B over the draw at submit, as 0.88.0 does over a
+dispatch, a later round's A finding its node by key. **Outputs from rounds
+would reach the output merger out of primitive order**, so B stores them in
+the node and a new last pass, part F, on the application's state, writes
+them. The region now ends where the query's ops end when DXC puts them all
+in a loop's header block. `ps_loop` and `ps_loop_sm66` match WARP, poison 6
+diverges. NEXT: step 6 b, an output before the query.
+
 **0.94.0: PLAN STEP 6 b, A DERIVATIVE OF A CARRIED VALUE IN A RAYQUERY
 PIXEL SHADER.** Helper nodes: at part A's join, where the quad has come
 together again, every lane writes its own node and its three neighbours'

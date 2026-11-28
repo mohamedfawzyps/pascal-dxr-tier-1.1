@@ -24,6 +24,44 @@ not.
 
 ---
 
+## 0.95.0
+
+**Plan step 6 b, fourth part: a RayQuery pixel shader with its query in a
+loop is drawn.** Refused by name since 0.91.0.
+
+- **Rounds over the draw, as 0.88.0 runs them over a dispatch.** Round 0:
+  part A allocates its node, Q, then part B; a later round (its number at
+  pool header byte 24, 12 being the count mode) has part A find its node by
+  key, as B does, and resume at the loop's header; B's edges back to it
+  store the resume state and raise the "again" flag (byte 16), read back
+  after every round, a fence wait between rounds. A and B run with nothing
+  written but the nodes and nothing tested.
+- **Part F, new: the outputs written in one last pass, the draw as the
+  application made it.** An invocation leaving the loop in a later round
+  than another would reach the output merger out of its primitive's order,
+  so B no longer writes its outputs: each `storeOutput` goes to the node
+  (a word per component written), a `discard` to a word by atomic OR, and
+  finishing sets a "done" word. F finds its node and writes the outputs, or
+  discards (no node, not done, or discarded). Both rewriters, byte-identical,
+  all four parts compared.
+- **The query region now ends where the query's ops end when they are all
+  in one block** (`_end_region` / `EndRegion`). DXC put the loop's query in
+  its header, which branches out of the loop, so the nearest block after
+  the ops was past the whole loop and the split refused. Tried only where
+  the split would refuse, so nothing that split before changes; compute
+  shaders of that shape split now too.
+- **Refused by name:** with the query in a loop, a derivative after it of a
+  carried value (helper nodes and rounds together), and an output written
+  at a row computed at run time. Still refused, as in compute (0.88.0):
+  committed reads inside a branch that leaves the loop, which put the
+  region's exit past the loop.
+- **Tests.** `ps_loop` (a trip count from the primitive and from what the
+  queries find, a `break`, a `discard` after the loop) and `ps_loop_sm66`
+  match WARP, 9550 pixels drawn; so does `ps_loop` as an indirect draw of
+  instanced commands with a count buffer. `DXR_TIER11_SPLITPOISON=6` (no
+  round after the first) diverges, and 7, 10 and 11 as before. Rewriter
+  checks 142 of 142.
+
 ## 0.94.0
 
 **Plan step 6 b, third part: a derivative after the query of a value

@@ -177,6 +177,37 @@ _MUTATE = (179, 180, 181, 182, 183)   # TraceRayInline, Proceed, Abort, the two 
 _COMMITTED = (184, 189, 192, 194, 200, 207, 208, 209, 210, 215)
 
 
+def _end_region(text):
+    """Every query op in one block (0.95.0: DXC puts a loop's query in its
+    header, which branches out of the loop, so the block after the ops is
+    past the whole loop): that block split after its last query op, so the
+    region ends there. Tried only where the split would refuse; the text
+    unchanged when it does not apply."""
+    if 'sp.qe:' in text:
+        return text
+    m = Module(text)
+    fn = m.functions[0]
+    qb = [b for b in fn.blocks if any(i.dxop in _QUERY_OPS for i in b.instrs)]
+    if len(qb) != 1:
+        return text
+    b = qb[0]
+    last = max(k for k, i in enumerate(b.instrs) if i.dxop in _QUERY_OPS)
+    if last + 1 >= len(b.instrs):
+        return text
+    before, after = {}, {}
+    before[b.instrs[last + 1].index] = ['  br label %sp.qe', '', 'sp.qe:']
+    for s in b.successors():
+        for i in fn.block(s).instrs:
+            if i.is_phi:
+                after[i.index] = re.sub(r'(,\s*)%s(\s*\])' % re.escape(b.label), r'\g<1>%sp.qe\g<2>',
+                                        after.get(i.index, i.line))
+    out = []
+    for k, l in enumerate(m.lines):
+        out += before.get(k, [])
+        out.append(after.get(k, l))
+    return '\n'.join(out)
+
+
 def _tighten(text):
     """A barrier, wave op or groupshared access between a query's ops but
     outside its Proceed body (0.89.0): the query's allocation and trace move
@@ -504,6 +535,9 @@ def split(text, tightened=False, vsrows=0):
         t2 = None if tightened else _tighten(text)
         if t2 is not None and t2 != text:
             return split(t2, True, vsrows)
+        t3 = _end_region(text)
+        if t3 != text:
+            return split(t3, True, vsrows)
         raise Unsupported(why)
     for l in qblocks:
         if S.label not in dom[l]:
@@ -551,8 +585,6 @@ def split(text, tightened=False, vsrows=0):
         loop_h = best[0]
         if loop_h == P or (loop_h in R and loop_h != S.label):
             raise Unsupported('a query whose region ends at its loop\'s header')
-    if ps and loop_h:
-        raise Unsupported('a query inside a loop of a pixel shader')
     Bpart = _reach(fn, P, loop_h)
     if Bpart & R or S.label in Bpart:
         return retry('the query region is reached again after its exit')
@@ -814,6 +846,34 @@ def split(text, tightened=False, vsrows=0):
     for u in rvals:
         field[u] = K
         K += _DWORDS[_type_of(defs[u])]
+    # A pixel shader's query in a loop (0.95.0): B runs in rounds, and an
+    # invocation leaving the loop in a later round would reach the output
+    # merger out of its primitive's order, so what B outputs waits in the node
+    # for part F, the draw as the application made it: a word saying B
+    # finished, one saying it discarded, then each output component it writes.
+    outw, outs = {}, []
+    w_done = w_disc = None
+    if ps and loop_h:
+        if helpers:
+            raise Unsupported('a pixel shader with its query in a loop taking a derivative after it of a value '
+                              'carried across it')
+        w_done, w_disc = K, K + 1
+        K += 2
+        for b in fn.blocks:
+            if b.label not in Bpart:
+                continue
+            for i in b.instrs:
+                if i.dxop != 5:
+                    continue
+                m = re.search(r'@dx\.op\.storeOutput\.(\w+)\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) ', i.body)
+                if not m:
+                    raise Unsupported('a pixel shader writing an output at a row computed at run time, with its '
+                                      'query in a loop')
+                key = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+                if key not in outw:
+                    outw[key] = K
+                    outs.append(key + (m.group(1), m.group(5)))
+                    K += 1
 
     # Groupshared arrays part B reads that part A wrote: saved per group.
     # DXC leaves every one a scalar or a one-dimensional array of scalars
@@ -991,10 +1051,17 @@ def split(text, tightened=False, vsrows=0):
               '  %%sp.ho = add i32 %%sp.k5, %d' % _HDR]
         keys = ('%sp.kx', '%sp.ky', '%sp.kp', '%sp.ks', '%sp.ki', '%sp.kd')
         if which == 'A':
+            # A query in a loop (0.95.0): round 0 allocates the node, a later
+            # round finds it by key, as B does, and resumes from it.
+            tb = '%sp.tba' if loop_h else '%sp.tb'
+            if loop_h:
+                raw_load(o, '24', '%sp.rnd')
+                o += ['  %sp.rn0 = icmp eq i32 %sp.rnd, 0',
+                      '  br i1 %sp.rn0, label %sp.analloc, label %sp.anfind', '', 'sp.analloc:']
             atomic(o, '%sp.n0', 0, '0', '4' if helpers else '1')
             o += ['  %sp.ok = icmp ult i32 %sp.n0, %sp.cap', '  %sp.n = select i1 %sp.ok, i32 %sp.n0, i32 %sp.cap',
                   '  %%sp.s1 = mul i32 %%sp.n, %d' % stride, '  %sp.nd = add i32 %sp.nb, %sp.s1',
-                  '  %%sp.tb = add i32 %%sp.nd, %d' % (4 * _PS_KEY)]
+                  '  %s = add i32 %%sp.nd, %d' % (tb, 4 * _PS_KEY)]
             for k, v in enumerate(keys):
                 a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * k))
                 raw_store(o, a, v)
@@ -1004,27 +1071,43 @@ def split(text, tightened=False, vsrows=0):
             atomic(o, '%sp.hp', 8, '%sp.hl', '%sp.n')
             a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * len(keys)))
             raw_store(o, a, '%sp.hp')
+            if loop_h:
+                o += ['  br label %sp.anj', '', 'sp.anfind:']
+                find(o, keys, stride, 'sp.anfind', lambda x: 'sp.af' + x)
+                o += ['  br label %sp.anj', '', 'sp.anj:',
+                      '  %sp.tb = phi i32 [ %sp.tba, %sp.analloc ], [ %sp.aftb, %sp.afbz ]']
             return
-        # B: walk the list for the node of this pixel, primitive, sample and
-        # instance.
-        raw_load(o, '%sp.ho', '%sp.f0')
-        o += ['  br label %sp.bl', '', 'sp.bl:',
-              '  %sp.bn = phi i32 [ %sp.f0, %sp.bentry ], [ %sp.bx, %sp.bc ]',
-              '  %sp.be = icmp eq i32 %sp.bn, -1', '  br i1 %sp.be, label %sp.bz, label %sp.bk', '', 'sp.bk:',
-              '  %%sp.s1 = mul i32 %%sp.bn, %d' % stride, '  %sp.nd = add i32 %sp.nb, %sp.s1']
+        # B (and F, 0.95.0): walk the list for the node of this pixel,
+        # primitive, sample, instance and draw.
+        find(o, keys, stride, 'sp.bentry', lambda x: 'sp.' + x)
+
+    def find(o, keys, stride, entry, n):
+        # The lookup, its names through `n`: B's are sp.bl, sp.tb and so on.
+        raw_load(o, '%sp.ho', '%' + n('f0'))
+        o += ['  br label %%%s' % n('bl'), '', '%s:' % n('bl'),
+              '  %%%s = phi i32 [ %%%s, %%%s ], [ %%%s, %%%s ]' % (n('bn'), n('f0'), entry, n('bx'), n('bc')),
+              '  %%%s = icmp eq i32 %%%s, -1' % (n('be'), n('bn')),
+              '  br i1 %%%s, label %%%s, label %%%s' % (n('be'), n('bz'), n('bk')), '', '%s:' % n('bk'),
+              '  %%%s = mul i32 %%%s, %d' % (n('s1'), n('bn'), stride),
+              '  %%%s = add i32 %%sp.nb, %%%s' % (n('nd'), n('s1'))]
         eqs = []
         for k, v in enumerate(keys):
-            a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * k))
+            a = fresh('a'); o.append('  %s = add i32 %%%s, %d' % (a, n('nd'), 4 * k))
             w = fresh('l'); raw_load(o, a, w)
             e = fresh('k'); o.append('  %s = icmp eq i32 %s, %s' % (e, w, v)); eqs.append(e)
-        o += ['  %%sp.e1 = and i1 %s, %s' % (eqs[0], eqs[1]), '  %%sp.e2 = and i1 %%sp.e1, %s' % eqs[2],
-              '  %%sp.e3 = and i1 %%sp.e2, %s' % eqs[3], '  %%sp.e4 = and i1 %%sp.e3, %s' % eqs[4],
-              '  %%sp.e5 = and i1 %%sp.e4, %s' % eqs[5], '  br i1 %sp.e5, label %sp.bz, label %sp.bc', '', 'sp.bc:']
-        a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * len(keys)))
-        raw_load(o, a, '%sp.bx')
-        o += ['  br label %sp.bl', '', 'sp.bz:', '  %sp.bf = phi i32 [ 0, %sp.bl ], [ %sp.bn, %sp.bk ]',
-              '  %%sp.s3 = mul i32 %%sp.bf, %d' % stride, '  %sp.s4 = add i32 %sp.nb, %sp.s3',
-              '  %%sp.tb = add i32 %%sp.s4, %d' % (4 * _PS_KEY)]
+        o += ['  %%%s = and i1 %s, %s' % (n('e1'), eqs[0], eqs[1]),
+              '  %%%s = and i1 %%%s, %s' % (n('e2'), n('e1'), eqs[2]),
+              '  %%%s = and i1 %%%s, %s' % (n('e3'), n('e2'), eqs[3]),
+              '  %%%s = and i1 %%%s, %s' % (n('e4'), n('e3'), eqs[4]),
+              '  %%%s = and i1 %%%s, %s' % (n('e5'), n('e4'), eqs[5]),
+              '  br i1 %%%s, label %%%s, label %%%s' % (n('e5'), n('bz'), n('bc')), '', '%s:' % n('bc')]
+        a = fresh('a'); o.append('  %s = add i32 %%%s, %d' % (a, n('nd'), 4 * len(keys)))
+        raw_load(o, a, '%' + n('bx'))
+        o += ['  br label %%%s' % n('bl'), '', '%s:' % n('bz'),
+              '  %%%s = phi i32 [ 0, %%%s ], [ %%%s, %%%s ]' % (n('bf'), n('bl'), n('bn'), n('bk')),
+              '  %%%s = mul i32 %%%s, %d' % (n('s3'), n('bf'), stride),
+              '  %%%s = add i32 %%sp.nb, %%%s' % (n('s4'), n('s3')),
+              '  %%%s = add i32 %%%s, %d' % (n('tb'), n('s4'), 4 * _PS_KEY)]
 
     def prologue(o, which='A'):
         if ps:
@@ -1328,7 +1411,8 @@ def split(text, tightened=False, vsrows=0):
         o = ['sp.aentry:'] + [i.line for i in allocas]
         prologue(o)
         o += [defs[u].line for u in hoist]
-        raw_load(o, '12', '%sp.rd')
+        # A pixel shader's round is at 24 (0.95.0): 12 is its count mode.
+        raw_load(o, '24' if ps else '12', '%sp.rd')
         o += ['  %sp.rc = icmp eq i32 %sp.rd, 0', '  br i1 %sp.rc, label %sp.afirst, label %sp.aresume', '',
               'sp.afirst:']
         raw_store(o, '%sp.tb', '0')
@@ -1529,7 +1613,7 @@ def split(text, tightened=False, vsrows=0):
         # the query: discarded in A, so discarded here, its values zeros (a
         # helper lane goes on with them, for its neighbours' derivatives).
         ['  call void @dx.op.discard(i32 82, i1 true)  ; Discard(condition)', '  br label %sp.bgo']
-        if ps else ['  br label %sp.bjoin' if loop_h else '  ret void']) + ['', 'sp.bgo:']
+        if ps and not loop_h else ['  br label %sp.bjoin' if loop_h else '  ret void']) + ['', 'sp.bgo:']
     load_all(Bt, 'B')
     local_copy(Bt, False, 'sp.bgo', carry['B'])
     rebuilt(Bt, 'B')
@@ -1551,7 +1635,23 @@ def split(text, tightened=False, vsrows=0):
         for l in lines:
             if label in resume:
                 l = re.sub(r'label %s(?![\w.$-])' % re.escape(loop_h), 'label %%sp.bres%d' % resume.index(label), l)
+            if ps:
+                # A pixel shader (0.95.0): its outputs and its discard wait in
+                # the node for part F; finishing says so.
+                m = re.search(r'@dx\.op\.storeOutput\.\w+\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) ([^)]+)\)',
+                              l)
+                if m:
+                    ws = to_words(out, m.group(5).strip(), m.group(4))
+                    raw_store(out, addr(out, outw[(int(m.group(1)), int(m.group(2)), int(m.group(3)))]), ws[0])
+                    continue
+                m = re.search(r'@dx\.op\.discard\(i32 82, i1 ([^)]+)\)', l)
+                if m:
+                    w = fresh('w'); out.append('  %s = zext i1 %s to i32' % (w, m.group(1).strip()))
+                    atomic(out, fresh('d'), 2, addr(out, w_disc), w)
+                    continue
             if l.strip() == 'ret void':
+                if ps:
+                    raw_store(out, addr(out, w_done), '1')
                 raw_store(out, '%sp.tb', '0')
                 l = '  br label %sp.bjoin'
             out.append(l)
@@ -1597,6 +1697,29 @@ def split(text, tightened=False, vsrows=0):
     if ps:
         info['pixel'] = True
         info['inst_row'] = inst_row
+        if loop_h:
+            # Part F (0.95.0): the draw as the application made it, each
+            # invocation writing what B left in its node, or discarding.
+            F = ['sp.bentry:']
+            prologue(F, 'B')
+            raw_load(F, addr(F, w_done), '%sp.fd')
+            raw_load(F, addr(F, w_disc), '%sp.fx')
+            F += ['  %sp.fd1 = icmp ne i32 %sp.fd, 0', '  %sp.fx1 = icmp eq i32 %sp.fx, 0',
+                  '  %sp.fok = and i1 %sp.fd1, %sp.fx1', '  br i1 %sp.fok, label %sp.fout, label %sp.fdis', '',
+                  'sp.fdis:', '  call void @dx.op.discard(i32 82, i1 true)  ; Discard(condition)', '  ret void', '',
+                  'sp.fout:']
+            for sid, row, col, ov, ty in outs:
+                w = fresh('w')
+                raw_load(F, addr(F, outw[(sid, row, col)]), w)
+                v = fresh('v')
+                from_words(F, v, ty, [w])
+                F.append('  call void @dx.op.storeOutput.%s(i32 5, i32 %d, i32 %d, i8 %d, %s %s)  '
+                         '; StoreOutput(outputSigId,rowIndex,colIndex,value)' % (ov, sid, row, col, ty, v))
+            F += ['  ret void', '']
+            info['f'] = _module(text, fn, F, sm66)
+            # B writes no output in a loop: it goes without them, as A does.
+            return (_ps_entry(_module(text, fn, A, sm66), False), _ps_entry(_module(text, fn, Q, sm66), True, True),
+                    _ps_entry(_module(text, fn, Bt, sm66), False), info)
         return (_ps_entry(_module(text, fn, A, sm66), False), _ps_entry(_module(text, fn, Q, sm66), True, True),
                 _module(text, fn, Bt, sm66), info)
     return (_module(text, fn, A, sm66), _module(text, fn, Q, sm66), _module(text, fn, Bt, sm66), info)

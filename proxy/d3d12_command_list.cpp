@@ -734,9 +734,39 @@ static bool DrawBefore(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, Dxr11D
 }
 
 // After the query: pass 2, the draw as recorded with part B.
+// With the query in a loop (0.95.0), part B of a round instead, writing
+// nothing but the nodes; DrawFinal then draws part F.
 static void DrawAfter(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Resource* scratch,
                       const void* owner) {
     SplitUavBarrier(cl);
+    d.gfx.Replay(cl);
+    BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->loops ? d.dp->passB : d.dp->pass2);
+    IssueDraw(cl, d, scratch);
+    SplitUavBarrier(cl);
+    gpuhold::Use(scratch, owner);
+    if (!d.dp->loops) dstats::Add(dstats::kDrawSplit);
+}
+
+// A later round of a query in a loop (0.95.0): the round at byte 24, the
+// "again" flag at 16 cleared, then part A, each invocation finding its node
+// and resuming at the loop's header.
+static void DrawRound(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Resource* scratch, UINT round,
+                      const void* owner) {
+    const UINT v[3] = { 0, 0, round };
+    SplitHeaderAt(cl, scratch, 4, 3, v);
+    if (!d.heaps.empty()) cl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
+    d.gfx.Replay(cl);
+    BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->pass1);
+    IssueDraw(cl, d, scratch);
+    SplitUavBarrier(cl);
+    gpuhold::Use(scratch, owner);
+}
+
+// The last pass of a query in a loop (0.95.0): part F, the draw as the
+// application made it, each invocation writing what B left in its node.
+static void DrawFinal(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Resource* scratch,
+                      const void* owner) {
+    if (!d.heaps.empty()) cl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
     d.gfx.Replay(cl);
     BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->pass2);
     IssueDraw(cl, d, scratch);
@@ -2385,20 +2415,22 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             // In a loop (0.88.0) every round's B says whether another is wanted:
             // read back once the round has run.
             const bool rounds = sp && scratch && sp->loops;
+            // A draw's query in a loop (0.95.0): the same rounds over its passes.
+            const bool drawRounds = pend.rqDraw && pool && pend.rqDraw->dp->loops;
             Microsoft::WRL::ComPtr<ID3D12Resource> again;
-            auto copyAgain = [&](ID3D12GraphicsCommandList4* ql) {
+            auto copyAgain = [&](ID3D12GraphicsCommandList4* ql, ID3D12Resource* from) {
                 D3D12_RESOURCE_BARRIER br{};
                 br.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                br.Transition.pResource = scratch;
+                br.Transition.pResource = from;
                 br.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 br.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 br.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
                 ql->ResourceBarrier(1, &br);
-                ql->CopyBufferRegion(again.Get(), 0, scratch, 16, 4);
+                ql->CopyBufferRegion(again.Get(), 0, from, 16, 4);
                 std::swap(br.Transition.StateBefore, br.Transition.StateAfter);
                 ql->ResourceBarrier(1, &br);
             };
-            if (rounds) {
+            if (rounds || drawRounds) {
                 D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
                 D3D12_RESOURCE_DESC rd{};
                 rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -2412,7 +2444,8 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             if (sp && scratch)
                 SplitAfter(slot->list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], slot->list.Get());
             if (pend.rqDraw) DrawAfter(slot->list.Get(), *pend.rqDraw, pool, slot->list.Get());
-            if (rounds && again) copyAgain(slot->list.Get());
+            if (rounds && again) copyAgain(slot->list.Get(), scratch);
+            if (drawRounds && again) copyAgain(slot->list.Get(), pool);
             if (FAILED(slot->list->Close())) {
                 gpuhold::Detach(slot->list.Get());   // never submitted
                 continue;
@@ -2430,12 +2463,12 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
 
             // More rounds (0.88.0): wait for the one submitted, and while its B
             // sent a thread round the loop, run A, Q and B again.
-            if (rounds && !again) {
+            if ((rounds || drawRounds) && !again) {
                 dstats::Add(dstats::kRefusedSplit);
                 ProxyLog("[dxr-tier-11-proxy-log] split RayQuery dispatch in a loop: its readback could not "
                          "be created, so only its first round is drawn\n");
             }
-            for (UINT round = 1; rounds && again; ++round) {
+            for (UINT round = 1; (rounds || drawRounds) && again; ++round) {
                 if (m_fence->GetCompletedValue() < m_fenceValue) {
                     m_fence->SetEventOnCompletion(m_fenceValue, evt);
                     WaitForSingleObject(evt, INFINITE);
@@ -2458,10 +2491,19 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                 si = takeSlot();
                 if (si < 0) break;
                 Dxr11DispatchList& s = m_dispatchPool[si];
-                SplitBefore(s.list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], round);
-                issue(s.list.Get());
-                SplitAfter(s.list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], s.list.Get());
-                copyAgain(s.list.Get());
+                if (drawRounds) {
+                    // Part A resuming, the query, part B (0.95.0).
+                    DrawRound(s.list.Get(), *pend.rqDraw, pool, round, s.list.Get());
+                    dext.Replay(s.list.Get());
+                    issue(s.list.Get());
+                    DrawAfter(s.list.Get(), *pend.rqDraw, pool, s.list.Get());
+                    copyAgain(s.list.Get(), pool);
+                } else {
+                    SplitBefore(s.list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], round);
+                    issue(s.list.Get());
+                    SplitAfter(s.list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], s.list.Get());
+                    copyAgain(s.list.Get(), scratch);
+                }
                 if (FAILED(s.list->Close())) {
                     gpuhold::Detach(s.list.Get());
                     break;
@@ -2474,6 +2516,26 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                 s.fenceValue = m_fenceValue;
             }
 
+            // The last pass of a draw's query in a loop (0.95.0): part F, the
+            // draw as made, writing what B left in each node. Ordered after
+            // the last round on the queue.
+            if (drawRounds) {
+                const int fi = takeSlot();
+                if (fi >= 0) {
+                    Dxr11DispatchList& s = m_dispatchPool[fi];
+                    DrawFinal(s.list.Get(), *pend.rqDraw, pool, s.list.Get());
+                    if (SUCCEEDED(s.list->Close())) {
+                        ID3D12CommandList* dl[] = { s.list.Get() };
+                        submit(queue, 1, dl);
+                        gpuhold::SubmittedOnce(queue, s.list.Get());
+                        ++m_fenceValue;
+                        queue->Signal(m_fence.Get(), m_fenceValue);
+                        s.fenceValue = m_fenceValue;
+                    } else {
+                        gpuhold::Detach(s.list.Get());
+                    }
+                }
+            }
             static LONG once = 0, onceRq = 0;
             if (pend.rqDraw) {
                 static LONG onceDraw = 0;

@@ -379,7 +379,12 @@ public:
     ULONG STDMETHODCALLTYPE Release() override;
 
     ID3D12PipelineState* pass1 = nullptr;   // part A (pass 0 and pass 1)
-    ID3D12PipelineState* pass2 = nullptr;   // part B
+    ID3D12PipelineState* pass2 = nullptr;   // part B; with the query in a loop, part F (0.95.0)
+    // The query in a loop (0.95.0): rounds of A, Q and B at submit, B with
+    // nothing written but the nodes (passB), until no invocation goes round;
+    // then part F, the draw as made, writing what B left in each node.
+    bool loops = false;
+    ID3D12PipelineState* passB = nullptr;
     ID3D12PipelineState* qCarrier = nullptr;
     Dxr11RayQueryPso* q = nullptr;          // owned by qCarrier
     ID3D12RootSignature* rs = nullptr;      // the application's, extended

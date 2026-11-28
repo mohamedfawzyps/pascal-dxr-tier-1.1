@@ -167,7 +167,8 @@ int main(int argc, char** argv) {
         // shader (0.92.0).
         auto s = rq::SplitAtQuery(folded, argc >= 7 ? std::atoi(argv[6]) : 0);
         if (!s.ok) { std::fprintf(stderr, "REFUSED: %s\n", s.error.c_str()); return 2; }
-        if (!WriteAll(argv[3], s.a) || !WriteAll(argv[4], s.q) || !WriteAll(argv[5], s.b)) {
+        if (!WriteAll(argv[3], s.a) || !WriteAll(argv[4], s.q) || !WriteAll(argv[5], s.b) ||
+            (!s.f.empty() && !WriteAll((std::string(argv[5]) + ".f").c_str(), s.f))) {
             std::printf("cannot write the parts\n");
             return 1;
         }

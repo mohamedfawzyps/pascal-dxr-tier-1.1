@@ -352,6 +352,11 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   twice, the same). The draw's index became a root constant (an atomic
   returns nothing defined in a helper lane). Next: a query in a loop of a
   pixel shader.
+- b. A query in a loop of a pixel shader DONE 0.95.0: rounds of A, Q and B
+  over the draw at submit (A finding its node by key after round 0), the
+  outputs deferred to the node and written by a last pass, part F, on the
+  application's state, so the output merger sees them in primitive order.
+  Next: an output before the query.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

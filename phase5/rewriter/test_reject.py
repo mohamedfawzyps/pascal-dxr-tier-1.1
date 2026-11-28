@@ -275,7 +275,13 @@ def split_checks(f, path, vsrows=None):
     if r1.returncode or r2.returncode:
         print('  FAILED   %-34s %s %s' % (name, r1.stderr.strip()[:60], r2.stderr.strip()[:60]))
         return False
-    same = all(io.open(a, encoding='utf-8').read() == io.open(b, encoding='utf-8').read() for a, b in zip(py, cc))
+    # A pixel shader's query in a loop (0.95.0): part F beside B, compared
+    # and validated too.
+    if os.path.isfile(py[2] + '.f') or os.path.isfile(cc[2] + '.f'):
+        py.append(py[2] + '.f')
+        cc.append(cc[2] + '.f')
+    same = all(os.path.isfile(a) and os.path.isfile(b) and
+               io.open(a, encoding='utf-8').read() == io.open(b, encoding='utf-8').read() for a, b in zip(py, cc))
 
     def valid(p):
         text = io.open(p, encoding='utf-8').read()
@@ -300,7 +306,8 @@ def split_checks(f, path, vsrows=None):
         io.open(ql[0], encoding='utf-8').read() == io.open(ql[1], encoding='utf-8').read() and valid(ql[0])
     good = same and all(parts) and lowered
     print('  %s %-34s %s' % ('ok      ' if good else 'FAILED  ', name,
-                             'identical, three parts valid, the query part lowered and valid' if good else
+                             'identical, %s parts valid, the query part lowered and valid'
+                             % ('four' if len(py) == 4 else 'three') if good else
                              'identical=%s parts=%s lowered=%s' % (same, parts, lowered)))
     return good
 
@@ -921,7 +928,7 @@ def main():
                                 'a groupshared variable of a shape the split does not save'))
     # 0.91.0: a RayQuery pixel shader, split across its draw.
     for f in ('ps_base', 'ps_noprim', 'ps_around', 'ps_base_sm66', 'ps_around_sm66', 'ps_inst', 'ps_draw',
-              'ps_deriv', 'ps_deriv_sm66'):
+              'ps_deriv', 'ps_deriv_sm66', 'ps_loop', 'ps_loop_sm66'):
         path = os.path.join('phase6', 'cases', f + '.ll')
         if not os.path.isfile(path):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)

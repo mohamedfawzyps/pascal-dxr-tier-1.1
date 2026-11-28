@@ -147,6 +147,9 @@ def cmd_split(src, a, q, b, vsrows=0):
         with io.open(path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(t)
     i = parts[3]
+    if 'f' in i:   # a pixel shader's query in a loop: part F beside B (0.95.0)
+        with io.open(b + '.f', 'w', encoding='utf-8', newline='\n') as f:
+            f.write(i['f'])
     print('split %s: %d dwords a thread (%d values stored), %d a group (%s)%s'
           % (src, i['K'], i['stored'], i['G'], ', '.join(i['saved']) or 'no groupshared saved',
              ', in a loop' if i.get('loop') else '') +

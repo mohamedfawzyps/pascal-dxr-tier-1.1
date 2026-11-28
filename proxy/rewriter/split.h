@@ -16,6 +16,7 @@ struct SplitResult {
     bool ok = false;
     std::string error;
     std::string a, q, b;
+    std::string f;           // a pixel shader's query in a loop (0.95.0): part F, writing B's outputs
     unsigned K = 0;          // dwords a thread in the scratch buffer, the flag included
     unsigned G = 0;          // dwords a group, for the groupshared arrays saved
     unsigned threads[3] = { 1, 1, 1 };

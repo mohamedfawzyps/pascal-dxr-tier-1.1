@@ -11,6 +11,7 @@
 #include <regex>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "ll_model.h"
@@ -658,6 +659,46 @@ std::string Tighten(const std::string& text) {
     return Join(out);
 }
 
+// split.py's _end_region (0.95.0): every query op in one block, that block
+// split after its last query op, so the region ends there (DXC puts a loop's
+// query in its header, which branches out of the loop). Tried only where the
+// split would refuse; the text unchanged when it does not apply.
+std::string EndRegion(const std::string& text) {
+    if (text.find("sp.qe:") != std::string::npos) return text;
+    llm::Module m(text);
+    if (m.functions.empty()) return text;
+    const llm::Function& fn = m.functions[0];
+    const llm::Block* b = nullptr;
+    int nb = 0;
+    for (const auto& x : fn.blocks)
+        for (const auto& i : x.instrs)
+            if (QueryOp(i.DxOp())) { if (b != &x) { b = &x; ++nb; } break; }
+    if (nb != 1) return text;
+    size_t last = 0;
+    for (size_t k = 0; k < b->instrs.size(); ++k) if (QueryOp(b->instrs[k].DxOp())) last = k;
+    if (last + 1 >= b->instrs.size()) return text;
+    std::map<int, std::vector<std::string>> before;
+    std::map<int, std::string> after;
+    before[b->instrs[last + 1].index] = { "  br label %sp.qe", "", "sp.qe:" };
+    std::string esc;
+    for (char ch : b->label) { if (std::strchr(".$\\^*+?()[]{}|", ch)) esc += '\\'; esc += ch; }
+    const std::regex pat("(,\\s*)" + esc + "(\\s*\\])");
+    for (const auto& s : b->Successors())
+        for (const auto& i : fn.FindBlock(s)->instrs)
+            if (i.isPhi) {
+                const std::string cur = after.count(i.index) ? after[i.index] : i.line;
+                after[i.index] = std::regex_replace(cur, pat, "$1%sp.qe$2");
+            }
+    std::vector<std::string> out;
+    for (size_t k = 0; k < m.lines.size(); ++k) {
+        auto bt = before.find((int)k);
+        if (bt != before.end()) out.insert(out.end(), bt->second.begin(), bt->second.end());
+        auto at = after.find((int)k);
+        out.push_back(at != after.end() ? at->second : m.lines[k]);
+    }
+    return Join(out);
+}
+
 SplitResult SplitAtQueryImpl(const std::string& text, bool tightened, int vsRows);
 
 SplitResult SplitAtQuery(const std::string& text, int vsRows) { return SplitAtQueryImpl(text, false, vsRows); }
@@ -1002,6 +1043,8 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             const std::string t2 = Tighten(text);
             if (t2 != text) return SplitAtQueryImpl(t2, true, vsRows);
         }
+        const std::string t3 = EndRegion(text);
+        if (t3 != text) return SplitAtQueryImpl(t3, true, vsRows);
         SplitResult r;
         r.error = why;
         return r;
@@ -1056,7 +1099,6 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             return res;
         }
     }
-    if (ps && !loopH.empty()) { res.error = "a query inside a loop of a pixel shader"; return res; }
     const auto Bpart = Reach(fn, P, loopH.empty() ? nullptr : &loopH);
     bool overlap = Bpart.count(S->label) != 0;
     for (const auto& l : Bpart) if (R.count(l)) overlap = true;
@@ -1391,6 +1433,42 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                 }
             }
     for (const auto& u : rvals) { field[u] = K; K += (unsigned)Dwords(TypeOf(*defs[u])); }
+    // A pixel shader's query in a loop (0.95.0), split.py's outw: what B
+    // outputs waits in the node for part F, the draw as made: a word saying B
+    // finished, one saying it discarded, then each output component it writes.
+    struct OutC { int sid, row, col; std::string ov, ty; };
+    std::map<std::tuple<int, int, int>, unsigned> outw;
+    std::vector<OutC> outs;
+    unsigned wDone = 0, wDisc = 0;
+    static const std::regex kStoreOut(
+        R"RX(@dx\.op\.storeOutput\.(\w+)\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) ([^)]+)\))RX");
+    if (ps && !loopH.empty()) {
+        if (helpers) {
+            res.error = "a pixel shader with its query in a loop taking a derivative after it of a value carried "
+                        "across it";
+            return res;
+        }
+        wDone = K; wDisc = K + 1;
+        K += 2;
+        static const std::regex kSo(R"RX(@dx\.op\.storeOutput\.(\w+)\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) )RX");
+        for (const auto& b : fn.blocks) {
+            if (!Bpart.count(b.label)) continue;
+            for (const auto& i : b.instrs) {
+                if (i.DxOp() != 5) continue;
+                std::smatch m;
+                if (!std::regex_search(i.body, m, kSo)) {
+                    res.error = "a pixel shader writing an output at a row computed at run time, with its query in "
+                                "a loop";
+                    return res;
+                }
+                const auto key = std::make_tuple(std::stoi(m[2].str()), std::stoi(m[3].str()), std::stoi(m[4].str()));
+                if (!outw.count(key)) {
+                    outw[key] = K++;
+                    outs.push_back({ std::get<0>(key), std::get<1>(key), std::get<2>(key), m[1].str(), m[5].str() });
+                }
+            }
+        }
+    }
 
     // Groupshared arrays B reads that A wrote.
     struct Gs { std::string g, ty; unsigned n; std::string el; unsigned off; };
@@ -1622,11 +1700,59 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         static const char* keys[] = { "%sp.kx", "%sp.ky", "%sp.kp", "%sp.ks", "%sp.ki", "%sp.kd" };
         const int nkeys = 6;
         const std::string nextOff = std::to_string(4 * nkeys);
+        // The lookup, its names through `n` (0.95.0): B's are sp.bl, sp.tb and so
+        // on; a later round's A finds its node the same way.
+        auto find = [&](const std::string& entry, const std::function<std::string(const char*)>& n) {
+            rawLoad(o, "%sp.ho", "%" + n("f0"));
+            push(o, { "  br label %" + n("bl"), "", n("bl") + ":",
+                      "  %" + n("bn") + " = phi i32 [ %" + n("f0") + ", %" + entry + " ], [ %" + n("bx") + ", %" +
+                          n("bc") + " ]",
+                      "  %" + n("be") + " = icmp eq i32 %" + n("bn") + ", -1",
+                      "  br i1 %" + n("be") + ", label %" + n("bz") + ", label %" + n("bk"), "", n("bk") + ":",
+                      "  %" + n("s1") + " = mul i32 %" + n("bn") + ", " + stride,
+                      "  %" + n("nd") + " = add i32 %sp.nb, %" + n("s1") });
+            std::vector<std::string> eqs;
+            for (int k = 0; k < nkeys; ++k) {
+                const std::string a = fresh("a");
+                o.push_back("  " + a + " = add i32 %" + n("nd") + ", " + std::to_string(4 * k));
+                const std::string w = fresh("l");
+                rawLoad(o, a, w);
+                const std::string e = fresh("k");
+                o.push_back("  " + e + " = icmp eq i32 " + w + ", " + keys[k]);
+                eqs.push_back(e);
+            }
+            const std::string primEq = poison8 ? std::string("true") : eqs[2];
+            const std::string instEq = poison9 ? std::string("true") : eqs[4];
+            const std::string drawEq = poison10 ? std::string("true") : eqs[5];
+            push(o, { "  %" + n("e1") + " = and i1 " + eqs[0] + ", " + eqs[1],
+                      "  %" + n("e2") + " = and i1 %" + n("e1") + ", " + primEq,
+                      "  %" + n("e3") + " = and i1 %" + n("e2") + ", " + eqs[3],
+                      "  %" + n("e4") + " = and i1 %" + n("e3") + ", " + instEq,
+                      "  %" + n("e5") + " = and i1 %" + n("e4") + ", " + drawEq,
+                      "  br i1 %" + n("e5") + ", label %" + n("bz") + ", label %" + n("bc"), "", n("bc") + ":" });
+            const std::string a = fresh("a");
+            o.push_back("  " + a + " = add i32 %" + n("nd") + ", " + nextOff);
+            rawLoad(o, a, "%" + n("bx"));
+            push(o, { "  br label %" + n("bl"), "", n("bz") + ":",
+                      "  %" + n("bf") + " = phi i32 [ 0, %" + n("bl") + " ], [ %" + n("bn") + ", %" + n("bk") + " ]",
+                      "  %" + n("s3") + " = mul i32 %" + n("bf") + ", " + stride,
+                      "  %" + n("s4") + " = add i32 %sp.nb, %" + n("s3"),
+                      "  %" + n("tb") + " = add i32 %" + n("s4") + ", " + kf });
+        };
         if (which == 'A') {
+            // A query in a loop (0.95.0): round 0 allocates the node, a later
+            // round finds it by key, as B does, and resumes from it.
+            const bool inLoop = !loopH.empty();
+            const std::string tb = inLoop ? "%sp.tba" : "%sp.tb";
+            if (inLoop) {
+                rawLoad(o, "24", "%sp.rnd");
+                push(o, { "  %sp.rn0 = icmp eq i32 %sp.rnd, 0",
+                          "  br i1 %sp.rn0, label %sp.analloc, label %sp.anfind", "", "sp.analloc:" });
+            }
             atomic(o, "%sp.n0", 0, "0", helpers ? "4" : "1");
             push(o, { "  %sp.ok = icmp ult i32 %sp.n0, %sp.cap", "  %sp.n = select i1 %sp.ok, i32 %sp.n0, i32 %sp.cap",
                       "  %sp.s1 = mul i32 %sp.n, " + stride, "  %sp.nd = add i32 %sp.nb, %sp.s1",
-                      "  %sp.tb = add i32 %sp.nd, " + kf });
+                      "  " + tb + " = add i32 %sp.nd, " + kf });
             for (int k = 0; k < nkeys; ++k) {
                 const std::string a = fresh("a");
                 o.push_back("  " + a + " = add i32 %sp.nd, " + std::to_string(4 * k));
@@ -1639,36 +1765,17 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             const std::string a = fresh("a");
             o.push_back("  " + a + " = add i32 %sp.nd, " + nextOff);
             rawStore(o, a, "%sp.hp");
+            if (inLoop) {
+                push(o, { "  br label %sp.anj", "", "sp.anfind:" });
+                find("sp.anfind", [](const char* x) { return std::string("sp.af") + x; });
+                push(o, { "  br label %sp.anj", "", "sp.anj:",
+                          "  %sp.tb = phi i32 [ %sp.tba, %sp.analloc ], [ %sp.aftb, %sp.afbz ]" });
+            }
             return;
         }
-        // B: walk the list for the node of this pixel, primitive and sample.
-        rawLoad(o, "%sp.ho", "%sp.f0");
-        push(o, { "  br label %sp.bl", "", "sp.bl:", "  %sp.bn = phi i32 [ %sp.f0, %sp.bentry ], [ %sp.bx, %sp.bc ]",
-                  "  %sp.be = icmp eq i32 %sp.bn, -1", "  br i1 %sp.be, label %sp.bz, label %sp.bk", "", "sp.bk:",
-                  "  %sp.s1 = mul i32 %sp.bn, " + stride, "  %sp.nd = add i32 %sp.nb, %sp.s1" });
-        std::vector<std::string> eqs;
-        for (int k = 0; k < nkeys; ++k) {
-            const std::string a = fresh("a");
-            o.push_back("  " + a + " = add i32 %sp.nd, " + std::to_string(4 * k));
-            const std::string w = fresh("l");
-            rawLoad(o, a, w);
-            const std::string e = fresh("k");
-            o.push_back("  " + e + " = icmp eq i32 " + w + ", " + keys[k]);
-            eqs.push_back(e);
-        }
-        const std::string primEq = poison8 ? std::string("true") : eqs[2];
-        const std::string instEq = poison9 ? std::string("true") : eqs[4];
-        const std::string drawEq = poison10 ? std::string("true") : eqs[5];
-        push(o, { "  %sp.e1 = and i1 " + eqs[0] + ", " + eqs[1], "  %sp.e2 = and i1 %sp.e1, " + primEq,
-                  "  %sp.e3 = and i1 %sp.e2, " + eqs[3], "  %sp.e4 = and i1 %sp.e3, " + instEq,
-                  "  %sp.e5 = and i1 %sp.e4, " + drawEq,
-                  "  br i1 %sp.e5, label %sp.bz, label %sp.bc", "", "sp.bc:" });
-        const std::string a = fresh("a");
-        o.push_back("  " + a + " = add i32 %sp.nd, " + nextOff);
-        rawLoad(o, a, "%sp.bx");
-        push(o, { "  br label %sp.bl", "", "sp.bz:", "  %sp.bf = phi i32 [ 0, %sp.bl ], [ %sp.bn, %sp.bk ]",
-                  "  %sp.s3 = mul i32 %sp.bf, " + stride, "  %sp.s4 = add i32 %sp.nb, %sp.s3",
-                  "  %sp.tb = add i32 %sp.s4, " + kf });
+        // B (and F, 0.95.0): walk the list for the node of this pixel,
+        // primitive, sample, instance and draw.
+        find("sp.bentry", [](const char* x) { return std::string("sp.") + x; });
     };
     auto prologue = [&](std::vector<std::string>& o, char which) {
         handleOnly(o);
@@ -1951,7 +2058,8 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         for (const auto* i : allocas) o.push_back(i->line);
         prologue(o, 'A');
         for (const auto& u : hoist) o.push_back(defs[u]->line);
-        rawLoad(o, "12", "%sp.rd");
+        // A pixel shader's round is at 24 (0.95.0): 12 is its count mode.
+        rawLoad(o, ps ? "24" : "12", "%sp.rd");
         for (const char* l : { "  %sp.rc = icmp eq i32 %sp.rd, 0", "  br i1 %sp.rc, label %sp.afirst, label %sp.aresume",
                                "", "sp.afirst:" })
             o.push_back(l);
@@ -2284,7 +2392,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     // A pixel shader's invocation with no node, or one that did not reach the
     // query: discarded in A, so discarded here, its values zeros (a helper
     // lane goes on with them, for its neighbours' derivatives).
-    if (ps) {
+    if (ps && loopH.empty()) {
         Bt.push_back("  call void @dx.op.discard(i32 82, i1 true)  ; Discard(condition)");
         Bt.push_back("  br label %sp.bgo");
     } else {
@@ -2316,7 +2424,27 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     auto bline = [&](std::string l, const std::string& label) {
         if (loopH.empty()) { Bt.push_back(l); return; }
         if (isResume(label)) l = relabel(l, loopH, "%sp.bres" + std::to_string(resumeIndex(label)));
+        if (ps) {
+            // A pixel shader (0.95.0): its outputs and its discard wait in the
+            // node for part F; finishing says so.
+            static const std::regex kDisc(R"RX(@dx\.op\.discard\(i32 82, i1 ([^)]+)\))RX");
+            std::smatch m;
+            if (std::regex_search(l, m, kStoreOut)) {
+                const auto ws = toWords(Bt, trim(m[6].str()), m[5].str());
+                const auto key = std::make_tuple(std::stoi(m[2].str()), std::stoi(m[3].str()), std::stoi(m[4].str()));
+                rawStore(Bt, addr(Bt, outw[key]), ws[0]);
+                return;
+            }
+            if (std::regex_search(l, m, kDisc)) {
+                const std::string w = fresh("w");
+                Bt.push_back("  " + w + " = zext i1 " + trim(m[1].str()) + " to i32");
+                const std::string d = fresh("d");
+                atomic(Bt, d, 2, addr(Bt, wDisc), w);
+                return;
+            }
+        }
         if (trim(l) == "ret void") {
+            if (ps) rawStore(Bt, addr(Bt, wDone), "1");
             rawStore(Bt, "%sp.tb", "0");
             l = "  br label %sp.bjoin";
         }
@@ -2383,14 +2511,41 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     res.stored = (unsigned)(store['A'].size() + store['Q'].size());
     for (const auto& x : saved) res.saved.push_back(x.g);
     res.loops = !loopH.empty();
+    // Part F (0.95.0), split.py's: the draw as the application made it, each
+    // invocation writing what B left in its node, or discarding.
+    std::vector<std::string> F;
+    if (ps && !loopH.empty()) {
+        F.push_back("sp.bentry:");
+        prologue(F, 'B');
+        rawLoad(F, addr(F, wDone), "%sp.fd");
+        rawLoad(F, addr(F, wDisc), "%sp.fx");
+        push(F, { "  %sp.fd1 = icmp ne i32 %sp.fd, 0", "  %sp.fx1 = icmp eq i32 %sp.fx, 0",
+                  "  %sp.fok = and i1 %sp.fd1, %sp.fx1", "  br i1 %sp.fok, label %sp.fout, label %sp.fdis", "",
+                  "sp.fdis:", "  call void @dx.op.discard(i32 82, i1 true)  ; Discard(condition)", "  ret void", "",
+                  "sp.fout:" });
+        for (const auto& c : outs) {
+            const std::string w = fresh("w");
+            rawLoad(F, addr(F, outw[std::make_tuple(c.sid, c.row, c.col)]), w);
+            const std::string v = fresh("v");
+            fromWords(F, v, c.ty, { w });
+            F.push_back("  call void @dx.op.storeOutput." + c.ov + "(i32 5, i32 " + std::to_string(c.sid) + ", i32 " +
+                        std::to_string(c.row) + ", i8 " + std::to_string(c.col) + ", " + c.ty + " " + v +
+                        ")  ; StoreOutput(outputSigId,rowIndex,colIndex,value)");
+        }
+        F.push_back("  ret void");
+        F.push_back("");
+    }
     if (!MakeModule(text, fn, A, sm66, &res.a, &res.error) || !MakeModule(text, fn, Q, sm66, &res.q, &res.error) ||
         !MakeModule(text, fn, Bt, sm66, &res.b, &res.error))
         return res;
+    if (!F.empty() && !MakeModule(text, fn, F, sm66, &res.f, &res.error)) return res;
     if (ps) {
         res.pixel = true;
         res.nodeKey = kPsKey;
         res.a = PsEntry(res.a, false, false);
         res.q = PsEntry(res.q, true, true);
+        // B writes no output in a loop: it goes without them, as A does.
+        if (!loopH.empty()) res.b = PsEntry(res.b, false, false);
     }
     res.ok = true;
     return res;
