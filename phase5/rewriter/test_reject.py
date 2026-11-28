@@ -920,7 +920,8 @@ def main():
             'global [64 x double]', 'global [64 x %dx.types.Handle]'),
                                 'a groupshared variable of a shape the split does not save'))
     # 0.91.0: a RayQuery pixel shader, split across its draw.
-    for f in ('ps_base', 'ps_noprim', 'ps_around', 'ps_base_sm66', 'ps_around_sm66', 'ps_inst', 'ps_draw'):
+    for f in ('ps_base', 'ps_noprim', 'ps_around', 'ps_base_sm66', 'ps_around_sm66', 'ps_inst', 'ps_draw',
+              'ps_deriv', 'ps_deriv_sm66'):
         path = os.path.join('phase6', 'cases', f + '.ll')
         if not os.path.isfile(path):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
@@ -939,10 +940,7 @@ def main():
             ok.append(False)
             continue
         ok.append(instvs_checks(f, path, 3))
-    deriv = os.path.join('phase6', 'cases', 'ps_deriv.ll')
-    if os.path.isfile(deriv):
-        ok.append(split_refuses('split, a derivative of a carried value', load(deriv),
-                                'a pixel shader taking a derivative after its query'))
+    # ps_deriv was refused from 0.91.0 to 0.93.0; helper nodes (0.94.0) take it.
     base = os.path.join('phase6', 'cases', 'ps_base.ll')
     if os.path.isfile(base):
         t = load(base)

@@ -24,6 +24,42 @@ not.
 
 ---
 
+## 0.94.0
+
+**Plan step 6 b, third part: a derivative after the query of a value
+carried across it is drawn (helper nodes).** Refused by name from 0.91.0:
+a helper lane has no node, so `ddx(t)` of what the query found saw its
+neighbour's zeros.
+
+- **Every lane of a quad writes its neighbours' nodes.** A helper lane runs
+  part A like the others, only its writes are dropped, so its words are
+  exact in its registers. In helper mode (a derivative or quad op in part B
+  of a carried value) part A no longer stores its node along its paths:
+  each path's words become phis at `sp.ajoin`, where every path of A meets
+  and the quad has come together again. There a lane writes its own node,
+  then one for each of its three neighbours, its key and words read by
+  `QuadReadAcrossX`, `Y` and `Diagonal` (Shader Model 6.0). A live
+  neighbour's node comes out twice, the same both times, and either is
+  found, so no `IsHelperLane` (6.6) is needed. Pass 0 counts 4 an
+  invocation; the pool and the query part's groups follow.
+- **The draw's index is a root constant now** (b0 in the split's space,
+  appended with the scratch buffer to the application's root signature,
+  set per command by `SetGraphicsRoot32BitConstant`). 0.93.0 put it in the
+  pool's header and read it by an atomic, because part B read it stale by
+  a plain load; but an atomic in a helper lane returns nothing defined, so
+  a helper would have found no node. A constant is defined for every lane
+  of the draw and needs no barrier between commands. Both rewriters add its
+  CBV record (`_draw_record`, the shape read off DXC at 6.5 and 6.6).
+- **Refused by name:** helper nodes with a local array carried across the
+  query (the nodes are built from words, not arrays).
+- **Tests.** `ps_deriv` (`ddx` of the query's result, refused until now)
+  and the new `ps_deriv_sm66` (`ddx` and `ddy` of the result and of a
+  product with a carried cbuffer value, the ray from the primitive) match
+  WARP, drawn directly, instanced, and as an indirect draw of instanced
+  commands. `DXR_TIER11_SPLITPOISON=12` (no helper nodes written) diverges
+  at 182 to 287 pixels, the quads on the triangles' edges; every earlier
+  pixel case still matches with its poisons. Rewriter checks 140 of 140.
+
 ## 0.93.0
 
 **Plan step 6 b, second part: an INDIRECT draw of a RayQuery pixel shader

@@ -346,6 +346,12 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   buffer read by an `ExecuteIndirect` of the shim's own. Refused by name: a
   signature setting root arguments (the query part would need them per
   command). Next: a derivative of a carried value (helper nodes).
+- b. A derivative of a carried value DONE 0.94.0: helper nodes, every lane
+  writing its quad neighbours' nodes at A's join from `QuadReadAcross*` of
+  their words (no `IsHelperLane` needed: a live neighbour's node is written
+  twice, the same). The draw's index became a root constant (an atomic
+  returns nothing defined in a helper lane). Next: a query in a loop of a
+  pixel shader.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

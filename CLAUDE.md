@@ -165,6 +165,16 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.94.0: PLAN STEP 6 b, A DERIVATIVE OF A CARRIED VALUE IN A RAYQUERY
+PIXEL SHADER.** Helper nodes: at part A's join, where the quad has come
+together again, every lane writes its own node and its three neighbours'
+from `QuadReadAcross*` of their words (a helper runs A, only its writes are
+dropped). The draw's index is a root constant now: **an atomic returns
+nothing defined in a helper lane**, so 0.93.0's header read would have left
+a helper no node. `ps_deriv` (refused until now) and `ps_deriv_sm66` match
+WARP, poison 12 diverges. NEXT: step 6 b, a query in a loop of a pixel
+shader.
+
 **0.93.0: PLAN STEP 6 b, INDIRECT DRAWS OF A RAYQUERY PIXEL SHADER.** Pass 0
 is the application's `ExecuteIndirect` whole; passes 1 and 2 run its
 commands one by one, the command's index in the key (SV_PrimitiveID and

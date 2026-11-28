@@ -1154,7 +1154,7 @@ else {
     # commands, one triangle each, so every command's triangle is primitive
     # 0; --count: a fourth command, the front triangle, a count buffer of 3
     # holds back; --indexed: DRAW_INDEXED); =10 leaves the draw out of the
-    # key, =11 ignores the count buffer.
+    # key (a root constant since 0.94.0), =11 ignores the count buffer.
     # x: pstest's arguments; p: the poisons that must diverge; m: those that
     # cannot show in this case, and why.
     $noInst = 'its ray does not depend on the instance'
@@ -1181,7 +1181,15 @@ else {
         @{ n = 'ps_inst';        x = @('--indirect', '--inst', '3'); p = @('7', '9'); m = @{ '10' = $noDraw };
            d = 'an indirect draw of instanced commands' },
         @{ n = 'ps_around';      x = @('--count'); p = @('7', '11'); m = @{ '10' = $noDraw };
-           d = 'a discard and an alpha-tested loop, with a count buffer' })
+           d = 'a discard and an alpha-tested loop, with a count buffer' },
+        # 0.94.0: a derivative after the query of a value carried across it,
+        # through helper nodes; =12 writes none, so a helper lane finds none.
+        @{ n = 'ps_deriv';       x = @(); p = @('7', '12'); m = @{}; d = 'ddx of the query''s result' },
+        @{ n = 'ps_deriv_sm66';  x = @(); p = @('7', '12'); m = @{};
+           d = 'ddx and ddy of the result and of a carried product, at Shader Model 6.6' },
+        @{ n = 'ps_deriv';       x = @('--inst', '3'); p = @('7', '12'); m = @{}; d = 'instanced' },
+        @{ n = 'ps_deriv_sm66';  x = @('--indirect', '--inst', '3'); p = @('7', '12'); m = @{};
+           d = 'an indirect draw of instanced commands' })
     $k = 0
     foreach ($c in $psCases) {
         $k++

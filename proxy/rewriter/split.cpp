@@ -360,6 +360,43 @@ std::string ScratchRecord(const std::string& text, std::string* why) {
     return t + "\n" + Join(added) + "\n";
 }
 
+const char* const kDrawCb = "%sp.drawcb";
+
+// split.py's _draw_record: the draw's root constant's CBV record (0.94.0), b0
+// in the split's space, 4 bytes, after the module's own CBVs.
+std::string DrawRecord(const std::string& text) {
+    auto md = Md(text);
+    const int nxt = md.rbegin()->first + 1;
+    static const std::regex kRes(R"(^!dx\.resources = !\{!(\d+)\})");
+    int rid = -1;
+    std::smatch m;
+    for (const auto& l : llm::SplitLines(text))
+        if (std::regex_search(l, m, kRes)) { rid = std::stoi(m[1].str()); break; }
+    auto groups = llm::SplitArgs(md[rid]);
+    std::vector<std::string> cbvs;
+    if (groups[2] != "null") cbvs = llm::SplitArgs(md[std::stoi(groups[2].substr(1))]);
+    std::vector<std::string> list = cbvs;
+    list.push_back("!" + std::to_string(nxt));
+    std::string lj, gj;
+    for (size_t i = 0; i < list.size(); ++i) { if (i) lj += ", "; lj += list[i]; }
+    const std::vector<std::string> added = {
+        "!" + std::to_string(nxt) + " = !{i32 " + std::to_string(cbvs.size()) + ", " + kDrawCb + "* undef, !\"\", i32 " +
+            std::to_string(kSpace) + ", i32 0, i32 1, i32 4, null}",
+        "!" + std::to_string(nxt + 1) + " = !{" + lj + "}" };
+    std::string t = text;
+    const std::string id = std::to_string(cbvs.size());
+    for (size_t at = t.find("@CBVID@"); at != std::string::npos; at = t.find("@CBVID@", at)) t.replace(at, 7, id);
+    groups[2] = "!" + std::to_string(nxt + 1);
+    for (size_t i = 0; i < groups.size(); ++i) { if (i) gj += ", "; gj += groups[i]; }
+    const std::string pre = "!" + std::to_string(rid) + " = !{";
+    auto lines = llm::SplitLines(t);
+    for (auto& l : lines)
+        if (StartsWith(l, pre)) l = pre + gj + "}";
+    t = Join(lines);
+    while (!t.empty() && t.back() == '\n') t.pop_back();
+    return t + "\n" + Join(added) + "\n";
+}
+
 bool MakeModule(const std::string& text, const llm::Function& fn, std::vector<std::string> body, bool sm66,
                 std::string* result, std::string* why) {
     auto lines = llm::SplitLines(text);
@@ -385,6 +422,12 @@ bool MakeModule(const std::string& text, const llm::Function& fn, std::vector<st
         { "@dx.op.loadInput.i32(", "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #RQNONE" },
         { "@dx.op.sampleIndex.i32(", "declare i32 @dx.op.sampleIndex.i32(i32) #RQNONE" },
         { "@dx.op.discard(", "declare void @dx.op.discard(i32, i1) #RQNW" },
+        // Helper nodes (0.94.0).
+        { "@dx.op.quadOp.f32(", "declare float @dx.op.quadOp.f32(i32, float, i8) #RQNW" },
+        { "@dx.op.quadOp.i32(", "declare i32 @dx.op.quadOp.i32(i32, i32, i8) #RQNW" },
+        // The draw's root constant (0.94.0).
+        { "@dx.op.cbufferLoadLegacy.i32(", "declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, " + H +
+                                           ", i32) #RQRO" },
     };
     if (sm66) {
         decls.push_back({ "@dx.op.createHandleFromBinding(", "declare " + H +
@@ -425,6 +468,11 @@ bool MakeModule(const std::string& text, const llm::Function& fn, std::vector<st
         tys.push_back({ "%dx.types.ResourceProperties", "%dx.types.ResourceProperties = type { i32, i32 }" });
     }
     tys.push_back({ kRab, std::string(kRab) + " = type { i32 }" });
+    const bool drawCb = have.find("%sp.cb ") != std::string::npos;   // the draw's root constant (0.94.0)
+    if (drawCb) {
+        tys.push_back({ "%dx.types.CBufRet.i32", "%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }" });
+        tys.push_back({ kDrawCb, std::string(kDrawCb) + " = type { i32 }" });
+    }
     std::vector<std::string> types;
     for (const auto& t : tys) {
         bool has = false;
@@ -437,6 +485,7 @@ bool MakeModule(const std::string& text, const llm::Function& fn, std::vector<st
     out.insert(out.begin() + lastType + 1, types.begin(), types.end());
     std::string t2 = ScratchRecord(DropUnusedResources(Join(out), fbody, sm66), why);
     if (t2.empty()) return false;
+    if (t2.find("%sp.cb ") != std::string::npos) t2 = DrawRecord(t2);
     if (t2.find("#SPBAR") != std::string::npos) {
         static const std::regex kAm(R"(^attributes (#\d+) = \{ noduplicate nounwind \})");
         std::string rep;
@@ -1185,6 +1234,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             for (const auto& u : opsOf(b, i))
                 if (defs.count(u) && where[defs[u]] != Y && !need(u, Y)) { res.error = err; return res; }
         }
+    bool helpers = false;
     if (ps) {
         // A derivative in B of a value loaded from a node: a helper lane has
         // none, so the quad would see its neighbour's zeros (0.91.0).
@@ -1199,15 +1249,13 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                         if (tainted.count(u)) { tainted.insert(i.result); grew = true; break; }
                 }
         }
+        // Then helper nodes (0.94.0): A writes its quad neighbours' nodes too,
+        // from QuadReadAcross of their words, so a helper lane finds its own.
         for (const auto& b : fn.blocks)
             for (const auto& i : b.instrs) {
                 if (where[&i] != 'B' || !PsQuad(i.DxOp())) continue;
                 for (const auto& u : opsOf(b, i))
-                    if (tainted.count(u)) {
-                        res.error = "a pixel shader taking a derivative after its query of a value carried across it "
-                                    "(dx.op " + std::to_string(i.DxOp()) + "): a helper lane carries none";
-                        return res;
-                    }
+                    if (tainted.count(u)) helpers = true;
             }
     }
 
@@ -1304,6 +1352,11 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             field[u] = K;
             K += (std::max)(s.n, 1u) * (unsigned)Dwords(s.el);
         }
+    if (helpers && !carried.empty()) {
+        res.error = "a pixel shader taking a derivative after its query of a value carried across it, with a local "
+                    "array carried too: its helper nodes take words, not arrays";
+        return res;
+    }
     // In a loop every part that uses a local array copies it in and out every
     // round (0.90.0): what one round's Q or B writes the next round's parts
     // read (a stepped query's last candidate, say).
@@ -1396,6 +1449,17 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         const std::string a = fresh("a");
         o.push_back("  " + a + " = add i32 %sp.tb, " + std::to_string(4 * f));
         return a;
+    };
+    // Helper nodes (0.94.0): the words each block of A leaves its node with,
+    // by field (0 the alive flag), made phis at sp.ajoin and written there.
+    std::map<std::string, std::map<unsigned, std::string>> hblocks;
+    std::map<unsigned, std::string>* hcol = nullptr;
+    auto collect = [&](const std::string& label) {
+        if (helpers) hcol = &hblocks[label];
+    };
+    auto put = [&](std::vector<std::string>& o, unsigned f, const std::string& v) {
+        if (hcol) { (*hcol)[f] = v; return; }
+        rawStore(o, f ? addr(o, f) : std::string("%sp.tb"), v);
     };
     auto toWords = [&](std::vector<std::string>& o, const std::string& u, const std::string& t) {
         std::vector<std::string> ws;
@@ -1511,7 +1575,8 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             rawLoad(o, "12", "%sp.mode");
             push(o, { "  %sp.cm = icmp eq i32 %sp.mode, 1", "  br i1 %sp.cm, label %sp.acount, label %sp.anode", "",
                       "sp.acount:" });
-            atomic(o, "%sp.c0", 0, "0", "1");
+            // With helper nodes (0.94.0) an invocation writes 4.
+            atomic(o, "%sp.c0", 0, "0", helpers ? "4" : "1");
             push(o, { "  ret void", "", "sp.anode:" });
         }
         const std::string li = "  ; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)";
@@ -1525,13 +1590,25 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                     ", i32 0, i8 0, i32 undef)" + li);
         o.push_back(perSample ? "  %sp.ks = call i32 @dx.op.sampleIndex.i32(i32 90)  ; SampleIndex()"
                               : "  %sp.ks = add i32 0, 0");
-        // The draw (0.93.0): the command of an indirect draw, header dword 24,
-        // read by an atomic add of 0. MEASURED on the 1070: part B, which
-        // writes no UAV, read it stale by a plain load in 222 to 658 pixels of
-        // the last command, with copy, transition and UAV barriers between
-        // the commands; by the atomic, 0. A helper lane's atomic returns
-        // nothing defined: it finds no node, as it has none anyway.
-        atomic(o, "%sp.kd", 0, "24", "0");
+        // The draw (0.93.0): the command of an indirect draw, a root constant
+        // at b0 in the split's space (0.94.0), set per command. Through the
+        // pool's header (0.93.0) part B read it stale by a plain load on the
+        // 1070 (222 to 658 pixels of the last command, barriers between the
+        // commands notwithstanding), and by an atomic a helper lane reads
+        // nothing defined; a constant is defined for every lane of the draw.
+        if (sm66) {
+            o.push_back("  %sp.cb0 = call " + H + " @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 0, "
+                        "i32 0, i32 " + std::to_string(kSpace) + ", i8 2 }, i32 0, i1 false)  ; "
+                        "CreateHandleFromBinding(bind,index,nonUniformIndex)");
+            o.push_back("  %sp.cb = call " + H + " @dx.op.annotateHandle(i32 216, " + H + " %sp.cb0, "
+                        "%dx.types.ResourceProperties { i32 13, i32 4 })  ; AnnotateHandle(res,props)  resource: CBuffer");
+        } else {
+            o.push_back("  %sp.cb = call " + H + " @dx.op.createHandle(i32 57, i8 2, i32 @CBVID@, i32 0, i1 false)  "
+                        "; CreateHandle(resourceClass,rangeId,index,nonUniformIndex)");
+        }
+        o.push_back("  %sp.cr = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, " + H +
+                    " %sp.cb, i32 0)  ; CBufferLoadLegacy(handle,regIndex)");
+        o.push_back("  %sp.kd = extractvalue %dx.types.CBufRet.i32 %sp.cr, 0");
         push(o, { "  %sp.kx = fptoui float %sp.px to i32", "  %sp.ky = fptoui float %sp.py to i32",
                   "  %sp.k1 = mul i32 %sp.kx, 73856093", "  %sp.k2 = mul i32 %sp.ky, 19349663",
                   "  %sp.k3 = xor i32 %sp.k1, %sp.k2",
@@ -1546,7 +1623,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         const int nkeys = 6;
         const std::string nextOff = std::to_string(4 * nkeys);
         if (which == 'A') {
-            atomic(o, "%sp.n0", 0, "0", "1");
+            atomic(o, "%sp.n0", 0, "0", helpers ? "4" : "1");
             push(o, { "  %sp.ok = icmp ult i32 %sp.n0, %sp.cap", "  %sp.n = select i1 %sp.ok, i32 %sp.n0, i32 %sp.cap",
                       "  %sp.s1 = mul i32 %sp.n, " + stride, "  %sp.nd = add i32 %sp.nb, %sp.s1",
                       "  %sp.tb = add i32 %sp.nd, " + kf });
@@ -1773,13 +1850,15 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     auto pastBlock = [&](size_t k, std::vector<std::string>& o) {
         const std::string& x = past[k].first;
         o.push_back("sp.lx" + std::to_string(k) + ":");
-        rawStore(o, "%sp.tb", std::to_string(3 + k));
+        collect("sp.lx" + std::to_string(k));
+        put(o, 0, std::to_string(3 + k));
         for (const auto& u : store['A']) {
             if (!has(loads['B'], u) && !has(outside, u)) continue;
             if (!dom[x].count(home[u])) continue;
             auto ws = toWords(o, u, TypeOf(*defs[u]));
-            for (size_t d = 0; d < ws.size(); ++d) rawStore(o, addr(o, field[u] + (unsigned)d), ws[d]);
+            for (size_t d = 0; d < ws.size(); ++d) put(o, field[u] + (unsigned)d, ws[d]);
         }
+        hcol = nullptr;
         localCopy(o, true, "sp.lx" + std::to_string(k), withLoop(carry['B']));
         o.push_back("  br label %sp.ajoin");
         o.push_back("");
@@ -1788,12 +1867,13 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     // and P's phis as that edge gives them.
     auto leaveBlock = [&](const llm::Block& b, std::vector<std::string>& o) -> bool {
         o.push_back("sp.lv" + std::to_string(aroundIndex(b.label)) + ":");
-        rawStore(o, "%sp.tb", "2");
+        collect("sp.lv" + std::to_string(aroundIndex(b.label)));
+        put(o, 0, "2");
         for (const auto& u : store['A']) {
             if (!has(loads['B'], u) && !has(outside, u)) continue;
             if (!dom[b.label].count(home[u])) continue;   // not read on this path: past it, pastBlock's edge
             auto ws = toWords(o, u, TypeOf(*defs[u]));
-            for (size_t d = 0; d < ws.size(); ++d) rawStore(o, addr(o, field[u] + (unsigned)d), ws[d]);
+            for (size_t d = 0; d < ws.size(); ++d) put(o, field[u] + (unsigned)d, ws[d]);
         }
         for (const auto& u : store['Q']) {
             const llm::Instr* d = defs[u];
@@ -1807,8 +1887,9 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             while (!v.empty() && v.back() == ' ') v.pop_back();
             while (!v.empty() && v.front() == ' ') v.erase(v.begin());
             auto ws = toWords(o, v, TypeOf(*d));
-            for (size_t k = 0; k < ws.size(); ++k) rawStore(o, addr(o, field[u] + (unsigned)k), ws[k]);
+            for (size_t k = 0; k < ws.size(); ++k) put(o, field[u] + (unsigned)k, ws[k]);
         }
+        hcol = nullptr;
         localCopy(o, true, "sp.lv" + std::to_string(aroundIndex(b.label)), withLoop(carry['B']));
         o.push_back("  br label %sp.ajoin");
         o.push_back("");
@@ -2029,14 +2110,17 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                 A.push_back("  br label %sp.atail");
                 A.push_back("");
                 A.push_back("sp.atail:");
-                rawStore(A, "%sp.tb", "1");
+                collect("sp.atail");
+                put(A, 0, "1");
                 for (const auto& u : store['A']) {
                     if (!dom[S->label].count(home[u])) continue;   // read only on a path past P (0.87.0)
                     auto ws = toWords(A, u, TypeOf(*defs[u]));
-                    for (size_t d = 0; d < ws.size(); ++d) rawStore(A, addr(A, field[u] + (unsigned)d), ws[d]);
+                    for (size_t d = 0; d < ws.size(); ++d) put(A, field[u] + (unsigned)d, ws[d]);
                 }
+                hcol = nullptr;
                 localCopy(A, true, "sp.atail", carried);
                 for (const char* l : { "  br label %sp.ajoin", "", "sp.ajoin:" }) A.push_back(l);
+                if (helpers) A.push_back("@SPHELPERS@");
                 if (!saved.empty()) {
                     A.push_back(barrier);
                     gsCopy(A, true, "sp.ajoin");
@@ -2051,6 +2135,89 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                 if (past[k].first == b.label) pastBlock(k, A);
         }
 
+    }
+    // Helper nodes (0.94.0), split.py's helper_nodes: at sp.ajoin, where
+    // every path of A meets and the quad has come together again, the words
+    // each path left as phis, this lane's node from them, then a node for
+    // each of its quad neighbours, key and words read across the quad.
+    if (helpers) {
+        std::vector<std::string> preds;
+        std::string cur;
+        static const std::regex kLab(R"(^([\w.$-]+):)");
+        static const std::regex kTo(R"(label %sp\.ajoin(?![\w.$-]))");
+        std::smatch lm;
+        for (const auto& l : A) {
+            if (std::regex_search(l, lm, kLab)) { cur = lm[1].str(); continue; }
+            if (!StartsWith(l, "  ")) continue;
+            for (auto it = std::sregex_iterator(l.begin(), l.end(), kTo); it != std::sregex_iterator(); ++it)
+                preds.push_back(cur);
+        }
+        std::set<unsigned> words = { 0 };
+        for (const auto& hb : hblocks) for (const auto& w : hb.second) words.insert(w.first);
+        std::vector<std::string> o;
+        for (unsigned w : words) {
+            std::string ins;
+            for (const auto& p : preds) {
+                std::string v = "0";
+                auto hb = hblocks.find(p);
+                if (hb != hblocks.end()) {
+                    auto f = hb->second.find(w);
+                    if (f != hb->second.end()) v = f->second;
+                }
+                ins += (ins.empty() ? "" : ", ") + std::string("[ ") + v + ", %" + p + " ]";
+            }
+            o.push_back("  %sp.hw" + std::to_string(w) + " = phi i32 " + ins);
+        }
+        for (unsigned w : words) put(o, w, "%sp.hw" + std::to_string(w));
+        const std::string stride = std::to_string(4 * (K + kPsKey));
+        // DXR_TIER11_SPLITPOISON=12, for the suite: no helper nodes written,
+        // so a helper lane finds none, as before 0.94.0.
+        const bool poison12 = pz && std::atoi(pz) == 12;
+        for (int j = 1; j <= 3 && !poison12; ++j) {
+            const std::string q = std::to_string(j - 1), h = "%sp.hn" + std::to_string(j);
+            const std::string qo = "  ; QuadOp(value,op)";
+            for (const std::string& l : {
+                     "  " + h + "x = call float @dx.op.quadOp.f32(i32 123, float %sp.px, i8 " + q + ")" + qo,
+                     "  " + h + "y = call float @dx.op.quadOp.f32(i32 123, float %sp.py, i8 " + q + ")" + qo,
+                     "  " + h + "kx = fptoui float " + h + "x to i32", "  " + h + "ky = fptoui float " + h + "y to i32",
+                     "  " + h + "1 = mul i32 " + h + "kx, 73856093", "  " + h + "2 = mul i32 " + h + "ky, 19349663",
+                     "  " + h + "3 = xor i32 " + h + "1, " + h + "2",
+                     "  " + h + "4 = xor i32 " + h + "3, " + (poison8 ? std::string("0") : std::string("%sp.kp")),
+                     "  " + h + "7 = xor i32 " + h + "4, %sp.k6", "  " + h + "9 = xor i32 " + h + "7, %sp.k8",
+                     "  " + h + "h = and i32 " + h + "9, %sp.mask", "  " + h + "5 = shl i32 " + h + "h, 2",
+                     "  " + h + "o = add i32 " + h + "5, " + std::to_string(kHdr),
+                     "  " + h + "m = add i32 %sp.n0, " + std::to_string(j),
+                     "  " + h + "ok = icmp ult i32 " + h + "m, %sp.cap",
+                     "  " + h + "n = select i1 " + h + "ok, i32 " + h + "m, i32 %sp.cap",
+                     "  " + h + "s = mul i32 " + h + "n, " + stride, "  " + h + "d = add i32 %sp.nb, " + h + "s" })
+                o.push_back(l);
+            const std::string keys[] = { h + "kx", h + "ky", "%sp.kp", "%sp.ks", "%sp.ki", "%sp.kd" };
+            for (int k = 0; k < 6; ++k) {
+                const std::string a = fresh("a");
+                o.push_back("  " + a + " = add i32 " + h + "d, " + std::to_string(4 * k));
+                rawStore(o, a, keys[k]);
+            }
+            o.push_back("  " + h + "l = select i1 " + h + "ok, i32 " + h + "o, i32 20");
+            atomic(o, h + "p", 8, h + "l", h + "n");
+            const std::string a = fresh("a");
+            o.push_back("  " + a + " = add i32 " + h + "d, " + std::to_string(4 * 6));
+            rawStore(o, a, h + "p");
+            o.push_back("  " + h + "t = add i32 " + h + "d, " + std::to_string(4 * kPsKey));
+            for (unsigned w : words) {
+                const std::string v = h + "w" + std::to_string(w);
+                o.push_back("  " + v + " = call i32 @dx.op.quadOp.i32(i32 123, i32 %sp.hw" + std::to_string(w) +
+                            ", i8 " + q + ")" + qo);
+                const std::string a2 = fresh("a");
+                o.push_back("  " + a2 + " = add i32 " + h + "t, " + std::to_string(4 * w));
+                rawStore(o, a2, v);
+            }
+        }
+        auto at = std::find(A.begin(), A.end(), std::string("@SPHELPERS@"));
+        if (at != A.end()) {
+            const size_t k = (size_t)(at - A.begin());
+            A.erase(A.begin() + k);
+            A.insert(A.begin() + k, o.begin(), o.end());
+        }
     }
 
     // --- Q ---

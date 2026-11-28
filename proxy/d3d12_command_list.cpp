@@ -536,6 +536,7 @@ void BindDrawPass(ID3D12GraphicsCommandList4* cl, const Dxr11GfxState& g, Dxr11D
         }
     }
     cl->SetGraphicsRootUnorderedAccessView(dp->param, scratch->GetGPUVirtualAddress());
+    cl->SetGraphicsRoot32BitConstant(dp->drawParam, 0, 0);   // command 0 (0.94.0)
     cl->SetPipelineState(pso);
 }
 
@@ -547,12 +548,12 @@ void IssueDraw(ID3D12GraphicsCommandList4* cl, const Dxr11DrawPend& d, ID3D12Res
         else cl->DrawInstanced(d.args[0], d.args[1], d.args[2], d.args[4]);
         return;
     }
+    (void)scratch;
     for (UINT i = 0; i < d.commands; ++i) {
-        // Through COPY_DEST and back: every draw before it, which reads the
-        // index, has finished. The parts read it by an atomic (split.cpp):
-        // by a plain load part B read it stale on the 1070. Command 0 too:
-        // pass 2 follows pass 1's last.
-        SplitHeaderAt(cl, scratch, 6, 1, &i);
+        // The command's index, a root constant (0.94.0): versioned per draw,
+        // defined in a helper lane. Through the pool's header (0.93.0) part B
+        // read it stale on the 1070.
+        cl->SetGraphicsRoot32BitConstant(d.dp->drawParam, i, 0);
         cl->ExecuteIndirect(d.sig.Get(), 1, d.argBuf.Get(), d.argOffset + (UINT64)i * d.stride, nullptr, 0);
     }
 }

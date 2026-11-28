@@ -1,5 +1,7 @@
-// 0.91.0, refused: a derivative after the query of what it found. A helper
-// lane has no node, so it cannot be right.
+// 0.94.0: a derivative after the query of what it found. A helper lane has
+// no node of its own, so the split writes one for it (helper nodes): every
+// lane of a quad writes its neighbours' nodes from QuadReadAcross of their
+// words. Refused by name from 0.91.0 to 0.93.0.
 RaytracingAccelerationStructure scene : register(t0);
 float4 main(float4 pos : SV_Position) : SV_Target {
     RayDesc r;

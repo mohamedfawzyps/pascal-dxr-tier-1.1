@@ -691,6 +691,7 @@ def split(text, tightened=False, vsrows=0):
             for u in operands(b, i):
                 if u in defs and where[id(defs[u])] != Y:
                     need(u, Y)
+    helpers = False
     if ps:
         # A derivative in B of a value loaded from a node: a helper lane has
         # none, so the quad would see its neighbour's zeros (0.91.0).
@@ -704,11 +705,12 @@ def split(text, tightened=False, vsrows=0):
                             any(u in tainted for u in operands(b, i)):
                         tainted.add(i.result)
                         grew = True
+        # Then helper nodes (0.94.0): A writes its quad neighbours' nodes too,
+        # from QuadReadAcross of their words, so a helper lane finds its own.
         for b in fn.blocks:
             for i in b.instrs:
                 if where[id(i)] == 'B' and i.dxop in _PS_QUAD and any(u in tainted for u in operands(b, i)):
-                    raise Unsupported('a pixel shader taking a derivative after its query of a value '
-                                      'carried across it (dx.op %d): a helper lane carries none' % i.dxop)
+                    helpers = True
 
     # The loop (0.88.0). What B stores on a resume edge: H's phi values for
     # it, which B must have. What A reads inside the loop from before it:
@@ -783,6 +785,9 @@ def split(text, tightened=False, vsrows=0):
             ty, n, el = _alloca_shape(defs[u])
             field[u] = K
             K += max(n, 1) * _DWORDS[el]
+    if helpers and carried:
+        raise Unsupported('a pixel shader taking a derivative after its query of a value carried across it, '
+                          'with a local array carried too: its helper nodes take words, not arrays')
     if loop_h:
         # In a loop every part that uses a local array copies it in and out
         # every round (0.90.0): what one round's Q or B writes the next
@@ -858,6 +863,21 @@ def split(text, tightened=False, vsrows=0):
         o.append('  %s = add i32 %%sp.tb, %d' % (a, 4 * f))
         return a
 
+    # Helper nodes (0.94.0): the words each block of A leaves its node with,
+    # by field (0 the alive flag), made phis at sp.ajoin and written there.
+    hcol = [None]
+    hblocks = {}
+
+    def collect(label):
+        if helpers:
+            hcol[0] = hblocks[label] = {}
+
+    def put(o, f, v):
+        if hcol[0] is not None:
+            hcol[0][f] = v
+        else:
+            raw_store(o, addr(o, f) if f else '%sp.tb', v)
+
     def to_words(o, u, t):
         if t == 'i32':
             return [u]
@@ -929,7 +949,8 @@ def split(text, tightened=False, vsrows=0):
             raw_load(o, '12', '%sp.mode')
             o += ['  %sp.cm = icmp eq i32 %sp.mode, 1', '  br i1 %sp.cm, label %sp.acount, label %sp.anode', '',
                   'sp.acount:']
-            atomic(o, '%sp.c0', 0, '0', '1')
+            # With helper nodes (0.94.0) an invocation writes 4.
+            atomic(o, '%sp.c0', 0, '0', '4' if helpers else '1')
             o += ['  ret void', '', 'sp.anode:']
         pos, prim, inst = ps_inputs
         o.append('  %%sp.px = call float @dx.op.loadInput.f32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  '
@@ -944,10 +965,23 @@ def split(text, tightened=False, vsrows=0):
             o.append('  %sp.ks = call i32 @dx.op.sampleIndex.i32(i32 90)  ; SampleIndex()')
         else:
             o.append('  %sp.ks = add i32 0, 0')
-        # The draw (0.93.0), header dword 24, by an atomic add of 0: part B,
-        # which writes no UAV, read it stale by a plain load on the 1070
-        # (measured, barriers between the commands notwithstanding).
-        atomic(o, '%sp.kd', 0, '24', '0')
+        # The draw (0.93.0): the command of an indirect draw, a root constant
+        # at b0 in the split's space (0.94.0), set per command. Through the
+        # pool's header (0.93.0) part B read it stale by a plain load on the
+        # 1070, and by an atomic a helper lane reads nothing defined; a
+        # constant is defined for every lane of the draw.
+        if sm66:
+            o.append('  %%sp.cb0 = call %s @dx.op.createHandleFromBinding(i32 217, %%dx.types.ResBind '
+                     '{ i32 0, i32 0, i32 %d, i8 2 }, i32 0, i1 false)  ; CreateHandleFromBinding(bind,index,'
+                     'nonUniformIndex)' % (HANDLE_TYPE, SPACE))
+            o.append('  %%sp.cb = call %s @dx.op.annotateHandle(i32 216, %s %%sp.cb0, %%dx.types.ResourceProperties '
+                     '{ i32 13, i32 4 })  ; AnnotateHandle(res,props)  resource: CBuffer' % (HANDLE_TYPE, HANDLE_TYPE))
+        else:
+            o.append('  %%sp.cb = call %s @dx.op.createHandle(i32 57, i8 2, i32 @CBVID@, i32 0, i1 false)  '
+                     '; CreateHandle(resourceClass,rangeId,index,nonUniformIndex)' % HANDLE_TYPE)
+        o.append('  %%sp.cr = call %%dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %s %%sp.cb, i32 0)  '
+                 '; CBufferLoadLegacy(handle,regIndex)' % HANDLE_TYPE)
+        o.append('  %sp.kd = extractvalue %dx.types.CBufRet.i32 %sp.cr, 0')
         o += ['  %sp.kx = fptoui float %sp.px to i32', '  %sp.ky = fptoui float %sp.py to i32',
               '  %sp.k1 = mul i32 %sp.kx, 73856093', '  %sp.k2 = mul i32 %sp.ky, 19349663',
               '  %sp.k3 = xor i32 %sp.k1, %sp.k2', '  %sp.k4 = xor i32 %sp.k3, %sp.kp',
@@ -957,7 +991,7 @@ def split(text, tightened=False, vsrows=0):
               '  %%sp.ho = add i32 %%sp.k5, %d' % _HDR]
         keys = ('%sp.kx', '%sp.ky', '%sp.kp', '%sp.ks', '%sp.ki', '%sp.kd')
         if which == 'A':
-            atomic(o, '%sp.n0', 0, '0', '1')
+            atomic(o, '%sp.n0', 0, '0', '4' if helpers else '1')
             o += ['  %sp.ok = icmp ult i32 %sp.n0, %sp.cap', '  %sp.n = select i1 %sp.ok, i32 %sp.n0, i32 %sp.cap',
                   '  %%sp.s1 = mul i32 %%sp.n, %d' % stride, '  %sp.nd = add i32 %sp.nb, %sp.s1',
                   '  %%sp.tb = add i32 %%sp.nd, %d' % (4 * _PS_KEY)]
@@ -1180,12 +1214,14 @@ def split(text, tightened=False, vsrows=0):
         edge reaches (a value it does not reach is not read on this path)."""
         x = past[k][0]
         o = ['sp.lx%d:' % k]
-        raw_store(o, '%sp.tb', '%d' % (3 + k))
+        collect('sp.lx%d' % k)
+        put(o, 0, '%d' % (3 + k))
         for u in store['A']:
             if (u in loads['B'] or u in outside) and home[u] in dom[x]:
                 ws = to_words(o, u, _type_of(defs[u]))
                 for d, w in enumerate(ws):
-                    raw_store(o, addr(o, field[u] + d), w)
+                    put(o, field[u] + d, w)
+        hcol[0] = None
         local_copy(o, True, 'sp.lx%d' % k, carry['B'] + [u for u in looparr if u not in carry['B']])
         o += ['  br label %sp.ajoin', '']
         return o
@@ -1194,7 +1230,8 @@ def split(text, tightened=False, vsrows=0):
         """The edge from `b` around the query to P: alive 2, what B reads
         from A, and P's phis as that edge gives them."""
         o = ['sp.lv%d:' % around.index(b.label)]
-        raw_store(o, '%sp.tb', '2')
+        collect('sp.lv%d' % around.index(b.label))
+        put(o, 0, '2')
         for u in store['A']:
             if u not in loads['B'] and u not in outside:
                 continue
@@ -1202,7 +1239,7 @@ def split(text, tightened=False, vsrows=0):
                 continue   # not read on this path: past it, past_block's edge
             ws = to_words(o, u, _type_of(defs[u]))
             for d, w in enumerate(ws):
-                raw_store(o, addr(o, field[u] + d), w)
+                put(o, field[u] + d, w)
         for u in store['Q']:
             d = defs[u]
             if home[u] != P or not d.is_phi:
@@ -1210,11 +1247,66 @@ def split(text, tightened=False, vsrows=0):
             vals = [v for v, blk in d.phi_incoming if blk == b.label]
             ws = to_words(o, vals[0].strip(), _type_of(d))
             for k, w in enumerate(ws):
-                raw_store(o, addr(o, field[u] + k), w)
+                put(o, field[u] + k, w)
+        hcol[0] = None
         local_copy(o, True, 'sp.lv%d' % around.index(b.label),
                    carry['B'] + [u for u in looparr if u not in carry['B']])
         o += ['  br label %sp.ajoin', '']
         return o
+
+    def helper_nodes(A):
+        """Helper nodes (0.94.0), at sp.ajoin, where every path of A meets
+        and the quad has come together again: the words each path left, as
+        phis; this lane's node written from them; then a node for each of
+        its quad neighbours, its key and words read across the quad. A helper
+        lane runs A as the others do, only its writes are dropped, so what is
+        read across is exactly what it holds; a live neighbour's node comes
+        out twice, the same both times, and either copy is found."""
+        preds, cur = [], None
+        for l in A:
+            m = re.match(r'^([\w.$-]+):', l)
+            if m:
+                cur = m.group(1)
+            elif l.startswith('  '):
+                preds += [cur] * len(re.findall(r'label %sp\.ajoin(?![\w.$-])', l))
+        words = sorted(set([0]).union(*[set(d) for d in hblocks.values()]))
+        o = []
+        for w in words:
+            o.append('  %%sp.hw%d = phi i32 %s' % (w, ', '.join(
+                '[ %s, %%%s ]' % (hblocks.get(p, {}).get(w, '0'), p) for p in preds)))
+        for w in words:
+            put(o, w, '%%sp.hw%d' % w)
+        stride = 4 * (K + _PS_KEY)
+        for j in (1, 2, 3):
+            q, h = j - 1, '%%sp.hn%d' % j
+            o += ['  %sx = call float @dx.op.quadOp.f32(i32 123, float %%sp.px, i8 %d)  ; QuadOp(value,op)' % (h, q),
+                  '  %sy = call float @dx.op.quadOp.f32(i32 123, float %%sp.py, i8 %d)  ; QuadOp(value,op)' % (h, q),
+                  '  %skx = fptoui float %sx to i32' % (h, h), '  %sky = fptoui float %sy to i32' % (h, h),
+                  '  %s1 = mul i32 %skx, 73856093' % (h, h), '  %s2 = mul i32 %sky, 19349663' % (h, h),
+                  '  %s3 = xor i32 %s1, %s2' % (h, h, h), '  %s4 = xor i32 %s3, %%sp.kp' % (h, h),
+                  '  %s7 = xor i32 %s4, %%sp.k6' % (h, h), '  %s9 = xor i32 %s7, %%sp.k8' % (h, h),
+                  '  %sh = and i32 %s9, %%sp.mask' % (h, h), '  %s5 = shl i32 %sh, 2' % (h, h),
+                  '  %so = add i32 %s5, %d' % (h, h, _HDR), '  %sm = add i32 %%sp.n0, %d' % (h, j),
+                  '  %sok = icmp ult i32 %sm, %%sp.cap' % (h, h),
+                  '  %sn = select i1 %sok, i32 %sm, i32 %%sp.cap' % (h, h, h),
+                  '  %ss = mul i32 %sn, %d' % (h, h, stride), '  %sd = add i32 %%sp.nb, %ss' % (h, h)]
+            keys = ('%skx' % h, '%sky' % h, '%sp.kp', '%sp.ks', '%sp.ki', '%sp.kd')
+            for k, v in enumerate(keys):
+                a = fresh('a'); o.append('  %s = add i32 %sd, %d' % (a, h, 4 * k))
+                raw_store(o, a, v)
+            o.append('  %sl = select i1 %sok, i32 %so, i32 20' % (h, h, h))
+            atomic(o, '%sp' % h, 8, '%sl' % h, '%sn' % h)
+            a = fresh('a'); o.append('  %s = add i32 %sd, %d' % (a, h, 4 * len(keys)))
+            raw_store(o, a, '%sp' % h)
+            o.append('  %st = add i32 %sd, %d' % (h, h, 4 * _PS_KEY))
+            for w in words:
+                v = '%sw%d' % (h, w)
+                o.append('  %s = call i32 @dx.op.quadOp.i32(i32 123, i32 %%sp.hw%d, i8 %d)  ; QuadOp(value,op)'
+                         % (v, w, q))
+                a = fresh('a'); o.append('  %s = add i32 %st, %d' % (a, h, 4 * w))
+                raw_store(o, a, v)
+        k = A.index('@SPHELPERS@')
+        return A[:k] + o + A[k + 1:]
 
     # --- A ---
     rc0 = 3 + len(past)   # the first resume code
@@ -1357,15 +1449,19 @@ def split(text, tightened=False, vsrows=0):
                 A += body_lines(b, lambda k, i: k < cut1)
                 A.append('  br label %sp.atail')
                 A += ['', 'sp.atail:']
-                raw_store(A, '%sp.tb', '1')
+                collect('sp.atail')
+                put(A, 0, '1')
                 for u in store['A']:
                     if home[u] not in dom[S.label]:
                         continue   # read only on a path past P (0.87.0)
                     ws = to_words(A, u, _type_of(defs[u]))
                     for d, w in enumerate(ws):
-                        raw_store(A, addr(A, field[u] + d), w)
+                        put(A, field[u] + d, w)
+                hcol[0] = None
                 local_copy(A, True, 'sp.atail', carried)
                 A += ['  br label %sp.ajoin', '', 'sp.ajoin:']
+                if helpers:
+                    A.append('@SPHELPERS@')
                 if saved:
                     A.append(barrier)
                     gs_copy(A, True, 'sp.ajoin')
@@ -1378,6 +1474,8 @@ def split(text, tightened=False, vsrows=0):
             for k, (x, _t) in enumerate(past):
                 if x == b.label:
                     A += past_block(k)
+    if helpers:
+        A = helper_nodes(A)
 
     # --- Q ---
     Q = ['sp.qentry:'] + [defs[u].line for u in carry['Q']]
@@ -1531,6 +1629,12 @@ def _module(text, fn, body, sm66):
         ('@dx.op.loadInput.i32(', 'declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #RQNONE'),
         ('@dx.op.sampleIndex.i32(', 'declare i32 @dx.op.sampleIndex.i32(i32) #RQNONE'),
         ('@dx.op.discard(', 'declare void @dx.op.discard(i32, i1) #RQNW'),
+        # Helper nodes (0.94.0).
+        ('@dx.op.quadOp.f32(', 'declare float @dx.op.quadOp.f32(i32, float, i8) #RQNW'),
+        ('@dx.op.quadOp.i32(', 'declare i32 @dx.op.quadOp.i32(i32, i32, i8) #RQNW'),
+        # The draw's root constant (0.94.0).
+        ('@dx.op.cbufferLoadLegacy.i32(', 'declare %%dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, '
+         '%s, i32) #RQRO' % HANDLE_TYPE),
     ]
     if sm66:
         decls += [('@dx.op.createHandleFromBinding(', 'declare %s @dx.op.createHandleFromBinding(i32, '
@@ -1558,7 +1662,9 @@ def _module(text, fn, body, sm66):
     for t, d in [(RESRET, '%s = type { i32, i32, i32, i32, i32 }' % RESRET)] + (
             [('%dx.types.ResBind', '%dx.types.ResBind = type { i32, i32, i32, i8 }'),
              ('%dx.types.ResourceProperties', '%dx.types.ResourceProperties = type { i32, i32 }')]
-            if sm66 else []) + [(RAB, '%s = type { i32 }' % RAB)]:
+            if sm66 else []) + [(RAB, '%s = type { i32 }' % RAB)] + (
+            [('%dx.types.CBufRet.i32', '%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }'),
+             (DRAWCB, '%s = type { i32 }' % DRAWCB)] if '%sp.cb ' in have else []):
         if not any(l.startswith(t + ' = type') for l in out):
             types.append(d)
     last_type = max(k for k, l in enumerate(out) if re.match(r'^%[\w."<>, -]+ = type ', l))
@@ -1566,6 +1672,8 @@ def _module(text, fn, body, sm66):
     text2 = '\n'.join(out)
     text2 = _drop_unused_resources(text2, fbody, sm66)
     text2 = _scratch_record(text2)
+    if '%sp.cb ' in text2:
+        text2 = _draw_record(text2)
     if '#SPBAR' in text2:
         bm = re.search(r'^declare void @dx\.op\.barrier\(i32, i32\) (#\d+)', text2, re.M)
         body = 'noduplicate nounwind'
@@ -1641,6 +1749,27 @@ def _drop_unused_resources(text, fbody, sm66):
                                                                  int(m.group(3)))),
                       text)
     return text
+
+
+DRAWCB = '%sp.drawcb'
+
+
+def _draw_record(text):
+    """The draw's root constant's CBV record (0.94.0), b0 in the split's
+    space, 4 bytes, after the module's own CBVs (shape from DXC)."""
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    nxt = max(md) + 1
+    res = re.search(r'^!dx\.resources = !\{!(\d+)\}', text, re.M)
+    rid = int(res.group(1))
+    groups = split_args(md[rid])
+    cbvs = [] if groups[2] == 'null' else split_args(md[int(groups[2][1:])])
+    added = ['!%d = !{i32 %d, %s* undef, !"", i32 %d, i32 0, i32 1, i32 4, null}' % (nxt, len(cbvs), DRAWCB, SPACE),
+             '!%d = !{%s}' % (nxt + 1, ', '.join(cbvs + ['!%d' % nxt]))]
+    text = text.replace('@CBVID@', str(len(cbvs)))
+    groups[2] = '!%d' % (nxt + 1)
+    text = '\n'.join('!%d = !{%s}' % (rid, ', '.join(groups)) if re.match(r'^!%d = !\{' % rid, l) else l
+                     for l in text.split('\n'))
+    return text.rstrip('\n') + '\n' + '\n'.join(added) + '\n'
 
 
 def _scratch_record(text):

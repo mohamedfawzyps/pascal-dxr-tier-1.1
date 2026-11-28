@@ -246,7 +246,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     auto* self = new (std::nothrow) Dxr11DrawPso();
     if (!self) return fail("out of memory");
     auto bail = [&](const std::string& w) { self->Release(); return fail(w); };
-    if (!ExtendForSplit(dev, desc->pRootSignature, &self->rs, &self->param, &err)) return bail(err);
+    if (!ExtendForSplit(dev, desc->pRootSignature, &self->rs, &self->param, &err, &self->drawParam)) return bail(err);
     self->K = s.K;
     self->key = s.nodeKey;
 

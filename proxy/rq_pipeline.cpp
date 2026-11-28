@@ -708,8 +708,10 @@ static bool AssembleParts(const std::string& text, std::vector<uint8_t>* out, st
 
 // The application's root signature with the scratch buffer appended: a root
 // UAV at u0 in space kGeomIndexSpace, its parameter index in *param.
+// With `drawParam` (0.94.0, a pixel shader's split), also a root constant at
+// b0 in that space, the command of an indirect draw, its index there.
 static bool ExtendForSplit(ID3D12Device5* dev, ID3D12RootSignature* app, ID3D12RootSignature** out,
-                           UINT* param, std::string* why) {
+                           UINT* param, std::string* why, UINT* drawParam = nullptr) {
     std::vector<uint8_t> blob;
     if (!gidx::RootSignatureBlob(app, &blob)) {
         *why = "its root signature was not seen being created";
@@ -728,10 +730,11 @@ static bool ExtendForSplit(ID3D12Device5* dev, ID3D12RootSignature* app, ID3D12R
     for (const auto& p : params)
         dwords += p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ? 1u
                 : p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ? p.Constants.Num32BitValues : 2u;
-    if (dwords + 2 > 64) {
+    const UINT need = drawParam ? 3u : 2u;
+    if (dwords + need > 64) {
         char b[160];
         std::snprintf(b, sizeof(b), "its root signature costs %u of 64 dwords, which leaves no room for "
-                      "the split's scratch buffer (2)", dwords);
+                      "the split's scratch buffer (%u)", dwords, need);
         *why = b;
         return false;
     }
@@ -743,6 +746,16 @@ static bool ExtendForSplit(ID3D12Device5* dev, ID3D12RootSignature* app, ID3D12R
     u.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     *param = (UINT)params.size();
     params.push_back(u);
+    if (drawParam) {
+        D3D12_ROOT_PARAMETER1 c{};
+        c.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        c.Constants.ShaderRegister = 0;
+        c.Constants.RegisterSpace = rq::kGeomIndexSpace;
+        c.Constants.Num32BitValues = 1;
+        c.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        *drawParam = (UINT)params.size();
+        params.push_back(c);
+    }
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC v{};
     v.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
     v.Desc_1_1 = got->Desc_1_1;

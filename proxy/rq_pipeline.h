@@ -384,6 +384,7 @@ public:
     Dxr11RayQueryPso* q = nullptr;          // owned by qCarrier
     ID3D12RootSignature* rs = nullptr;      // the application's, extended
     UINT param = 0;                         // the scratch buffer's root parameter
+    UINT drawParam = 0;                     // the draw's root constant (0.94.0), an indirect draw's command
     UINT K = 0;                             // a node's field dwords, its flag included
     // And the dwords before them, the key and the link, from the split
     // (rq::SplitResult::nodeKey). A constant here was left at 0.91.0's 5
