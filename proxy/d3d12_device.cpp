@@ -414,7 +414,39 @@ HRESULT STDMETHODCALLTYPE Dxr11Device::CreateCommandQueue(const D3D12_COMMAND_QU
     return hr;
 }
 HRESULT STDMETHODCALLTYPE Dxr11Device::CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE type, REFIID riid, void** ppCommandAllocator) { FWD(CreateCommandAllocator(type, riid, ppCommandAllocator)); }
-HRESULT STDMETHODCALLTYPE Dxr11Device::CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPipelineState) { FWD(CreateGraphicsPipelineState(pDesc, riid, ppPipelineState)); }
+HRESULT STDMETHODCALLTYPE Dxr11Device::CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPipelineState) {
+    // Until 0.91.0 forwarded without a look, so a RayQuery pixel shader
+    // reached the Tier 1.0 driver, failed with E_INVALIDARG, and the log said
+    // nothing. Every stage is examined now; a pixel shader is split across
+    // its draw (plan step 6).
+    if (pDesc) {
+        const D3D12_SHADER_BYTECODE* st[] = { &pDesc->VS, &pDesc->HS, &pDesc->DS, &pDesc->GS, &pDesc->PS };
+        static const char* names[] = { "VS", "HS", "DS", "GS", "PS" };
+        for (int k = 0; k < 5; ++k)
+            if (st[k]->pShaderBytecode &&
+                Dxr11ContainerUsesRayQuery(st[k]->pShaderBytecode, (SIZE_T)st[k]->BytecodeLength)) {
+                NoteRayQuery(m_tier11, "CreateGraphicsPipelineState", st[k]->pShaderBytecode,
+                             (SIZE_T)st[k]->BytecodeLength);
+                if (k != 4)
+                    ProxyLog("[dxr-tier-11-proxy-log] RayQuery %s NOT lowered: RayQuery in a %s is the next "
+                             "part of plan step 6; forwarding unchanged, the driver will reject it\n",
+                             names[k], k == 0 ? "vertex shader" : "geometry or tessellation stage");
+            }
+    }
+    if (!m_tier11 && pDesc && pDesc->PS.pShaderBytecode &&
+        Dxr11ContainerUsesRayQuery(pDesc->PS.pShaderBytecode, (SIZE_T)pDesc->PS.BytecodeLength) &&
+        ppPipelineState && riid == __uuidof(ID3D12PipelineState)) {
+        std::string why;
+        if (ID3D12PipelineState* pso = Dxr11DrawPso::TryCreate(m_real, pDesc, &why)) {
+            *ppPipelineState = pso;
+            return S_OK;
+        }
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery pixel shader NOT lowered: %s\n"
+                 "[dxr-tier-11-proxy-log]   forwarding unchanged; the driver will reject it\n", why.c_str());
+        shdump::Refused(pDesc->PS.pShaderBytecode, (size_t)pDesc->PS.BytecodeLength, why.c_str());
+    }
+    FWD(CreateGraphicsPipelineState(pDesc, riid, ppPipelineState));
+}
 // One read, cached. A diagnostic that re-reads a setting per shader would show
 // up in the log as noise and in the profile as a file open per pipeline.
 bool Dxr11WantRayQueryStub() {
@@ -525,7 +557,8 @@ HRESULT STDMETHODCALLTYPE Dxr11Device::CreateCommandList(UINT nodeMask, D3D12_CO
         Dxr11CommandList::AdoptAllocator(*ppCommandList, pCommandAllocator);
         // Carry the stand-in onto the wrapper, so a list created with one and
         // dispatched without a further SetPipelineState still works.
-        if (rq) Dxr11CommandList::AdoptRayQueryPso(*ppCommandList, rq, pInitialState);
+        if (rq || Dxr11DrawPso::From(pInitialState))
+            Dxr11CommandList::AdoptRayQueryPso(*ppCommandList, rq, pInitialState);
     }
     return hr;
 }

@@ -19,6 +19,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -118,6 +119,23 @@ struct Dxr11GfxState {
     // fields here if an application turns out to set them across a split.
 };
 
+// A draw of a RayQuery pixel shader's pipeline (0.91.0, plan step 6): the
+// draw's whole graphics state as recorded and its arguments, drawn at submit
+// once pass 0's count is read back (rq_pipeline.h, Dxr11DrawPso).
+struct Dxr11DrawPend {
+    Dxr11GfxState gfx;                         // retained
+    std::vector<ID3D12DescriptorHeap*> heaps;  // retained
+    bool indexed = false;
+    UINT args[5] = { 0, 0, 0, 0, 0 };
+    class Dxr11DrawPso* dp = nullptr;          // kept alive by `carrier`
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> carrier;
+    Microsoft::WRL::ComPtr<ID3D12Resource> counter;
+    ~Dxr11DrawPend() {
+        gfx.ReleaseAll();
+        for (auto* h : heaps) if (h) h->Release();
+    }
+};
+
 // A dispatch that could not be issued at record time. The readback buffer
 // receives the argument buffer's contents once the preceding segment has run.
 struct Dxr11PendingDispatch {
@@ -149,6 +167,9 @@ struct Dxr11PendingDispatch {
     // An indirect dispatch of a split pipeline (0.84.0): A and B around the
     // query, issued at submit with the group counts read back.
     bool                                         rqSplit = false;
+    // A draw of a RayQuery pixel shader (0.91.0): pass 1, Q (this pending
+    // dispatch's `rq`) and pass 2 at submit; `readback` holds pass 0's count.
+    std::shared_ptr<Dxr11DrawPend>               rqDraw;
     // An indirect DispatchRays of a GeometryIndex() pipeline: the scene it
     // traces, resolved when recorded, for the shim's table at submit.
     bool                                         giScenesSet = false;
@@ -199,6 +220,7 @@ struct Dxr11DispatchList {
 extern const GUID IID_Dxr11CommandList;
 
 class Dxr11RayQueryPso;
+class Dxr11DrawPso;
 namespace gidx { struct Scenes; struct Info; struct LocalRecord; }
 
 class Dxr11CommandList : public ID3D12GraphicsCommandList10 {
@@ -408,6 +430,8 @@ private:
     // A lowered RayQuery compute dispatch, and one split at its query (0.84.0).
     void DispatchLowered(UINT x, UINT y, UINT z);
     void DispatchSplit(UINT x, UINT y, UINT z);
+    // A draw with a RayQuery pixel shader's pipeline bound (0.91.0).
+    void DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e);
     // After a capture borrowed the compute bindings: put them back.
     void RestoreComputeAfterCapture();
     // The scenes `sc` names, resolved through the bound compute root
@@ -436,6 +460,7 @@ private:
     // the application holds the reference, and it must outlive its own
     // Dispatch calls for any pipeline state, ours included.
     Dxr11RayQueryPso* m_rqPso = nullptr;
+    Dxr11DrawPso* m_drawPso = nullptr;   // a RayQuery pixel shader's pipeline (0.91.0)
     // Whether SetPipelineState1 came after the last SetPipelineState, so a
     // capture restores the one the application bound last.
     bool m_lastBoundStateObject = false;

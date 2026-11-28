@@ -20,6 +20,9 @@
 //   pstest.exe warp out.bin              the original pixel shader
 //   pstest.exe hw out.bin --split        the hand split, through the shim
 //   pstest.exe hw out.bin --split --nokey  poison: the key ignores the primitive
+//   pstest.exe warp|hw out.bin --ps f.hlsl  a pixel shader of one's own
+//                                (0.91.0: on the 1070, the shim's split; a
+//                                name holding "sm66" compiles at 6.6)
 //   pstest.exe hw out.bin                the original on the 1070 (expected to fail)
 //   pstest.exe diff a.bin b.bin
 #include <windows.h>
@@ -61,7 +64,8 @@ static void HR(HRESULT hr, const char* what) {
 
 // --- shaders -----------------------------------------------------------
 static const char* kVS = R"(
-float4 main(float4 p : POSITION) : SV_Position { return p; }
+struct VO { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+VO main(float4 p : POSITION) { VO o; o.p = p; o.uv = p.xy * 0.5 + 0.5; return o; }
 )";
 
 // The ray of an invocation: through its pixel, offset by its primitive.
@@ -240,6 +244,8 @@ static ComPtr<ID3D12Resource> Upload(Gpu& g, const void* data, size_t n) {
     return b;
 }
 
+static std::string g_psFile;
+
 static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     ComPtr<IDXGIFactory4> f;
     HR(CreateDXGIFactory1(IID_PPV_ARGS(&f)), "factory");
@@ -413,7 +419,18 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     };
     std::vector<ComPtr<ID3D12PipelineState>> live;   // held until the list has run
     if (!split) {
-        auto ps = dxc.compile(kPS, L"ps_6_5");
+        std::string src = kPS;
+        const wchar_t* model = L"ps_6_5";
+        if (!g_psFile.empty()) {
+            FILE* fi = std::fopen(g_psFile.c_str(), "rb");
+            if (!fi) throw std::runtime_error("cannot read " + g_psFile);
+            src.clear();
+            char buf[4096];
+            for (size_t n; (n = std::fread(buf, 1, sizeof(buf), fi)) > 0;) src.append(buf, n);
+            std::fclose(fi);
+            if (g_psFile.find("sm66") != std::string::npos) model = L"ps_6_6";
+        }
+        auto ps = dxc.compile(src, model);
         auto p = pso(nullptr, ps.Get(), true, true);
         live.push_back(p);
         bindDraw(p.Get());
@@ -495,6 +512,7 @@ int main(int argc, char** argv) {
         for (int i = 3; i < argc; ++i) {
             if (std::string(argv[i]) == "--split") split = true;
             if (std::string(argv[i]) == "--nokey") nokey = true;
+            if (std::string(argv[i]) == "--ps" && i + 1 < argc) g_psFile = argv[++i];
         }
         return Run(std::string(argv[1]) == "warp", argv[2], split, nokey);
     } catch (const std::exception& e) {

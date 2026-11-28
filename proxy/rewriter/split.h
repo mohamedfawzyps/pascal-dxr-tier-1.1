@@ -22,6 +22,7 @@ struct SplitResult {
     unsigned stored = 0;
     std::vector<std::string> saved;
     bool loops = false;      // the query in a loop: A, Q, B repeat until no thread goes round (0.88.0)
+    bool pixel = false;      // a pixel shader (0.91.0): A and B pixel shaders, Q a compute shader over the nodes
 };
 
 SplitResult SplitAtQuery(const std::string& text);

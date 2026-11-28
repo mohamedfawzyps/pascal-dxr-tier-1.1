@@ -893,6 +893,25 @@ def main():
         ok.append(split_refuses('split, a groupshared handle array', bad.replace(
             'global [64 x double]', 'global [64 x %dx.types.Handle]'),
                                 'a groupshared variable of a shape the split does not save'))
+    # 0.91.0: a RayQuery pixel shader, split across its draw.
+    for f in ('ps_base', 'ps_noprim', 'ps_around', 'ps_base_sm66', 'ps_around_sm66'):
+        path = os.path.join('phase6', 'cases', f + '.ll')
+        if not os.path.isfile(path):
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
+            continue
+        ok.append(split_checks(f, path))
+    deriv = os.path.join('phase6', 'cases', 'ps_deriv.ll')
+    if os.path.isfile(deriv):
+        ok.append(split_refuses('split, a derivative of a carried value', load(deriv),
+                                'a pixel shader taking a derivative after its query'))
+    base = os.path.join('phase6', 'cases', 'ps_base.ll')
+    if os.path.isfile(base):
+        t = load(base)
+        ok.append(split_refuses('split, an output before the query', t.replace(
+            '  %v1 = call %dx.types.Handle', '  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, '
+            'float 0.000000e+00)  ; StoreOutput(outputSigId,rowIndex,colIndex,value)\n  %v1 = call %dx.types.Handle', 1),
+                                'a pixel shader writing an output before its query'))
     shapes = os.path.join('phase5', 'cases', 'split', 'gs_shapes.ll')
     if os.path.isfile(shapes):
         t = load(shapes)

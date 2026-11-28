@@ -348,3 +348,62 @@ private:
     UINT m_threads[3] = { 1, 1, 1 };
     LONG m_refs = 1;
 };
+
+// Plan step 6 (0.91.0): a RayQuery PIXEL shader, split across its draw. A
+// pixel shader cannot run in a raygen, so the draw runs three times over:
+//
+//   pass 0  the draw with part A in its count mode: every invocation counts
+//           itself, so the node pool can be sized (read back at submit);
+//   pass 1  the draw with part A: colour, depth and stencil writes off, the
+//           depth and stencil tests off (a superset of the invocations the
+//           real draw runs; a pixel shader writing memory runs late-z, all of
+//           them), each invocation a node {x, y, primitive, sample, its live
+//           values} in a per-pixel list;
+//   Q       the query of every node, a RayQuery compute shader lowered as
+//           any (this object's `q`);
+//   pass 2  the draw as recorded, with part B, each invocation finding its
+//           own node by key and going on from the query.
+//
+// All on the application's root signature with the scratch buffer appended
+// (rq::SplitAtQuery, proxy/rewriter/split.h, the pixel mode). The
+// application holds `carrier`, its own pipeline without a pixel shader,
+// which is never drawn with: a draw is intercepted.
+class Dxr11DrawPso : public IUnknown {
+public:
+    static ID3D12PipelineState* TryCreate(ID3D12Device5* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+                                          std::string* why);
+    static Dxr11DrawPso* From(ID3D12PipelineState* p);
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override;
+    ULONG STDMETHODCALLTYPE AddRef() override;
+    ULONG STDMETHODCALLTYPE Release() override;
+
+    ID3D12PipelineState* pass1 = nullptr;   // part A (pass 0 and pass 1)
+    ID3D12PipelineState* pass2 = nullptr;   // part B
+    ID3D12PipelineState* qCarrier = nullptr;
+    Dxr11RayQueryPso* q = nullptr;          // owned by qCarrier
+    ID3D12RootSignature* rs = nullptr;      // the application's, extended
+    UINT param = 0;                         // the scratch buffer's root parameter
+    UINT K = 0;                             // a node's field dwords, its flag included
+    static const UINT kKey = 5;             // and the dwords before them
+
+    // A scratch buffer of at least `bytes` no other list can still read, now
+    // used by `owner`; the pass 0 counter likewise (64 bytes). Null when it
+    // cannot be created.
+    ID3D12Resource* Scratch(ID3D12Device* dev, UINT64 bytes, const void* owner);
+    ID3D12Resource* Counter(ID3D12Device* dev, const void* owner);
+    // Upload buffers to fill a pool's list heads (0xFFFFFFFF) and node 0
+    // (zeros) from: at least `bytes`, kept until this object dies.
+    ID3D12Resource* Fill(ID3D12Device* dev, UINT64 bytes, bool ones);
+
+private:
+    Dxr11DrawPso() = default;
+    ~Dxr11DrawPso();
+    std::mutex m_lock;
+    std::vector<std::pair<ID3D12Resource*, const void*>> m_pool, m_counters;
+    std::vector<ID3D12Resource*> m_fills[2];
+    LONG m_refs = 1;
+};
+
+// {3D9A6F21-7C4B-4E85-B1D0-5A2E8C47F913}
+extern const GUID IID_Dxr11DrawPso;

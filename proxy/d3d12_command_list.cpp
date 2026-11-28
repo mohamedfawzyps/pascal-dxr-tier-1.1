@@ -259,6 +259,7 @@ HRESULT STDMETHODCALLTYPE Dxr11CommandList::Reset(ID3D12CommandAllocator* a, ID3
     // The carrier is a real pipeline state, so it is forwarded like any
     // other. All this does now is remember which lowered query it carries.
     m_rqPso = Dxr11RayQueryPso::From(p);
+    m_drawPso = Dxr11DrawPso::From(p);
     // m_gfx was just cleared. The initial state IS the bound pipeline state,
     // and it has to be restorable after a split or a group count capture.
     if (p) { m_gfx.pso = p; p->AddRef(); }
@@ -268,13 +269,22 @@ HRESULT STDMETHODCALLTYPE Dxr11CommandList::Reset(ID3D12CommandAllocator* a, ID3
 void STDMETHODCALLTYPE Dxr11CommandList::ClearState(ID3D12PipelineState* p) {
     WorkBarrier();
     m_rqPso = Dxr11RayQueryPso::From(p);
+    m_drawPso = Dxr11DrawPso::From(p);
     if (m_gfx.pso) m_gfx.pso->Release();
     m_gfx.pso = p; if (p) p->AddRef();
     m_lastBoundStateObject = false;
     FWD(ClearState(p));
 }
-void STDMETHODCALLTYPE Dxr11CommandList::DrawInstanced(UINT a, UINT b, UINT c, UINT d) { WorkBarrier(); FWD(DrawInstanced(a, b, c, d)); }
-void STDMETHODCALLTYPE Dxr11CommandList::DrawIndexedInstanced(UINT a, UINT b, UINT c, INT d, UINT e) { WorkBarrier(); FWD(DrawIndexedInstanced(a, b, c, d, e)); }
+void STDMETHODCALLTYPE Dxr11CommandList::DrawInstanced(UINT a, UINT b, UINT c, UINT d) {
+    WorkBarrier();
+    if (m_drawPso) { DrawSplit(false, a, b, c, 0, d); return; }
+    FWD(DrawInstanced(a, b, c, d));
+}
+void STDMETHODCALLTYPE Dxr11CommandList::DrawIndexedInstanced(UINT a, UINT b, UINT c, INT d, UINT e) {
+    WorkBarrier();
+    if (m_drawPso) { DrawSplit(true, a, b, c, d, e); return; }
+    FWD(DrawIndexedInstanced(a, b, c, d, e));
+}
 // DXR_TIER11_RQOWN=1 draws every lowered RayQuery dispatch whose scene is
 // resolved in the shim's own record layout, not only the ones its
 // application's layout cannot serve: the check that the own layout draws
@@ -494,6 +504,178 @@ void Dxr11CommandList::DispatchSplit(UINT x, UINT y, UINT z) {
     RestoreComputeAfterCapture();
 }
 
+// A draw of a RayQuery pixel shader (0.91.0, plan step 6), Dxr11DrawPso in
+// rq_pipeline.h. Pass 0 now, into the segment: part A in its count mode over
+// a 64-byte counter, read back. Pass 1, the query and pass 2 at submit, once
+// the count says how large the node pool must be. The application's state
+// is given back after pass 0, and replayed for the passes at submit.
+namespace {
+
+// The application's graphics root arguments on the extended signature, the
+// scratch buffer appended; then `pso`.
+void BindDrawPass(ID3D12GraphicsCommandList4* cl, const Dxr11GfxState& g, Dxr11DrawPso* dp,
+                  ID3D12Resource* scratch, ID3D12PipelineState* pso) {
+    cl->SetGraphicsRootSignature(dp->rs);
+    for (UINT i = 0; i < Dxr11GfxState::kMaxRootParams; ++i) {
+        const Dxr11RootParam& r = g.roots[i];
+        switch (r.kind) {
+        case Dxr11RootParam::Table: cl->SetGraphicsRootDescriptorTable(i, r.table); break;
+        case Dxr11RootParam::CBV:   cl->SetGraphicsRootConstantBufferView(i, r.address); break;
+        case Dxr11RootParam::SRV:   cl->SetGraphicsRootShaderResourceView(i, r.address); break;
+        case Dxr11RootParam::UAV:   cl->SetGraphicsRootUnorderedAccessView(i, r.address); break;
+        case Dxr11RootParam::Constants:
+            if (!r.constants.empty())
+                cl->SetGraphicsRoot32BitConstants(i, (UINT)r.constants.size(), r.constants.data(), 0);
+            break;
+        default: break;
+        }
+    }
+    cl->SetGraphicsRootUnorderedAccessView(dp->param, scratch->GetGPUVirtualAddress());
+    cl->SetPipelineState(pso);
+}
+
+void IssueDraw(ID3D12GraphicsCommandList4* cl, const Dxr11DrawPend& d) {
+    if (d.indexed) cl->DrawIndexedInstanced(d.args[0], d.args[1], d.args[2], (INT)d.args[3], d.args[4]);
+    else cl->DrawInstanced(d.args[0], d.args[1], d.args[2], d.args[4]);
+}
+
+void RefuseDraw(const char* why) {
+    dstats::Add(dstats::kRefusedDraw);
+    static LONG n = 0;
+    if (InterlockedIncrement(&n) <= 8)
+        ProxyLog("[dxr-tier-11-proxy-log] draw of a RayQuery pixel shader REFUSED: %s. Nothing is drawn "
+                 "for it.\n", why);
+}
+
+}  // namespace
+
+void Dxr11CommandList::DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e) {
+    Dxr11DrawPso* dp = m_drawPso;
+    if (!a || !b) return;
+    // SV_PrimitiveID starts again every instance, so an instanced draw's key
+    // needs the instance id, which the stage before the pixel shader would
+    // have to pass on.
+    if (b > 1) return RefuseDraw("an instanced draw, whose key needs the instance (the next part of plan step 6)");
+    ID3D12Device5* dev = RealDevice();
+    if (!dev || !m_allocator) return RefuseDraw("no device or allocator (was Reset called?)");
+    if (!m_gfx.rootSig) return RefuseDraw("no graphics root signature bound");
+    auto pend = std::make_shared<Dxr11DrawPend>();
+    pend->gfx = m_gfx;
+    pend->gfx.Retain();
+    pend->heaps = m_bindings.heaps;
+    for (auto* h : pend->heaps) if (h) h->AddRef();
+    pend->indexed = indexed;
+    pend->args[0] = a; pend->args[1] = b; pend->args[2] = c; pend->args[3] = (UINT)d; pend->args[4] = e;
+    pend->dp = dp;
+    pend->carrier = m_gfx.pso;
+    pend->counter = dp->Counter(dev, this);
+    Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+    {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 256; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                nullptr, IID_PPV_ARGS(&readback))))
+            readback.Reset();
+    }
+    if (!pend->counter || !readback) return RefuseDraw("its counter could not be created");
+
+    // The query's scene, resolved through the bindings it will have: the
+    // graphics ones on the extended signature, as a compute dispatch sees them.
+    Dxr11Bindings qb;
+    qb.rootSig = dp->rs;
+    qb.heaps = m_bindings.heaps;
+    for (UINT i = 0; i < Dxr11Bindings::kMaxRootParams && i < Dxr11GfxState::kMaxRootParams; ++i)
+        qb.roots[i] = m_gfx.roots[i];
+    Dxr11PendingDispatch pd;
+    pd.rq = dp->q;
+    pd.rqRef = dp->qCarrier;
+    {
+        const Dxr11Bindings app = m_bindings;
+        m_bindings = qb;
+        pd.rqExact = RayQueryScenes(dp->q, &pd.rqScenes);
+        if (pd.rqExact) ScenesSel(dp->q->Scenes(), m_bindings, &pd.rqSel);
+        m_bindings = app;
+    }
+    for (auto s : pd.rqScenes) {
+        pd.rqBuilds.push_back(astrack::LatestBuild(s));
+        if (!pd.rqBuilds.back()) return RefuseDraw("its scene was never seen being built");
+    }
+    pd.rqDirect = true;
+    pd.rqDraw = pend;
+    pd.readback = readback;
+    pd.bindings = qb;
+    pd.bindings.Retain();
+
+    // Pass 0: part A in its count mode.
+    const UINT hdr[4] = { 0, 0, 0, 1 };
+    SplitHeader(m_real, pend->counter.Get(), 4, hdr);
+    BindDrawPass(m_real, pend->gfx, dp, pend->counter.Get(), dp->pass1);
+    IssueDraw(m_real, *pend);
+    SplitUavBarrier(m_real);
+    SplitTransition(m_real, pend->counter.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE);
+    m_real->CopyBufferRegion(readback.Get(), 0, pend->counter.Get(), 0, 4);
+    SplitTransition(m_real, pend->counter.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // The application's state back, for whatever it records after the draw.
+    m_gfx.Replay(m_real);
+    m_openPendings.push_back(pd);
+}
+
+// At submit (0.91.0): the pool sized from pass 0's count and set up (the
+// header, the list heads 0xFFFFFFFF, node 0 zeros), then pass 1 on the draw's
+// state. False when it cannot run, logged and counted.
+static bool DrawBefore(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, Dxr11DrawPend& d, UINT count,
+                       const void* owner, ID3D12Resource** out) {
+    Dxr11DrawPso* dp = d.dp;
+    UINT heads = 1;
+    while (heads < count && heads < 0x40000000u) heads <<= 1;
+    const UINT cap = count + 1;   // node 0, then one a counted invocation
+    const UINT64 stride = 4ull * (dp->K + Dxr11DrawPso::kKey);
+    const UINT64 nb = 32 + 4ull * heads;
+    const UINT64 bytes = nb + (UINT64)(cap + 1) * stride;   // and a spare past the end
+    if (bytes > 0xFFFFFFF0ull) {
+        RefuseDraw("its node pool would pass 4 GB, past what a 32-bit offset reaches");
+        return false;
+    }
+    ID3D12Resource* scratch = dp->Scratch(dev, bytes, owner);
+    ID3D12Resource* ones = dp->Fill(dev, 4ull * heads, true);
+    ID3D12Resource* zeros = dp->Fill(dev, stride, false);
+    if (!scratch || !ones || !zeros) {
+        RefuseDraw("its node pool could not be created");
+        return false;
+    }
+    SplitTransition(cl, scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl->CopyBufferRegion(scratch, 32, ones, 0, 4ull * heads);
+    cl->CopyBufferRegion(scratch, nb, zeros, 0, stride);
+    SplitTransition(cl, scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const UINT hdr[4] = { 1, cap, heads - 1, 0 };
+    SplitHeader(cl, scratch, 4, hdr);
+    if (!d.heaps.empty()) cl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
+    d.gfx.Replay(cl);
+    BindDrawPass(cl, d.gfx, dp, scratch, dp->pass1);
+    if (SplitPoison() != 7) IssueDraw(cl, d);   // =7, for the suite: no pass 1
+    SplitUavBarrier(cl);
+    *out = scratch;
+    return true;
+}
+
+// After the query: pass 2, the draw as recorded with part B.
+static void DrawAfter(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Resource* scratch,
+                      const void* owner) {
+    SplitUavBarrier(cl);
+    d.gfx.Replay(cl);
+    BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->pass2);
+    IssueDraw(cl, d);
+    SplitUavBarrier(cl);
+    gpuhold::Use(scratch, owner);
+    dstats::Add(dstats::kDrawSplit);
+}
+
 void Dxr11CommandList::DispatchLowered(UINT x, UINT y, UINT z) {
     {
         // The instance data now says whether the table the shim built can be
@@ -599,6 +781,7 @@ void STDMETHODCALLTYPE Dxr11CommandList::SetPipelineState(ID3D12PipelineState* p
     // real pipeline state and binding it is harmless: Dispatch replaces the
     // work with SetPipelineState1 and DispatchRays anyway.
     m_rqPso = Dxr11RayQueryPso::From(p);
+    m_drawPso = Dxr11DrawPso::From(p);
     if (m_gfx.pso) m_gfx.pso->Release();
     m_gfx.pso = p; if (p) p->AddRef();
     m_lastBoundStateObject = false;
@@ -762,6 +945,17 @@ void STDMETHODCALLTYPE Dxr11CommandList::EndEvent() { FWD(EndEvent()); }
 // refuses loudly rather than dispatching something wrong.
 void STDMETHODCALLTYPE Dxr11CommandList::ExecuteIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset, ID3D12Resource* countBuf, UINT64 countOffset) {
     Dxr11CommandSignature* ours = Dxr11CommandSignature::From(sig);
+    if (!ours && m_drawPso) {
+        // An indirect draw of a RayQuery pixel shader (0.91.0): its arguments
+        // would have to be read back before pass 0, the next part of plan
+        // step 6.
+        dstats::Add(dstats::kRefusedDraw);
+        static LONG once = 0;
+        if (InterlockedCompareExchange(&once, 1, 0) == 0)
+            ProxyLog("[dxr-tier-11-proxy-log] ExecuteIndirect draw of a RayQuery pixel shader REFUSED: an "
+                     "indirect draw is not split yet. Nothing is drawn for it.\n");
+        return;
+    }
     if (!ours && m_rqPso) {
         // A compute DispatchIndirect with a lowered RayQuery pipeline bound.
         // Forwarding it would run the carrier, which does nothing, silently.
@@ -1868,11 +2062,25 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             int rqLayout = -1;
             std::string rqConflict;
             UINT groups[3] = { 0, 0, 0 };
+            UINT drawCount = 0;   // a pixel shader's draw (0.91.0): pass 0's count
             if (pend.rq) {
                 // An indirect compute dispatch of a lowered pipeline. Zeros are
                 // a legitimately empty dispatch: no group ran, nothing to do.
                 groupcount::Capture cap; cap.readback = pend.readback;
                 if (pend.rqDirect) std::memcpy(groups, pend.rqGroups, sizeof(groups));
+                if (pend.rqDraw) {
+                    // A draw of a RayQuery pixel shader (0.91.0): pass 0's count
+                    // of its invocations, so a node each, 64 a group of the query.
+                    void* mp = nullptr;
+                    D3D12_RANGE rr{ 0, 4 };
+                    if (SUCCEEDED(pend.readback->Map(0, &rr, &mp)) && mp) {
+                        std::memcpy(&drawCount, mp, 4);
+                        D3D12_RANGE nw{ 0, 0 };
+                        pend.readback->Unmap(0, &nw);
+                    }
+                    if (!drawCount) continue;   // no invocation: pass 2 would draw nothing either
+                    groups[0] = (drawCount + 63) / 64; groups[1] = 1; groups[2] = 1;
+                }
                 if ((!pend.rqDirect && !groupcount::Read(cap, groups)) ||
                     !groups[0] || !groups[1] || !groups[2]) {
                     dstats::Add(dstats::kIndirectEmpty);
@@ -2042,9 +2250,24 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             ID3D12Resource* scratch = sp ? SplitScratch(dev, *sp, pend.bindings, groups[0], groups[1],
                                                         groups[2], slot->list.Get(), &ext)
                                          : nullptr;
-            const Dxr11Bindings& pq = sp ? ext : pend.bindings;
+            // A draw (0.91.0): pass 1 before the query, whose bindings are the
+            // graphics ones with the node pool appended.
+            Dxr11Bindings dext;
+            ID3D12Resource* pool = nullptr;
+            if (pend.rqDraw) {
+                if (!DrawBefore(slot->list.Get(), dev, *pend.rqDraw, drawCount, slot->list.Get(), &pool)) {
+                    if (SUCCEEDED(slot->list->Close())) gpuhold::Detach(slot->list.Get());
+                    continue;
+                }
+                dext = pend.bindings;
+                Dxr11RootParam u;
+                u.kind = Dxr11RootParam::UAV;
+                u.address = pool->GetGPUVirtualAddress();
+                dext.roots[pend.rqDraw->dp->param] = u;
+            }
+            const Dxr11Bindings& pq = sp ? ext : pend.rqDraw ? dext : pend.bindings;
             if (sp && scratch) SplitBefore(slot->list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], 0);
-            else pend.bindings.Replay(slot->list.Get());
+            else pq.Replay(slot->list.Get());
             if (pend.rq && !pend.rqDirect) dstats::Add(dstats::kIndirect);
             // The query part, or the dispatch itself, on list `ql`.
             auto issue = [&](ID3D12GraphicsCommandList4* ql) {
@@ -2114,6 +2337,7 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             }
             if (sp && scratch)
                 SplitAfter(slot->list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], slot->list.Get());
+            if (pend.rqDraw) DrawAfter(slot->list.Get(), *pend.rqDraw, pool, slot->list.Get());
             if (rounds && again) copyAgain(slot->list.Get());
             if (FAILED(slot->list->Close())) {
                 gpuhold::Detach(slot->list.Get());   // never submitted
@@ -2177,7 +2401,12 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             }
 
             static LONG once = 0, onceRq = 0;
-            if (pend.rq) {
+            if (pend.rqDraw) {
+                static LONG onceDraw = 0;
+                if (InterlockedCompareExchange(&onceDraw, 1, 0) == 0)
+                    ProxyLog("[dxr-tier-11-proxy-log] draw of a RayQuery pixel shader split: %u invocations "
+                             "counted, pass 1, the query and pass 2 issued at submit\n", drawCount);
+            } else if (pend.rq) {
                 if (InterlockedCompareExchange(&onceRq, 1, 0) == 0)
                     ProxyLog("[dxr-tier-11-proxy-log] ExecuteIndirect(DISPATCH) on a lowered "
                              "RayQuery pipeline -> DispatchRays, %ux%ux%u groups read back "
@@ -2257,10 +2486,11 @@ void Dxr11CommandList::AdoptAllocator(void* wrappedList, ID3D12CommandAllocator*
 
 void Dxr11CommandList::AdoptRayQueryPso(void* wrappedList, Dxr11RayQueryPso* rq,
                                         ID3D12PipelineState* initial) {
-    if (!wrappedList || !rq) return;
+    if (!wrappedList) return;
     Dxr11CommandList* self = static_cast<Dxr11CommandList*>(
         static_cast<ID3D12GraphicsCommandList*>(wrappedList));
     self->m_rqPso = rq;
+    self->m_drawPso = Dxr11DrawPso::From(initial);
     // The initial state is the bound pipeline state, and a group count capture
     // has to be able to restore it.
     if (initial && !self->m_gfx.pso) { self->m_gfx.pso = initial; initial->AddRef(); }

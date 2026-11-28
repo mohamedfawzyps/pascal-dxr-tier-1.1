@@ -35,6 +35,8 @@ enum Counter {
     kRefusedPerQuery,     // records per query (0.77.0) and the own layout cannot serve it
     kSplit,               // of those drawn, split at the query (0.84.0): A, Q, B
     kRefusedSplit,        // a split pipeline dispatched where the split cannot run
+    kDrawSplit,           // draws of a RayQuery pixel shader, split across the draw (0.91.0)
+    kRefusedDraw,         // such draws the split cannot run
     kCount
 };
 

@@ -1136,6 +1136,49 @@ Remove-Item env:DXR_TIER11_DECODE_POISON
 if ($gi -match 'DIVERGE') { Write-Host '  gitest --deserialize --gpuinst : diverges poisoned' }
 else { Write-Host '  NOT SENSITIVE: gitest --deserialize matched with the decode poisoned'; $failed++ }
 
+# Plan step 6 (0.91.0): a RayQuery PIXEL shader, split across its draw. pstest
+# draws three overlapping triangles (overdraw passing the depth test, and one
+# behind drawn last) with the case's pixel shader: natively on WARP, through
+# the shim on the 1070. DXR_TIER11_SPLITPOISON=7 skips pass 1 (no nodes);
+# =8 leaves the primitive out of the key, so an invocation can take another
+# primitive's node at its pixel.
+Write-Host ''
+Write-Host '=== a RayQuery pixel shader, split across its draw (pstest) ==='
+if (-not (Test-Path .\pstest.exe)) { Write-Host '  pstest.exe missing; run build_phase6.bat first.'; $failed++ }
+else {
+    $env:DXR_TIER11 = '1'
+    $psCases = @(
+        @{ n = 'ps_base';        d = 'the ray from the pixel and SV_PrimitiveID' },
+        @{ n = 'ps_noprim';      d = 'no SV_PrimitiveID read (the split adds it); a coordinate made again after the query, its derivative' },
+        @{ n = 'ps_around';      d = 'a discard, the query on one side of a branch, an alpha-tested Proceed loop' },
+        @{ n = 'ps_base_sm66';   d = 'the first at Shader Model 6.6' },
+        @{ n = 'ps_around_sm66'; d = 'the third at Shader Model 6.6' })
+    foreach ($c in $psCases) {
+        $a = "ps_$($c.n)_a.bin"; $b = "ps_$($c.n)_b.bin"
+        & .\pstest.exe warp $a --ps "phase6\cases\$($c.n).hlsl" | Out-Null
+        & .\pstest.exe hw $b --ps "phase6\cases\$($c.n).hlsl" | Out-Null
+        $diff = & .\pstest.exe diff $a $b 2>&1
+        $line = ($diff | Select-String 'pixels drawn').Line
+        if ($diff -match 'RESULT: MATCH') { Write-Host "  $($c.n) : PASS ($($c.d)): $line" }
+        else { Write-Host "  $($c.n) : FAIL ($($c.d)): $line"; $failed++ }
+        foreach ($p in @('7', '8')) {
+            $env:DXR_TIER11_SPLITPOISON = $p
+            & .\pstest.exe hw $b --ps "phase6\cases\$($c.n).hlsl" | Out-Null
+            Remove-Item env:DXR_TIER11_SPLITPOISON
+            $diff = & .\pstest.exe diff $a $b 2>&1
+            if ($diff -match 'RESULT: DIVERGE') { Write-Host "  $($c.n), DXR_TIER11_SPLITPOISON=${p}: diverges" }
+            elseif ($p -eq '8' -and $c.n -eq 'ps_noprim') {
+                # Its ray reads no primitive, so another primitive's node at
+                # the pixel holds the same answer: not a check this case can make.
+                Write-Host "  $($c.n), DXR_TIER11_SPLITPOISON=8: matches, its ray does not depend on the primitive"
+            }
+            else { Write-Host "  POISON NOT SEEN: $($c.n), DXR_TIER11_SPLITPOISON=$p"; $failed++ }
+        }
+        Remove-Item $a, $b -ErrorAction SilentlyContinue
+    }
+    $env:DXR_TIER11 = ''
+}
+
 Write-Host ''
 if ($failed -eq 0) {
     Write-Host 'DISPATCH PATH: RayQuery compute shaders run on the 1070 and match WARP.'

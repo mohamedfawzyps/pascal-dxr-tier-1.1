@@ -72,6 +72,16 @@ for %%f in ("%~dp0phase5\cases\split\*sm66.hlsl") do (
     if exist "%~dp0phase5\cases\split\%%~nf.ll" (echo   ok  case split\%%~nf ^(cs_6_6^))
 )
 
+rem A RayQuery pixel shader, split across its draw (0.91.0, plan step 6):
+rem ps_6_5, then ps_6_6 for the *sm66 ones.
+for %%f in ("%~dp0phase6\cases\*.hlsl") do (
+    "%DXC%" -T ps_6_5 -E main -Fc "%~dp0phase6\cases\%%~nf.ll" -Fo "%~dp0phase6\cases\%%~nf.dxil" "%%f" >nul 2>&1
+)
+for %%f in ("%~dp0phase6\cases\*sm66.hlsl") do (
+    "%DXC%" -T ps_6_6 -E main -Fc "%~dp0phase6\cases\%%~nf.ll" -Fo "%~dp0phase6\cases\%%~nf.dxil" "%%f" >nul 2>&1
+    if exist "%~dp0phase6\cases\%%~nf.ll" (echo   ok  case phase6\%%~nf ^(ps_6_6^))
+)
+
 echo.
 echo Disassembly in phase5\dxil\*.ll, containers in phase5\dxil\*.dxil
 echo Findings in docs\phase5-dxil-recon.md

@@ -33,6 +33,28 @@ const char* kHandle = "%dx.types.Handle";
 const unsigned kHdr = 32;   // the group counts, the round (0.88.0, at 12), again (at 16)
 
 bool QueryOp(int op) { return op >= 178 && op < 216; }
+// A pixel shader (0.91.0): ops only a pixel shader has, which the query part,
+// a compute shader, cannot run; and what takes a derivative across the quad.
+bool PsOnly(int op) {
+    static const std::set<int> k = { 4, 5, 60, 61, 64, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 122, 123,
+                                     137, 221 };
+    return k.count(op) != 0;
+}
+bool PsQuad(int op) {
+    static const std::set<int> k = { 60, 61, 64, 81, 83, 84, 85, 86, 122, 123 };
+    return k.count(op) != 0;
+}
+const unsigned kPsKey = 5;   // dwords of a node before its fields: x, y, primitive, sample, next
+// Pure instructions a pixel shader's later part makes again from its inputs.
+bool Pure(const std::string& body) {
+    static const char* k[] = { "add ", "sub ", "mul ", "shl ", "lshr ", "ashr ", "and ", "or ", "xor ", "fadd ",
+                               "fsub ", "fmul ", "fdiv ", "frem ", "icmp ", "fcmp ", "select ", "zext ", "sext ",
+                               "trunc ", "fpext ", "fptrunc ", "fptoui ", "fptosi ", "uitofp ", "sitofp ",
+                               "bitcast ", "extractvalue " };
+    for (const char* p : k)
+        if (body.compare(0, std::strlen(p), p) == 0) return true;
+    return false;
+}
 bool RebuildOp(int op) {
     static const std::set<int> k = { 57, 59, 160, 216, 217, 218, 93, 94, 95, 96 };
     return k.count(op) != 0;
@@ -353,6 +375,14 @@ bool MakeModule(const std::string& text, const llm::Function& fn, std::vector<st
         { "@dx.op.groupId.i32(", "declare i32 @dx.op.groupId.i32(i32, i32) #RQNONE" },
         { "@dx.op.flattenedThreadIdInGroup.i32(", "declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #RQNONE" },
         { "@dx.op.barrier(", "declare void @dx.op.barrier(i32, i32) #SPBAR" },
+        // A pixel shader's parts (0.91.0).
+        { "@dx.op.atomicBinOp.i32(", "declare i32 @dx.op.atomicBinOp.i32(i32, " + H +
+                                     ", i32, i32, i32, i32, i32) #RQNW" },
+        { "@dx.op.threadId.i32(", "declare i32 @dx.op.threadId.i32(i32, i32) #RQNONE" },
+        { "@dx.op.loadInput.f32(", "declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) #RQNONE" },
+        { "@dx.op.loadInput.i32(", "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #RQNONE" },
+        { "@dx.op.sampleIndex.i32(", "declare i32 @dx.op.sampleIndex.i32(i32) #RQNONE" },
+        { "@dx.op.discard(", "declare void @dx.op.discard(i32, i1) #RQNW" },
     };
     if (sm66) {
         decls.push_back({ "@dx.op.createHandleFromBinding(", "declare " + H +
@@ -581,15 +611,181 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened);
 
 SplitResult SplitAtQuery(const std::string& text) { return SplitAtQueryImpl(text, false); }
 
-SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
+namespace {
+
+bool Pixel(const std::string& text) {
+    static const std::regex k(R"RX(^!\d+ = !\{!"ps", i32 \d+, i32 \d+\})RX");
+    for (const auto& l : llm::SplitLines(text))
+        if (std::regex_search(l, k)) return true;
+    return false;
+}
+
+// The dx.op functions the module declares readnone.
+std::set<std::string> Readnone(const std::string& text) {
+    static const std::regex kAttr(R"RX(^attributes (#\d+) = \{ (.*) \})RX");
+    static const std::regex kDecl(R"RX(^declare [^@]*@(dx\.op\.[\w.]+)\([^)]*\) (#\d+))RX");
+    std::map<std::string, std::string> groups;
+    std::set<std::string> out;
+    std::smatch m;
+    const auto lines = llm::SplitLines(text);
+    for (const auto& l : lines)
+        if (std::regex_search(l, m, kAttr) && !groups.count(m[1].str())) groups[m[1].str()] = m[2].str();
+    for (const auto& l : lines)
+        if (std::regex_search(l, m, kDecl)) {
+            auto it = groups.find(m[2].str());
+            if (it != groups.end() && it->second.find("readnone") != std::string::npos) out.insert(m[1].str());
+        }
+    return out;
+}
+
+std::string RStripNl(std::string s) {
+    while (!s.empty() && s.back() == '\n') s.pop_back();
+    return s;
+}
+
+std::string Field2(const std::string& f) { return f.substr(f.find(' ') + 1); }
+
+int EntryId(const std::string& text) {
+    static const std::regex kEp(R"(^!dx\.entryPoints = !\{!(\d+)\})");
+    std::smatch m;
+    for (const auto& l : llm::SplitLines(text))
+        if (std::regex_search(l, m, kEp)) return std::stoi(m[1].str());
+    return -1;
+}
+
+// Metadata node `nid` given a new body, in place: a node left behind naming
+// the function would name one a later pass renames.
+std::string SetNode(const std::string& text, int nid, const std::string& body) {
+    const std::string pre = "!" + std::to_string(nid) + " = ";
+    auto lines = llm::SplitLines(text);
+    for (auto& l : lines)
+        if (StartsWith(l, pre)) l = pre + "!{" + body + "}";
+    return Join(lines);
+}
+
+// A pixel shader's key inputs (0.91.0): SV_Position's element, SV_PrimitiveID's
+// (added when the shader does not read it), per sample.
+bool PsPrepare(std::string& text, int* pos, int* prim, bool* perSample, std::string* why) {
+    auto md = Md(text);
+    const int ep = EntryId(text);
+    const auto entry = llm::SplitArgs(md[ep]);
+    if (entry[2] == "null") { *why = "a pixel shader with no signature"; return false; }
+    const auto sig = llm::SplitArgs(md[std::stoi(entry[2].substr(1))]);
+    std::vector<std::string> ins;
+    if (sig[0] != "null") ins = llm::SplitArgs(md[std::stoi(sig[0].substr(1))]);
+    *pos = *prim = -1;
+    *perSample = text.find("dx.op.sampleIndex") != std::string::npos ||
+                 text.find("dx.op.evalSampleIndex") != std::string::npos;
+    int row = 0;
+    for (const auto& e : ins) {
+        const auto f = llm::SplitArgs(md[std::stoi(e.substr(1))]);
+        if (f[1] == "!\"SV_Position\"") *pos = std::stoi(Field2(f[0]));
+        if (f[1] == "!\"SV_PrimitiveID\"") *prim = std::stoi(Field2(f[0]));
+        const std::string interp = Field2(f[5]);
+        if (interp == "6" || interp == "7") *perSample = true;
+        const int start = std::stoi(Field2(f[8]));
+        if (start >= 0) row = (std::max)(row, start + std::stoi(Field2(f[6])));
+    }
+    if (*pos < 0) { *why = "a pixel shader that does not read SV_Position"; return false; }
+    if (*prim < 0) {
+        *prim = (int)ins.size();
+        const int nxt = md.rbegin()->first + 1;
+        auto n = [](int v) { return "!" + std::to_string(v); };
+        std::vector<std::string> in2 = ins;
+        in2.push_back(n(nxt));
+        std::vector<std::string> sig2 = { n(nxt + 3) };
+        sig2.insert(sig2.end(), sig.begin() + 1, sig.end());
+        std::vector<std::string> entry2(entry.begin(), entry.begin() + 2);
+        entry2.push_back(n(nxt + 4));
+        entry2.insert(entry2.end(), entry.begin() + 3, entry.end());
+        auto join = [](const std::vector<std::string>& v) {
+            std::string o;
+            for (size_t i = 0; i < v.size(); ++i) { if (i) o += ", "; o += v[i]; }
+            return o;
+        };
+        const std::vector<std::string> add = {
+            n(nxt) + " = !{i32 " + std::to_string(*prim) + ", !\"SV_PrimitiveID\", i8 5, i8 10, " + n(nxt + 1) +
+                ", i8 1, i32 1, i8 1, i32 " + std::to_string(row) + ", i8 0, " + n(nxt + 2) + "}",
+            n(nxt + 1) + " = !{i32 0}", n(nxt + 2) + " = !{i32 3, i32 1}",
+            n(nxt + 3) + " = !{" + join(in2) + "}", n(nxt + 4) + " = !{" + join(sig2) + "}" };
+        text = RStripNl(SetNode(text, ep, join(entry2))) + "\n" + Join(add) + "\n";
+    }
+    return true;
+}
+
+// A pixel shader part's entry: without its outputs (A), or as a compute
+// shader (Q): no signature, numthreads(64, 1, 1), the shader model cs.
+std::string PsEntry(const std::string& text, bool outputs, bool cs) {
+    auto md = Md(text);
+    const int ep = EntryId(text);
+    const auto entry = llm::SplitArgs(md[ep]);
+    const int nxt = md.rbegin()->first + 1;
+    auto n = [](int v) { return "!" + std::to_string(v); };
+    auto join = [](const std::vector<std::string>& v) {
+        std::string o;
+        for (size_t i = 0; i < v.size(); ++i) { if (i) o += ", "; o += v[i]; }
+        return o;
+    };
+    if (cs) {
+        std::string flags = "0";
+        if (entry[4] != "null") {
+            static const std::regex kF(R"(i32 0, i64 (-?\d+))");
+            std::smatch fm;
+            const std::string pn = md[std::stoi(entry[4].substr(1))];
+            if (std::regex_search(pn, fm, kF)) flags = fm[1].str();
+        }
+        // The properties in place too, so the one node carrying the flags is
+        // the one the validator's correction finds.
+        const int props = entry[4] != "null" ? std::stoi(entry[4].substr(1)) : nxt + 1;
+        std::vector<std::string> add = { n(nxt) + " = !{i32 64, i32 1, i32 1}" };
+        const std::string pbody = "i32 0, i64 " + flags + ", i32 4, " + n(nxt);
+        std::string t = text;
+        if (entry[4] != "null") t = SetNode(t, props, pbody);
+        else add.push_back(n(props) + " = !{" + pbody + "}");
+        static const std::regex kSm(R"RX(^(!\d+ = !\{!)"ps"(, i32 \d+, i32 \d+\}))RX");
+        std::vector<std::string> e2(entry.begin(), entry.begin() + 2);
+        e2.push_back("null");
+        e2.push_back(entry[3]);
+        e2.push_back(n(props));
+        std::vector<std::string> out;
+        for (auto l : llm::SplitLines(SetNode(t, ep, join(e2)))) {
+            if (StartsWith(l, "!dx.viewIdState = ")) continue;
+            out.push_back(std::regex_replace(l, kSm, "$1\"cs\"$2"));
+        }
+        return RStripNl(Join(out)) + "\n" + Join(add) + "\n";
+    }
+    if (outputs) return text;
+    const auto sig = llm::SplitArgs(md[std::stoi(entry[2].substr(1))]);
+    std::vector<std::string> s2 = { sig[0], "null" };
+    s2.insert(s2.end(), sig.begin() + 2, sig.end());
+    std::vector<std::string> e2(entry.begin(), entry.begin() + 2);
+    e2.push_back(n(nxt));
+    e2.insert(e2.end(), entry.begin() + 3, entry.end());
+    const std::vector<std::string> add = { n(nxt) + " = !{" + join(s2) + "}" };
+    return RStripNl(SetNode(text, ep, join(e2))) + "\n" + Join(add) + "\n";
+}
+
+}  // namespace
+
+SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened) {
     SplitResult res;
+    std::string text = text0;
+    int psPos = -1, psPrim = -1;
+    bool perSample = false;
+    if (Pixel(text) && !PsPrepare(text, &psPos, &psPrim, &perSample, &res.error)) return res;
     llm::Module m(text);
     if (m.functions.size() != 1) { res.error = "a compute shader with more than one function"; return res; }
     const llm::Function& fn = m.functions[0];
     const auto types = SplitTypeNames(text);
-    const bool sm66 = SplitIsSm66(text);
-    unsigned nt[3] = { 1, 1, 1 };
-    if (!NumThreads(text, nt, &res.error)) return res;
+    const bool ps = Pixel(text);
+    static const std::regex kPs66(R"RX(^!\d+ = !\{!"ps", i32 6, i32 ([6-9])\})RX");
+    bool ps66 = false;
+    if (ps)
+        for (const auto& l : llm::SplitLines(text))
+            if (std::regex_search(l, kPs66)) ps66 = true;
+    const bool sm66 = SplitIsSm66(text) || ps66;
+    unsigned nt[3] = { 64, 1, 1 };
+    if (!ps && !NumThreads(text, nt, &res.error)) return res;
     const unsigned NT = nt[0] * nt[1] * nt[2];
     auto header = [&](const llm::Block& b) { return b.index >= 0 ? m.lines[(size_t)b.index] : std::string(); };
 
@@ -682,6 +878,7 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
             return res;
         }
     }
+    if (ps && !loopH.empty()) { res.error = "a query inside a loop of a pixel shader"; return res; }
     const auto Bpart = Reach(fn, P, loopH.empty() ? nullptr : &loopH);
     bool overlap = Bpart.count(S->label) != 0;
     for (const auto& l : Bpart) if (R.count(l)) overlap = true;
@@ -720,7 +917,16 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
     static const std::regex kWave(R"(dx\.op\.(wave|quad))");
     for (const auto& b : fn.blocks)
         for (const auto& i : b.instrs) {
+            if (ps && where[&i] == 'A' && i.DxOp() == 5) {
+                res.error = "a pixel shader writing an output before its query";
+                return res;
+            }
             if (where[&i] != 'Q') continue;
+            if (ps && PsOnly(i.DxOp())) {
+                res.error = "a pixel shader op inside the query region, which runs in compute (dx.op " +
+                            std::to_string(i.DxOp()) + ")";
+                return res;
+            }
             const char* bad = nullptr;
             if (i.DxOp() == 80 || (!i.callee.empty() && std::regex_search(i.callee, kWave)))
                 bad = "a barrier or wave op inside the query region";
@@ -763,6 +969,25 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
             }
         return rb;
     };
+    // A pixel shader's B (0.91.0): its inputs, and pure arithmetic on what is
+    // made again, are made again too.
+    const std::set<std::string> pureCalls = ps ? Readnone(text) : std::set<std::string>();
+    std::map<const llm::Instr*, bool> memoB;
+    std::function<bool(const llm::Instr*)> rebuildableB = [&](const llm::Instr* d) -> bool {
+        auto mt = memoB.find(d);
+        if (mt != memoB.end()) return mt->second;
+        memoB[d] = false;
+        bool ok = rebuildable(d) || d->DxOp() == 4 || d->DxOp() == 90;
+        if (!ok && (Pure(d->body) || (pureCalls.count(d->callee) && d->DxOp() >= 0 && !QueryOp(d->DxOp())))) {
+            ok = true;
+            for (const auto& o : SplitOperands(*d, types)) {
+                auto jt = defs.find(o);
+                if (jt != defs.end() && !rebuildableB(jt->second)) { ok = false; break; }
+            }
+        }
+        memoB[d] = ok;
+        return ok;
+    };
     std::function<bool(const std::string&, char)> need = [&](const std::string& u, char Y) -> bool {
         auto it = defs.find(u);
         if (it == defs.end()) { err = "a value with no definition crosses the split: " + u; return false; }
@@ -782,7 +1007,7 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
             carry[Y].push_back(u);
             return true;
         }
-        const bool rb = rebuildable(d);
+        const bool rb = (ps && Y == 'B') ? rebuildableB(d) : rebuildable(d);
         if (rb) {
             rebuild[Y].insert(u);
             for (const auto& o : SplitOperands(*d, types))
@@ -811,23 +1036,51 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
         return (int)(std::find(around.begin(), around.end(), l) - around.begin());
     };
     auto isAround = [&](const std::string& l) { return aroundIndex(l) < (int)around.size(); };
+    auto opsOf = [&](const llm::Block& b, const llm::Instr& i) {
+        std::vector<std::string> ops;
+        if (!around.empty() && b.label == P && i.isPhi) {
+            for (const auto& in : i.phiIncoming) {
+                if (!R.count(in.second)) continue;
+                const std::string n = llm::OperandName(in.first);
+                if (!n.empty()) ops.push_back(n);
+            }
+        } else {
+            ops = SplitOperands(i, types);
+        }
+        return ops;
+    };
     for (const auto& b : fn.blocks)
         for (const auto& i : b.instrs) {
             const char Y = where[&i];
             if (Y == 'A') continue;
-            std::vector<std::string> ops;
-            if (!around.empty() && b.label == P && i.isPhi) {
-                for (const auto& in : i.phiIncoming) {
-                    if (!R.count(in.second)) continue;
-                    const std::string n = llm::OperandName(in.first);
-                    if (!n.empty()) ops.push_back(n);
-                }
-            } else {
-                ops = SplitOperands(i, types);
-            }
-            for (const auto& u : ops)
+            for (const auto& u : opsOf(b, i))
                 if (defs.count(u) && where[defs[u]] != Y && !need(u, Y)) { res.error = err; return res; }
         }
+    if (ps) {
+        // A derivative in B of a value loaded from a node: a helper lane has
+        // none, so the quad would see its neighbour's zeros (0.91.0).
+        std::set<std::string> tainted(loads['B'].begin(), loads['B'].end());
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            for (const auto& b : fn.blocks)
+                for (const auto& i : b.instrs) {
+                    if (where[&i] != 'B' || i.result.empty() || tainted.count(i.result)) continue;
+                    for (const auto& u : opsOf(b, i))
+                        if (tainted.count(u)) { tainted.insert(i.result); grew = true; break; }
+                }
+        }
+        for (const auto& b : fn.blocks)
+            for (const auto& i : b.instrs) {
+                if (where[&i] != 'B' || !PsQuad(i.DxOp())) continue;
+                for (const auto& u : opsOf(b, i))
+                    if (tainted.count(u)) {
+                        res.error = "a pixel shader taking a derivative after its query of a value carried across it "
+                                    "(dx.op " + std::to_string(i.DxOp()) + "): a helper lane carries none";
+                        return res;
+                    }
+            }
+    }
 
     // The loop (0.88.0). What B stores on a resume edge: H's phi values for
     // it, which B must have. What A reads inside the loop from before it:
@@ -1053,7 +1306,7 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
             }
         }
     };
-    auto prologue = [&](std::vector<std::string>& o) {
+    auto handleOnly = [&](std::vector<std::string>& o) {
         if (sm66) {
             o.push_back("  %sp.hb = call " + H + " @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 0, "
                         "i32 0, i32 " + std::to_string(kSpace) + ", i8 1 }, i32 0, i1 false)  ; CreateHandleFromBinding("
@@ -1065,6 +1318,8 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
             o.push_back("  %sp.h = call " + H + " @dx.op.createHandle(i32 57, i8 1, i32 @UAVID@, i32 0, i1 false)  "
                         "; CreateHandle(resourceClass,rangeId,index,nonUniformIndex)");
         }
+    };
+    auto computePrologue = [&](std::vector<std::string>& o) {
         rawLoad(o, "0", "%sp.gx");
         rawLoad(o, "4", "%sp.gy");
         rawLoad(o, "8", "%sp.gz");
@@ -1084,6 +1339,111 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
                      "  %sp.n3 = mul i32 %sp.n2, " + std::to_string(4 * K * NT), "  %sp.n4 = add i32 %sp.n3, " + std::to_string(kHdr),
                      "  %sp.n5 = mul i32 %sp.gl, " + std::to_string(4 * G), "  %sp.gb = add i32 %sp.n4, %sp.n5" })
                 o.push_back(l);
+    };
+    auto atomic = [&](std::vector<std::string>& o, const std::string& name, int code, const std::string& off,
+                      const std::string& v) {
+        o.push_back("  " + name + " = call i32 @dx.op.atomicBinOp.i32(i32 78, " + H + " %sp.h, i32 " +
+                    std::to_string(code) + ", i32 " + off + ", i32 undef, i32 undef, i32 " + v +
+                    ")  ; AtomicBinOp(handle,atomicOp,offset0,offset1,offset2,newValue)");
+    };
+    auto push = [](std::vector<std::string>& o, std::initializer_list<std::string> ls) {
+        for (const auto& l : ls) o.push_back(l);
+    };
+    // DXR_TIER11_SPLITPOISON=8, for the suite: the key leaves out the
+    // primitive (its hash in A and B, B's compare), so an invocation can take
+    // another primitive's node at its pixel.
+    const char* pz = std::getenv("DXR_TIER11_SPLITPOISON");
+    const bool poison8 = pz && std::atoi(pz) == 8;
+    // A pixel shader's node (0.91.0), split.py's ps_prologue.
+    auto psPrologue = [&](std::vector<std::string>& o, char which) {
+        rawLoad(o, "4", "%sp.cap");
+        rawLoad(o, "8", "%sp.mask");
+        push(o, { "  %sp.m1 = shl i32 %sp.mask, 2", "  %sp.nb = add i32 %sp.m1, " + std::to_string(kHdr + 4) });
+        const std::string stride = std::to_string(4 * (K + kPsKey));
+        const std::string kf = std::to_string(4 * kPsKey);
+        if (which == 'Q') {
+            o.push_back("  %sp.tid = call i32 @dx.op.threadId.i32(i32 93, i32 0)  ; ThreadId(component)");
+            o.push_back("  %sp.n1 = add i32 %sp.tid, 1");
+            rawLoad(o, "0", "%sp.cnt");
+            push(o, { "  %sp.q1 = icmp ult i32 %sp.n1, %sp.cnt", "  %sp.q2 = icmp ult i32 %sp.n1, %sp.cap",
+                      "  %sp.q3 = and i1 %sp.q1, %sp.q2", "  %sp.n = select i1 %sp.q3, i32 %sp.n1, i32 0",
+                      "  %sp.s1 = mul i32 %sp.n, " + stride, "  %sp.s2 = add i32 %sp.nb, %sp.s1",
+                      "  %sp.tb = add i32 %sp.s2, " + kf });
+            return;
+        }
+        if (which == 'A') {
+            // Pass 0 counts the invocations, so the pool can be sized: the
+            // mode at 12 is 1, and A does nothing else.
+            rawLoad(o, "12", "%sp.mode");
+            push(o, { "  %sp.cm = icmp eq i32 %sp.mode, 1", "  br i1 %sp.cm, label %sp.acount, label %sp.anode", "",
+                      "sp.acount:" });
+            atomic(o, "%sp.c0", 0, "0", "1");
+            push(o, { "  ret void", "", "sp.anode:" });
+        }
+        const std::string li = "  ; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)";
+        o.push_back("  %sp.px = call float @dx.op.loadInput.f32(i32 4, i32 " + std::to_string(psPos) +
+                    ", i32 0, i8 0, i32 undef)" + li);
+        o.push_back("  %sp.py = call float @dx.op.loadInput.f32(i32 4, i32 " + std::to_string(psPos) +
+                    ", i32 0, i8 1, i32 undef)" + li);
+        o.push_back("  %sp.kp = call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(psPrim) +
+                    ", i32 0, i8 0, i32 undef)" + li);
+        o.push_back(perSample ? "  %sp.ks = call i32 @dx.op.sampleIndex.i32(i32 90)  ; SampleIndex()"
+                              : "  %sp.ks = add i32 0, 0");
+        push(o, { "  %sp.kx = fptoui float %sp.px to i32", "  %sp.ky = fptoui float %sp.py to i32",
+                  "  %sp.k1 = mul i32 %sp.kx, 73856093", "  %sp.k2 = mul i32 %sp.ky, 19349663",
+                  "  %sp.k3 = xor i32 %sp.k1, %sp.k2",
+                  poison8 ? "  %sp.k4 = xor i32 %sp.k3, 0" : "  %sp.k4 = xor i32 %sp.k3, %sp.kp",
+                  "  %sp.kh = and i32 %sp.k4, %sp.mask", "  %sp.k5 = shl i32 %sp.kh, 2",
+                  "  %sp.ho = add i32 %sp.k5, " + std::to_string(kHdr) });
+        static const char* keys[] = { "%sp.kx", "%sp.ky", "%sp.kp", "%sp.ks" };
+        if (which == 'A') {
+            atomic(o, "%sp.n0", 0, "0", "1");
+            push(o, { "  %sp.ok = icmp ult i32 %sp.n0, %sp.cap", "  %sp.n = select i1 %sp.ok, i32 %sp.n0, i32 %sp.cap",
+                      "  %sp.s1 = mul i32 %sp.n, " + stride, "  %sp.nd = add i32 %sp.nb, %sp.s1",
+                      "  %sp.tb = add i32 %sp.nd, " + kf });
+            for (int k = 0; k < 4; ++k) {
+                const std::string a = fresh("a");
+                o.push_back("  " + a + " = add i32 %sp.nd, " + std::to_string(4 * k));
+                rawStore(o, a, keys[k]);
+            }
+            // A node past the pool's end is never linked: its head is a spare
+            // dword of the header.
+            o.push_back("  %sp.hl = select i1 %sp.ok, i32 %sp.ho, i32 20");
+            atomic(o, "%sp.hp", 8, "%sp.hl", "%sp.n");
+            const std::string a = fresh("a");
+            o.push_back("  " + a + " = add i32 %sp.nd, 16");
+            rawStore(o, a, "%sp.hp");
+            return;
+        }
+        // B: walk the list for the node of this pixel, primitive and sample.
+        rawLoad(o, "%sp.ho", "%sp.f0");
+        push(o, { "  br label %sp.bl", "", "sp.bl:", "  %sp.bn = phi i32 [ %sp.f0, %sp.bentry ], [ %sp.bx, %sp.bc ]",
+                  "  %sp.be = icmp eq i32 %sp.bn, -1", "  br i1 %sp.be, label %sp.bz, label %sp.bk", "", "sp.bk:",
+                  "  %sp.s1 = mul i32 %sp.bn, " + stride, "  %sp.nd = add i32 %sp.nb, %sp.s1" });
+        std::vector<std::string> eqs;
+        for (int k = 0; k < 4; ++k) {
+            const std::string a = fresh("a");
+            o.push_back("  " + a + " = add i32 %sp.nd, " + std::to_string(4 * k));
+            const std::string w = fresh("l");
+            rawLoad(o, a, w);
+            const std::string e = fresh("k");
+            o.push_back("  " + e + " = icmp eq i32 " + w + ", " + keys[k]);
+            eqs.push_back(e);
+        }
+        const std::string primEq = poison8 ? std::string("true") : eqs[2];
+        push(o, { "  %sp.e1 = and i1 " + eqs[0] + ", " + eqs[1], "  %sp.e2 = and i1 %sp.e1, " + primEq,
+                  "  %sp.e3 = and i1 %sp.e2, " + eqs[3], "  br i1 %sp.e3, label %sp.bz, label %sp.bc", "", "sp.bc:" });
+        const std::string a = fresh("a");
+        o.push_back("  " + a + " = add i32 %sp.nd, 16");
+        rawLoad(o, a, "%sp.bx");
+        push(o, { "  br label %sp.bl", "", "sp.bz:", "  %sp.bf = phi i32 [ 0, %sp.bl ], [ %sp.bn, %sp.bk ]",
+                  "  %sp.s3 = mul i32 %sp.bf, " + stride, "  %sp.s4 = add i32 %sp.nb, %sp.s3",
+                  "  %sp.tb = add i32 %sp.s4, " + kf });
+    };
+    auto prologue = [&](std::vector<std::string>& o, char which) {
+        handleOnly(o);
+        if (ps) psPrologue(o, which);
+        else computePrologue(o);
     };
     auto rebuilt = [&](std::vector<std::string>& o, char Y) {
         for (const auto& b : fn.blocks)
@@ -1355,7 +1715,7 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
                 if (StartsWith(i.body, "alloca ")) { allocas.push_back(&i); skip.insert(&i); }
         o.push_back("sp.aentry:");
         for (const auto* i : allocas) o.push_back(i->line);
-        prologue(o);
+        prologue(o, 'A');
         for (const auto& u : hoist) o.push_back(defs[u]->line);
         rawLoad(o, "12", "%sp.rd");
         for (const char* l : { "  %sp.rc = icmp eq i32 %sp.rd, 0", "  br i1 %sp.rc, label %sp.afirst, label %sp.aresume",
@@ -1491,13 +1851,24 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
     if (!loopH.empty()) {
         if (!loopA(A)) return res;
     } else {
+        if (ps) {
+            // A pixel shader's prologue branches (pass 0 counts), so it has an
+            // entry of its own before the shader's.
+            const llm::Block& entry = fn.blocks[0];
+            A.push_back("sp.aentry:");
+            prologue(A, 'A');
+            rawStore(A, "%sp.tb", "0");
+            A.push_back("  br label %" + (entry.index >= 0 ? entry.label.substr(1) : std::string("sp.a0")));
+            A.push_back("");
+        }
         for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
             const llm::Block& b = fn.blocks[bi];
             if (R.count(b.label) && &b != S) continue;
             if (b.label == P || Bpart.count(b.label)) continue;
             if (b.index >= 0) A.push_back(header(b));
-            if (bi == 0) {
-                prologue(A);
+            else if (bi == 0 && ps) A.push_back("sp.a0:");
+            if (bi == 0 && !ps) {
+                prologue(A, 'A');
                 rawStore(A, "%sp.tb", "0");
             }
             if (&b == S) {
@@ -1532,7 +1903,7 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
     // --- Q ---
     std::vector<std::string> Q = { "sp.qentry:" };
     for (const auto& u : carry['Q']) Q.push_back(defs[u]->line);
-    prologue(Q);
+    prologue(Q, 'Q');
     rawLoad(Q, "%sp.tb", "%sp.al");
     for (const char* l : { "  %sp.alc = icmp eq i32 %sp.al, 1", "  br i1 %sp.alc, label %sp.qgo, label %sp.qret", "",
                            "sp.qret:", "  ret void", "", "sp.qgo:" })
@@ -1580,7 +1951,7 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
     // --- B ---
     std::vector<std::string> Bt = { "sp.bentry:" };
     for (const auto& u : carry['B']) Bt.push_back(defs[u]->line);
-    prologue(Bt);
+    prologue(Bt, 'B');
     std::string pred = "sp.bentry";
     if (!saved.empty()) {
         pred = gsCopy(Bt, false, pred);
@@ -1588,8 +1959,19 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
     }
     rawLoad(Bt, "%sp.tb", "%sp.al");
     for (const char* l : { "  %sp.alc = icmp ne i32 %sp.al, 0", "  br i1 %sp.alc, label %sp.bgo, label %sp.bret", "",
-                           "sp.bret:", loopH.empty() ? "  ret void" : "  br label %sp.bjoin", "", "sp.bgo:" })
+                           "sp.bret:" })
         Bt.push_back(l);
+    // A pixel shader's invocation with no node, or one that did not reach the
+    // query: discarded in A, so discarded here, its values zeros (a helper
+    // lane goes on with them, for its neighbours' derivatives).
+    if (ps) {
+        Bt.push_back("  call void @dx.op.discard(i32 82, i1 true)  ; Discard(condition)");
+        Bt.push_back("  br label %sp.bgo");
+    } else {
+        Bt.push_back(loopH.empty() ? "  ret void" : "  br label %sp.bjoin");
+    }
+    Bt.push_back("");
+    Bt.push_back("sp.bgo:");
     loadAll(Bt, 'B');
     localCopy(Bt, false, "sp.bgo", carry['B']);
     rebuilt(Bt, 'B');
@@ -1684,6 +2066,11 @@ SplitResult SplitAtQueryImpl(const std::string& text, bool tightened) {
     if (!MakeModule(text, fn, A, sm66, &res.a, &res.error) || !MakeModule(text, fn, Q, sm66, &res.q, &res.error) ||
         !MakeModule(text, fn, Bt, sm66, &res.b, &res.error))
         return res;
+    if (ps) {
+        res.pixel = true;
+        res.a = PsEntry(res.a, false, false);
+        res.q = PsEntry(res.q, true, true);
+    }
     res.ok = true;
     return res;
 }

@@ -165,6 +165,17 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.91.0: PLAN STEP 6 a, A RAYQUERY PIXEL SHADER, UNMODIFIED, DRAWS ON THE
+1070.** `CreateGraphicsPipelineState` splits it across its draw: pass 0
+counts the invocations (part A in a count mode, read back, the draw to
+submit), pass 1 writes a node each into hashed per-pixel lists, Q (a
+compute shader the shim lowers) runs every node's query, pass 2 is the draw
+with part B finding its node by key. **A helper lane has no node: B makes
+its inputs and pure arithmetic on them again, and a derivative of a carried
+value is refused by name.** 5 cases match WARP, poisons 7 and 8 diverge.
+NEXT: step 6 b (instanced and indirect draws, helper nodes, a query in a
+loop, the stream form).
+
 **PLAN STEP 6 PROBE (2026-11-28, no version): A RAYQUERY PIXEL SHADER
 SPLIT ACROSS ITS DRAW MATCHES WARP ON THE 1070.** `phase6/pstest.cpp`:
 pass 1 (the part before the query) writes a node per invocation into

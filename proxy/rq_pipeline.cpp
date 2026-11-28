@@ -1886,3 +1886,5 @@ HRESULT STDMETHODCALLTYPE Dxr11RayQueryPso::GetCachedBlob(ID3DBlob** pp) {
     if (pp) *pp = nullptr;
     return E_NOTIMPL;
 }
+
+#include "draw_split.inc"

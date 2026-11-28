@@ -24,6 +24,63 @@ not.
 
 ---
 
+## 0.91.0
+
+**Plan step 6 a: a RayQuery PIXEL shader, unmodified, draws on the 1070.**
+A pixel shader cannot run in a raygen, so until now its pipeline reached the
+Tier 1.0 driver unexamined and failed with E_INVALIDARG, with nothing in the
+log. Now `CreateGraphicsPipelineState` splits it across its draw, the design
+the 2026-11-28 probe (`phase6/pstest.cpp`) checked by hand:
+
+- **Four passes for one draw.** Pass 0: the draw with part A in a count mode
+  (a header word says so), every invocation counting itself, the count read
+  back, so the draw goes to submit like a deferred dispatch. At submit the
+  node pool is sized from it and set up (list heads 0xFFFFFFFF, node 0
+  zeros), then pass 1: the draw with part A, colour, depth and stencil
+  writes off and the depth and stencil tests off (a superset of what the
+  real draw shades; a pixel shader writing memory runs late-z, all of them),
+  each invocation a node `{x, y, primitive, sample, next, its live values}`
+  linked into a hashed list. Then Q, the query of every node, an ordinary
+  RayQuery compute shader the shim lowers as any (64 nodes a group). Then
+  pass 2, the draw as recorded with part B, each invocation walking its
+  list for its own node by key and going on from the query. All on the
+  application's root signature with the pool appended (the split's root UAV,
+  visible to every stage); the draw's whole graphics state is replayed for
+  the passes at submit and given back after pass 0.
+- **The split's pixel mode** (`split.py` / `split.cpp`, byte-identical): the
+  key's inputs are read from the signature, `SV_PrimitiveID` added when the
+  shader does not read it (the rasterizer makes it), the sample index in the
+  key when the shader runs per sample. In B the inputs, and pure arithmetic
+  on what is made again, are made again rather than loaded, so a helper lane,
+  which has no node, still computes them and a derivative of them is right.
+  An invocation with no node (it discarded in A, or did not reach the query)
+  is discarded in B too, going on with zeros for its neighbours. Q becomes a
+  compute shader (no signature, numthreads(64, 1, 1)), its entry and
+  properties rewritten in place (a node left behind named the function the
+  lowering renames, and the flag correction found the old one first). A
+  6.6 pixel shader's parts take their handles in the 6.6 form.
+- **Refused by name, and drawing nothing**, each the next part of step 6:
+  an instanced draw (`SV_PrimitiveID` starts again each instance, so the key
+  needs the instance, which the stage before the pixel shader would have to
+  pass on); an indirect draw; a pipeline with a geometry or tessellation
+  stage; stream output; a query inside a loop of a pixel shader; an output
+  written before the query; a pixel shader op inside the query region; a
+  derivative after the query of a value carried across it (a helper lane
+  carries none); a pixel shader that reads no `SV_Position`. A RayQuery
+  vertex, hull, domain or geometry shader is now logged by name.
+- **Tests.** `phase6/cases`: `ps_base` (the probe's), `ps_noprim` (no
+  `SV_PrimitiveID`, a coordinate and its `ddx` after the query), `ps_around`
+  (a discard, the query on one side of a branch, an alpha-tested Proceed
+  loop), and the first and third at 6.6; `ps_deriv` and an output before the
+  query are refused by both rewriters. `pstest --ps <file>` draws a case
+  natively on WARP and through the shim on the 1070: all five match, 10478
+  and 9527 pixels; `DXR_TIER11_SPLITPOISON=7` (no pass 1) diverges on all
+  five, `=8` (the key without the primitive, in the hash and the compare)
+  on the four whose ray depends on it. Rewriter checks 134 of 134; dispatch
+  suite 194 of 194 plus every gate.
+- Escher: all 845 dumped Unreal shader inputs lower byte-identically to
+  0.90.0 (Unreal's RayQuery shaders are compute shaders).
+
 ## 0.90.0
 
 **Plan step 5 f done: a barrier, wave op or groupshared access INSIDE the

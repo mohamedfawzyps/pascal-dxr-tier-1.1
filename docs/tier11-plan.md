@@ -321,6 +321,19 @@ helper lanes. Probe first on one pixel shader; decide per stage.
     mesh shaders.
   - Order: pixel (with detection on `CreateGraphicsPipelineState` first),
     then vertex, then mesh and amplification.
+- a. Pixel, first version DONE 0.91.0: detection on
+  `CreateGraphicsPipelineState`; the split's pixel mode (A and B pixel
+  shaders, Q a compute shader over the nodes, `SV_PrimitiveID` added when
+  not read, inputs and pure arithmetic on them made again in B); pass 0
+  counting the invocations (A in a count mode), pass 1, Q and pass 2 at
+  submit. Helper lanes: what B makes again they compute; a derivative of a
+  carried value is refused by name (the quad route above is its fix). Five
+  cases match WARP on the 1070, two poisons diverge. Left for step 6 b, in
+  order: instanced draws (the instance id from the stage before), indirect
+  draws, a derivative of a carried value (helper nodes), a query in a loop
+  of a pixel shader (the rounds of 0.88.0 over passes), an output before the
+  query, the stream form `CreatePipelineState`, geometry and tessellation
+  stages, a pixel shader without `SV_Position`.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

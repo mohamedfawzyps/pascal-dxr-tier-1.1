@@ -66,3 +66,5 @@ phase5/outcpp/
 # Release staging, built by tools/make-release.ps1
 release/
 benchout/
+phase6/cases/*.ll
+phase6/cases/*.dxil

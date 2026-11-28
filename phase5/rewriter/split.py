@@ -52,6 +52,21 @@ _QUERY_OPS = set(range(178, 216))
 _REBUILD_OPS = {57, 59, 160, 216, 217, 218, 93, 94, 95, 96}
 _BARRIER = 80
 _HDR = 32          # bytes of header: the group counts, the round (0.88.0, at 12), again (at 16)
+# A pixel shader (0.91.0, plan step 6): ops only a pixel shader has, which the
+# query part, a compute shader, cannot run: inputs, outputs, discard,
+# derivatives and what takes them, the sample-rate and quad ops.
+_PS_ONLY = {4, 5, 60, 61, 64, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 122, 123, 137, 221}
+# What takes a derivative across the quad: a helper lane has no node, so a
+# value it loads from one is not its own.
+_PS_QUAD = {60, 61, 64, 81, 83, 84, 85, 86, 122, 123}
+_PS_KEY = 5        # dwords of a node before its fields: x, y, primitive, sample, next
+# Pure instructions a pixel shader's later part makes again from its inputs
+# rather than loading (0.91.0): what B computes from them a helper lane then
+# computes too, so derivatives of them stay right. No division: made again
+# it is hoisted, where a zero divisor the original guarded is undefined.
+_PURE = ('add ', 'sub ', 'mul ', 'shl ', 'lshr ', 'ashr ', 'and ', 'or ', 'xor ', 'fadd ', 'fsub ',
+         'fmul ', 'fdiv ', 'frem ', 'icmp ', 'fcmp ', 'select ', 'zext ', 'sext ', 'trunc ', 'fpext ',
+         'fptrunc ', 'fptoui ', 'fptosi ', 'uitofp ', 'sitofp ', 'bitcast ', 'extractvalue ')
 
 
 def _type_of(instr):
@@ -251,14 +266,119 @@ def _tighten(text):
     return '\n'.join(out)
 
 
+def _pixel(text):
+    return re.search(r'^!\d+ = !\{!"ps", i32 \d+, i32 \d+\}', text, re.M) is not None
+
+
+def _readnone(text):
+    """The dx.op functions the module declares readnone."""
+    groups = dict((a, b) for a, b in re.findall(r'^attributes (#\d+) = \{ (.*) \}', text, re.M))
+    out = set()
+    for name, g in re.findall(r'^declare [^@]*@(dx\.op\.[\w.]+)\([^)]*\) (#\d+)', text, re.M):
+        if 'readnone' in groups.get(g, ''):
+            out.add(name)
+    return out
+
+
+def _set_node(text, nid, body):
+    """Metadata node `nid` given a new body, in place: a node left behind
+    naming the function would name one a later pass renames."""
+    return '\n'.join('!%d = !{%s}' % (nid, body) if re.match(r'^!%d = ' % nid, l) else l for l in text.split('\n'))
+
+
+def _ps_prepare(text):
+    """A pixel shader's key inputs (0.91.0): (text, SV_Position's element,
+    SV_PrimitiveID's, per sample). SV_PrimitiveID is added when the shader
+    does not read it, after its other inputs: the rasterizer makes it, so
+    nothing before the pixel shader has to (shapes from DXC, no geometry
+    shader)."""
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M)
+    entry = split_args(md[int(ep.group(1))])
+    if entry[2] == 'null':
+        raise Unsupported('a pixel shader with no signature')
+    sig = split_args(md[int(entry[2][1:])])
+    ins = split_args(md[int(sig[0][1:])]) if sig[0] != 'null' else []
+    pos = prim = None
+    per_sample = 'dx.op.sampleIndex' in text or 'dx.op.evalSampleIndex' in text
+    row = 0
+    for e in ins:
+        f = split_args(md[int(e[1:])])
+        name = f[1]
+        if name == '!"SV_Position"':
+            pos = int(f[0].split()[1])
+        if name == '!"SV_PrimitiveID"':
+            prim = int(f[0].split()[1])
+        if f[5].split()[1] in ('6', '7'):
+            per_sample = True
+        start = int(f[8].split()[1])
+        if start >= 0:
+            row = max(row, start + int(f[6].split()[1]))
+    if pos is None:
+        raise Unsupported('a pixel shader that does not read SV_Position')
+    if prim is None:
+        prim = len(ins)
+        nxt = max(md) + 1
+        add = ['!%d = !{i32 %d, !"SV_PrimitiveID", i8 5, i8 10, !%d, i8 1, i32 1, i8 1, i32 %d, i8 0, !%d}'
+               % (nxt, prim, nxt + 1, row, nxt + 2), '!%d = !{i32 0}' % (nxt + 1), '!%d = !{i32 3, i32 1}' % (nxt + 2),
+               '!%d = !{%s}' % (nxt + 3, ', '.join(ins + ['!%d' % nxt])),
+               '!%d = !{%s}' % (nxt + 4, ', '.join(['!%d' % (nxt + 3)] + sig[1:]))]
+        text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['!%d' % (nxt + 4)] + entry[3:]))
+        text = text.rstrip('\n') + '\n' + '\n'.join(add) + '\n'
+    return text, pos, prim, per_sample
+
+
+def _ps_entry(text, outputs, cs_props=None):
+    """A pixel shader part's entry: without its outputs (A), or as a compute
+    shader (Q): no signature, numthreads(64, 1, 1), the shader model cs."""
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M)
+    entry = split_args(md[int(ep.group(1))])
+    nxt = max(md) + 1
+    add = []
+    if cs_props is not None:
+        flags = '0'
+        if entry[4] != 'null':
+            fm = re.search(r'i32 0, i64 (-?\d+)', md[int(entry[4][1:])])
+            flags = fm.group(1) if fm else '0'
+        # The properties in place too, so the one node carrying the flags is
+        # the one the validator's correction finds.
+        props = int(entry[4][1:]) if entry[4] != 'null' else nxt + 1
+        add = ['!%d = !{i32 64, i32 1, i32 1}' % nxt]
+        if entry[4] != 'null':
+            text = _set_node(text, props, 'i32 0, i64 %s, i32 4, !%d' % (flags, nxt))
+        else:
+            add.append('!%d = !{i32 0, i64 %s, i32 4, !%d}' % (props, flags, nxt))
+        text = re.sub(r'^(!\d+ = !\{!)"ps"(, i32 \d+, i32 \d+\})', r'\1"cs"\2', text, flags=re.M)
+        # The entry node itself, in place: a node left naming the function
+        # would name one the lowering renames.
+        text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['null', entry[3], '!%d' % props]))
+        text = '\n'.join(l for l in text.split('\n') if not l.startswith('!dx.viewIdState = '))
+        return text.rstrip('\n') + '\n' + '\n'.join(add) + '\n'
+    elif not outputs:
+        sig = split_args(md[int(entry[2][1:])])
+        add = ['!%d = !{%s}' % (nxt, ', '.join([sig[0], 'null'] + sig[2:]))]
+        text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['!%d' % nxt] + entry[3:]))
+    else:
+        return text
+    return text.rstrip('\n') + '\n' + '\n'.join(add) + '\n'
+
+
 def split(text, tightened=False):
+    if _pixel(text):
+        text, pos_id, prim_id, per_sample = _ps_prepare(text)
+        ps_inputs = (pos_id, prim_id)
+    else:
+        ps_inputs, per_sample = None, False
     m = Module(text)
     if len(m.functions) != 1:
         raise Unsupported('a compute shader with more than one function')
     fn = m.functions[0]
     types = _type_names(text)
-    sm66 = _is_sm66(text)
-    nt = _numthreads(text)
+    ps = _pixel(text)
+    sm66 = _is_sm66(text) or (ps and re.search(r'^!\d+ = !\{!"ps", i32 6, i32 ([6-9])\}', text, re.M) is not None)
+    # A pixel shader's query part runs in compute, 64 nodes a group.
+    nt = (64, 1, 1) if ps else _numthreads(text)
     NT = nt[0] * nt[1] * nt[2]
 
     # The region: from the first query op to P, the nearest block that
@@ -329,6 +449,8 @@ def split(text, tightened=False):
         loop_h = best[0]
         if loop_h == P or (loop_h in R and loop_h != S.label):
             raise Unsupported('a query whose region ends at its loop\'s header')
+    if ps and loop_h:
+        raise Unsupported('a query inside a loop of a pixel shader')
     Bpart = _reach(fn, P, loop_h)
     if Bpart & R or S.label in Bpart:
         return retry('the query region is reached again after its exit')
@@ -360,8 +482,13 @@ def split(text, tightened=False):
                 home[i.result] = b.label
     for b in fn.blocks:
         for k, i in enumerate(b.instrs):
+            if ps and where[id(i)] == 'A' and i.dxop == 5:
+                raise Unsupported('a pixel shader writing an output before its query')
             if where[id(i)] != 'Q':
                 continue
+            if ps and i.dxop in _PS_ONLY:
+                raise Unsupported('a pixel shader op inside the query region, which runs in compute '
+                                  '(dx.op %d)' % i.dxop)
             bad = None
             if i.dxop == _BARRIER or (i.callee and re.search(r'dx\.op\.(wave|quad)', i.callee)):
                 bad = 'a barrier or wave op inside the query region'
@@ -380,10 +507,28 @@ def split(text, tightened=False):
     loads = {'Q': [], 'B': []}
     carry = {'Q': [], 'B': []}   # local arrays, by their alloca
 
-    def rebuildable(d):
+    pure_calls = _readnone(text) if ps else set()
+    memo_b = {}
+
+    def rebuildable_b(d):
+        """A pixel shader's B (0.91.0): its inputs, and pure arithmetic on
+        what is made again, are made again too."""
+        if id(d) in memo_b:
+            return memo_b[id(d)]
+        memo_b[id(d)] = False
+        ok = rebuildable(d) or d.dxop in (4, 90)
+        if not ok and (d.body.startswith(_PURE) or (d.callee in pure_calls and d.dxop is not None and
+                                                     d.dxop not in _QUERY_OPS)):
+            ok = all(o not in defs or rebuildable_b(defs[o]) for o in _operands(d, types))
+        memo_b[id(d)] = ok
+        return ok
+
+    def rebuildable(d, Y=None):
         """Made again in a later part rather than stored: a handle, a cbuffer
         read, a thread or group id, an address in groupshared memory or in a
         local array."""
+        if ps and Y == 'B':
+            return rebuildable_b(d)
         return d.dxop in _REBUILD_OPS or (d.body.startswith('extractvalue ') and
                                           defs.get(_operands(d, types)[0], d).dxop in _REBUILD_OPS) or \
             (d.body.startswith('getelementptr ') and 'addrspace(3)' in d.body) or \
@@ -409,7 +554,7 @@ def split(text, tightened=False):
         # A groupshared address is rebuilt (B holds the same arrays, given
         # back from the group area when B reads one A wrote), and so is an
         # address in a local array.
-        if rebuildable(d):
+        if rebuildable(d, Y):
             rebuild[Y].add(u)
             for o in _operands(d, types):
                 if o in defs:
@@ -444,6 +589,24 @@ def split(text, tightened=False):
             for u in operands(b, i):
                 if u in defs and where[id(defs[u])] != Y:
                     need(u, Y)
+    if ps:
+        # A derivative in B of a value loaded from a node: a helper lane has
+        # none, so the quad would see its neighbour's zeros (0.91.0).
+        tainted = set(loads['B'])
+        grew = True
+        while grew:
+            grew = False
+            for b in fn.blocks:
+                for i in b.instrs:
+                    if where[id(i)] == 'B' and i.result and i.result not in tainted and \
+                            any(u in tainted for u in operands(b, i)):
+                        tainted.add(i.result)
+                        grew = True
+        for b in fn.blocks:
+            for i in b.instrs:
+                if where[id(i)] == 'B' and i.dxop in _PS_QUAD and any(u in tainted for u in operands(b, i)):
+                    raise Unsupported('a pixel shader taking a derivative after its query of a value '
+                                      'carried across it (dx.op %d): a helper lane carries none' % i.dxop)
 
     # The loop (0.88.0). What B stores on a resume edge: H's phi values for
     # it, which B must have. What A reads inside the loop from before it:
@@ -633,7 +796,98 @@ def split(text, tightened=False):
                 v = fresh('w'); o.append('  %s = or i64 %s, %s' % (v, lo, hs))
                 o.append('  %s = bitcast i64 %s to double' % (u, v))
 
-    def prologue(o):
+    def atomic(o, name, code, off, v):
+        o.append('  %s = call i32 @dx.op.atomicBinOp.i32(i32 78, %s %%sp.h, i32 %d, i32 %s, i32 undef, '
+                 'i32 undef, i32 %s)  ; AtomicBinOp(handle,atomicOp,offset0,offset1,offset2,newValue)'
+                 % (name, HANDLE_TYPE, code, off, v))
+
+    def ps_prologue(o, which):
+        """A pixel shader's node (0.91.0). The header: the node count at 0
+        (node 0 is all zeros, the one a lookup that finds nothing reads),
+        the pool's capacity at 4, the hash mask at 8; the list heads from
+        32, mask + 1 of them; then the nodes, each its key (x, y, primitive,
+        sample), the next node, and its K fields. A allocates and links one
+        an invocation; Q takes node tid + 1; B finds its own by key."""
+        raw_load(o, '4', '%sp.cap')
+        raw_load(o, '8', '%sp.mask')
+        o += ['  %sp.m1 = shl i32 %sp.mask, 2', '  %%sp.nb = add i32 %%sp.m1, %d' % (_HDR + 4)]
+        stride = 4 * (K + _PS_KEY)
+        if which == 'Q':
+            o.append('  %sp.tid = call i32 @dx.op.threadId.i32(i32 93, i32 0)  ; ThreadId(component)')
+            o.append('  %sp.n1 = add i32 %sp.tid, 1')
+            raw_load(o, '0', '%sp.cnt')
+            o += ['  %sp.q1 = icmp ult i32 %sp.n1, %sp.cnt', '  %sp.q2 = icmp ult i32 %sp.n1, %sp.cap',
+                  '  %sp.q3 = and i1 %sp.q1, %sp.q2', '  %sp.n = select i1 %sp.q3, i32 %sp.n1, i32 0',
+                  '  %%sp.s1 = mul i32 %%sp.n, %d' % stride, '  %sp.s2 = add i32 %sp.nb, %sp.s1',
+                  '  %%sp.tb = add i32 %%sp.s2, %d' % (4 * _PS_KEY)]
+            return
+        if which == 'A':
+            # Pass 0 counts the invocations, so the pool can be sized: the
+            # mode at 12 is 1, and A does nothing else.
+            raw_load(o, '12', '%sp.mode')
+            o += ['  %sp.cm = icmp eq i32 %sp.mode, 1', '  br i1 %sp.cm, label %sp.acount, label %sp.anode', '',
+                  'sp.acount:']
+            atomic(o, '%sp.c0', 0, '0', '1')
+            o += ['  ret void', '', 'sp.anode:']
+        pos, prim = ps_inputs
+        o.append('  %%sp.px = call float @dx.op.loadInput.f32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  '
+                 '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % pos)
+        o.append('  %%sp.py = call float @dx.op.loadInput.f32(i32 4, i32 %d, i32 0, i8 1, i32 undef)  '
+                 '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % pos)
+        o.append('  %%sp.kp = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  '
+                 '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % prim)
+        if per_sample:
+            o.append('  %sp.ks = call i32 @dx.op.sampleIndex.i32(i32 90)  ; SampleIndex()')
+        else:
+            o.append('  %sp.ks = add i32 0, 0')
+        o += ['  %sp.kx = fptoui float %sp.px to i32', '  %sp.ky = fptoui float %sp.py to i32',
+              '  %sp.k1 = mul i32 %sp.kx, 73856093', '  %sp.k2 = mul i32 %sp.ky, 19349663',
+              '  %sp.k3 = xor i32 %sp.k1, %sp.k2', '  %sp.k4 = xor i32 %sp.k3, %sp.kp',
+              '  %sp.kh = and i32 %sp.k4, %sp.mask', '  %sp.k5 = shl i32 %sp.kh, 2',
+              '  %%sp.ho = add i32 %%sp.k5, %d' % _HDR]
+        if which == 'A':
+            atomic(o, '%sp.n0', 0, '0', '1')
+            o += ['  %sp.ok = icmp ult i32 %sp.n0, %sp.cap', '  %sp.n = select i1 %sp.ok, i32 %sp.n0, i32 %sp.cap',
+                  '  %%sp.s1 = mul i32 %%sp.n, %d' % stride, '  %sp.nd = add i32 %sp.nb, %sp.s1',
+                  '  %%sp.tb = add i32 %%sp.nd, %d' % (4 * _PS_KEY)]
+            for k, v in enumerate(('%sp.kx', '%sp.ky', '%sp.kp', '%sp.ks')):
+                a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * k))
+                raw_store(o, a, v)
+            # A node past the pool's end is never linked: its head is a
+            # spare dword of the header.
+            o.append('  %sp.hl = select i1 %sp.ok, i32 %sp.ho, i32 20')
+            atomic(o, '%sp.hp', 8, '%sp.hl', '%sp.n')
+            a = fresh('a'); o.append('  %s = add i32 %%sp.nd, 16' % a)
+            raw_store(o, a, '%sp.hp')
+            return
+        # B: walk the list for the node of this pixel, primitive and sample.
+        raw_load(o, '%sp.ho', '%sp.f0')
+        o += ['  br label %sp.bl', '', 'sp.bl:',
+              '  %sp.bn = phi i32 [ %sp.f0, %sp.bentry ], [ %sp.bx, %sp.bc ]',
+              '  %sp.be = icmp eq i32 %sp.bn, -1', '  br i1 %sp.be, label %sp.bz, label %sp.bk', '', 'sp.bk:',
+              '  %%sp.s1 = mul i32 %%sp.bn, %d' % stride, '  %sp.nd = add i32 %sp.nb, %sp.s1']
+        eqs = []
+        for k, v in enumerate(('%sp.kx', '%sp.ky', '%sp.kp', '%sp.ks')):
+            a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * k))
+            w = fresh('l'); raw_load(o, a, w)
+            e = fresh('k'); o.append('  %s = icmp eq i32 %s, %s' % (e, w, v)); eqs.append(e)
+        o += ['  %%sp.e1 = and i1 %s, %s' % (eqs[0], eqs[1]), '  %%sp.e2 = and i1 %%sp.e1, %s' % eqs[2],
+              '  %%sp.e3 = and i1 %%sp.e2, %s' % eqs[3], '  br i1 %sp.e3, label %sp.bz, label %sp.bc', '', 'sp.bc:']
+        a = fresh('a'); o.append('  %s = add i32 %%sp.nd, 16' % a)
+        raw_load(o, a, '%sp.bx')
+        o += ['  br label %sp.bl', '', 'sp.bz:', '  %sp.bf = phi i32 [ 0, %sp.bl ], [ %sp.bn, %sp.bk ]',
+              '  %%sp.s3 = mul i32 %%sp.bf, %d' % stride, '  %sp.s4 = add i32 %sp.nb, %sp.s3',
+              '  %%sp.tb = add i32 %%sp.s4, %d' % (4 * _PS_KEY)]
+
+    def prologue(o, which='A'):
+        if ps:
+            handle_only(o)
+            ps_prologue(o, which)
+            return
+        handle_only(o)
+        compute_prologue(o)
+
+    def handle_only(o):
         if sm66:
             o.append('  %%sp.hb = call %s @dx.op.createHandleFromBinding(i32 217, %%dx.types.ResBind '
                      '{ i32 0, i32 0, i32 %d, i8 1 }, i32 0, i1 false)  ; CreateHandleFromBinding(bind,index,'
@@ -644,6 +898,8 @@ def split(text, tightened=False):
         else:
             o.append('  %%sp.h = call %s @dx.op.createHandle(i32 57, i8 1, i32 @UAVID@, i32 0, i1 false)  '
                      '; CreateHandle(resourceClass,rangeId,index,nonUniformIndex)' % HANDLE_TYPE)
+
+    def compute_prologue(o):
         raw_load(o, '0', '%sp.gx')
         raw_load(o, '4', '%sp.gy')
         raw_load(o, '8', '%sp.gz')
@@ -964,6 +1220,14 @@ def split(text, tightened=False):
         A = loop_a()
     else:
         A = []
+        if ps:
+            # A pixel shader's prologue branches (pass 0 counts), so it has an
+            # entry of its own before the shader's.
+            entry = fn.blocks[0]
+            A.append('sp.aentry:')
+            prologue(A)
+            raw_store(A, '%sp.tb', '0')
+            A += ['  br label %%%s' % (entry.label[1:] if entry.header_line else 'sp.a0'), '']
         for bi, b in enumerate(fn.blocks):
             if b.label in R and b is not S:
                 continue
@@ -971,7 +1235,9 @@ def split(text, tightened=False):
                 continue
             if b.header_line:
                 A.append(b.header_line)
-            if bi == 0:
+            elif bi == 0 and ps:
+                A.append('sp.a0:')
+            if bi == 0 and not ps:
                 prologue(A)
                 raw_store(A, '%sp.tb', '0')
             if b is S:
@@ -1002,7 +1268,7 @@ def split(text, tightened=False):
 
     # --- Q ---
     Q = ['sp.qentry:'] + [defs[u].line for u in carry['Q']]
-    prologue(Q)
+    prologue(Q, 'Q')
     raw_load(Q, '%sp.tb', '%sp.al')
     Q += ['  %sp.alc = icmp eq i32 %sp.al, 1', '  br i1 %sp.alc, label %sp.qgo, label %sp.qret', '',
           'sp.qret:', '  ret void', '', 'sp.qgo:']
@@ -1040,14 +1306,19 @@ def split(text, tightened=False):
 
     # --- B ---
     Bt = ['sp.bentry:'] + [defs[u].line for u in carry['B']]
-    prologue(Bt)
+    prologue(Bt, 'B')
     pred = 'sp.bentry'
     if saved:
         pred = gs_copy(Bt, False, pred)
         Bt.append(barrier)
     raw_load(Bt, '%sp.tb', '%sp.al')
     Bt += ['  %sp.alc = icmp ne i32 %sp.al, 0', '  br i1 %sp.alc, label %sp.bgo, label %sp.bret', '',
-           'sp.bret:', '  br label %sp.bjoin' if loop_h else '  ret void', '', 'sp.bgo:']
+           'sp.bret:'] + (
+        # A pixel shader's invocation with no node, or one that did not reach
+        # the query: discarded in A, so discarded here, its values zeros (a
+        # helper lane goes on with them, for its neighbours' derivatives).
+        ['  call void @dx.op.discard(i32 82, i1 true)  ; Discard(condition)', '  br label %sp.bgo']
+        if ps else ['  br label %sp.bjoin' if loop_h else '  ret void']) + ['', 'sp.bgo:']
     load_all(Bt, 'B')
     local_copy(Bt, False, 'sp.bgo', carry['B'])
     rebuilt(Bt, 'B')
@@ -1112,6 +1383,10 @@ def split(text, tightened=False):
 
     info = {'K': K, 'G': G, 'numthreads': nt, 'stored': len(store['A']) + len(store['Q']),
             'saved': [g for g, _t, _n, _e, _o in saved], 'loop': bool(loop_h)}
+    if ps:
+        info['pixel'] = True
+        return (_ps_entry(_module(text, fn, A, sm66), False), _ps_entry(_module(text, fn, Q, sm66), True, True),
+                _module(text, fn, Bt, sm66), info)
     return (_module(text, fn, A, sm66), _module(text, fn, Q, sm66), _module(text, fn, Bt, sm66), info)
 
 
@@ -1134,6 +1409,14 @@ def _module(text, fn, body, sm66):
         ('@dx.op.groupId.i32(', 'declare i32 @dx.op.groupId.i32(i32, i32) #RQNONE'),
         ('@dx.op.flattenedThreadIdInGroup.i32(', 'declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #RQNONE'),
         ('@dx.op.barrier(', 'declare void @dx.op.barrier(i32, i32) #SPBAR'),
+        # A pixel shader's parts (0.91.0).
+        ('@dx.op.atomicBinOp.i32(', 'declare i32 @dx.op.atomicBinOp.i32(i32, %s, i32, i32, i32, i32, i32) #RQNW'
+         % HANDLE_TYPE),
+        ('@dx.op.threadId.i32(', 'declare i32 @dx.op.threadId.i32(i32, i32) #RQNONE'),
+        ('@dx.op.loadInput.f32(', 'declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) #RQNONE'),
+        ('@dx.op.loadInput.i32(', 'declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #RQNONE'),
+        ('@dx.op.sampleIndex.i32(', 'declare i32 @dx.op.sampleIndex.i32(i32) #RQNONE'),
+        ('@dx.op.discard(', 'declare void @dx.op.discard(i32, i1) #RQNW'),
     ]
     if sm66:
         decls += [('@dx.op.createHandleFromBinding(', 'declare %s @dx.op.createHandleFromBinding(i32, '
