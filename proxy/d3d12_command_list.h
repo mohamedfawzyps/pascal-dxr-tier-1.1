@@ -358,6 +358,7 @@ private:
     // The same, for ExecuteIndirect with a DISPATCH signature while a lowered
     // RayQuery pipeline is bound. See proxy/group_count.h.
     bool QueueStaleCompute(UINT x, UINT y, UINT z, const std::vector<D3D12_GPU_VIRTUAL_ADDRESS>& scenes);
+    bool QueueSplitLoop(UINT x, UINT y, UINT z);
     bool QueueStaleRays(const D3D12_DISPATCH_RAYS_DESC& d,
                         const std::vector<D3D12_GPU_VIRTUAL_ADDRESS>& scenes,
                         const gidx::SceneSel& sel);

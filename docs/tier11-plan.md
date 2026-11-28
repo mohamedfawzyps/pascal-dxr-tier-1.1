@@ -252,8 +252,11 @@ shader by hand, check against WARP.
 - d. A path around the query joining past P: DONE 0.87.0, through a block
   of A storing alive 3 + k; B switches on the flag and resumes at that
   block, through a stand-in for the A block in its phis.
-- e. Next: a query inside a loop, a barrier or wave op inside the query
-  region (the Proceed body).
+- e. A query inside a loop: DONE 0.88.0. Rounds of A, Q, B at submit until
+  no thread goes round (a flag read back per round); A resumes threads at
+  the loop header from B's back edges, values from before the loop through
+  phis at the header.
+- f. Next: a barrier or wave op inside the query region (the Proceed body).
 
 ### 6. Spec item 3, pixel, vertex, mesh, amplification (4 or more versions)
 

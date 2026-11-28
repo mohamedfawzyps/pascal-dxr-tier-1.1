@@ -30,7 +30,7 @@ const unsigned kSpace = 0x7FFF0000u;
 const char* kResRet = "%dx.types.ResRet.i32";
 const char* kRab = "%struct.RWByteAddressBuffer";
 const char* kHandle = "%dx.types.Handle";
-const unsigned kHdr = 16;
+const unsigned kHdr = 32;   // the group counts, the round (0.88.0, at 12), again (at 16)
 
 bool QueryOp(int op) { return op >= 178 && op < 216; }
 bool RebuildOp(int op) {
@@ -484,11 +484,44 @@ SplitResult SplitAtQuery(const std::string& text) {
     }
     for (const auto& l : R)
         if (!dom[l].count(S->label)) { res.error = "a block of the query region the query does not dominate"; return res; }
-    const auto Bpart = Reach(fn, P, nullptr);
+    // The query inside a loop (0.88.0): H, the header of the innermost loop
+    // holding the query and its exit. B runs from P to the end or back to H,
+    // and a thread at H resumes in the next round's A, which runs from H to
+    // the query again: every round is A, Q, B.
+    std::string loopH;
+    if (Reach(fn, P, nullptr).count(S->label)) {
+        const llm::Loop* best = nullptr;
+        const auto loops = fn.NaturalLoops();
+        for (const auto& lp : loops)
+            if (lp.body.count(S->label) && lp.body.count(P) && (!best || lp.body.size() < best->body.size()))
+                best = &lp;
+        if (!best) { res.error = "the query is reached again after its exit, outside any loop"; return res; }
+        loopH = best->header;
+        if (loopH == P || (R.count(loopH) && loopH != S->label)) {
+            res.error = "a query whose region ends at its loop's header";
+            return res;
+        }
+    }
+    const auto Bpart = Reach(fn, P, loopH.empty() ? nullptr : &loopH);
     bool overlap = Bpart.count(S->label) != 0;
     for (const auto& l : Bpart) if (R.count(l)) overlap = true;
     if (overlap) { res.error = "the query region is reached again after its exit"; return res; }
     const llm::Block* Pb = fn.FindBlock(P);
+    // B's edges back to H, one resume code each.
+    std::vector<std::string> resume;
+    std::set<std::string> hreg;
+    if (!loopH.empty()) {
+        for (const auto& b : fn.blocks) {
+            const auto ss = b.Successors();
+            if (Bpart.count(b.label) && std::find(ss.begin(), ss.end(), loopH) != ss.end()) resume.push_back(b.label);
+            if (!R.count(b.label) && !Bpart.count(b.label) && dom[b.label].count(loopH)) hreg.insert(b.label);
+        }
+        hreg.insert(S->label);
+    }
+    auto resumeIndex = [&](const std::string& l) {
+        return (int)(std::find(resume.begin(), resume.end(), l) - resume.begin());
+    };
+    auto isResume = [&](const std::string& l) { return resumeIndex(l) < (int)resume.size(); };
 
     std::map<const llm::Instr*, char> where;
     std::map<std::string, const llm::Instr*> defs;
@@ -522,6 +555,28 @@ SplitResult SplitAtQuery(const std::string& text) {
     std::map<char, std::vector<std::string>> store, loads;
     std::map<char, std::vector<std::string>> carry;   // local arrays, by their alloca
     std::string err;
+    // Made again in a later part rather than stored: a handle, a cbuffer
+    // read, a thread or group id, an address in groupshared memory or in a
+    // local array.
+    auto rebuildable = [&](const llm::Instr* d) {
+        bool rb = RebuildOp(d->DxOp());
+        if (!rb && StartsWith(d->body, "extractvalue ")) {
+            const auto ops = SplitOperands(*d, types);
+            auto jt = ops.empty() ? defs.end() : defs.find(ops[0]);
+            rb = RebuildOp((jt == defs.end() ? d : jt->second)->DxOp());
+        }
+        // A groupshared address is rebuilt (B holds the same arrays, given
+        // back from the group area when B reads one A wrote).
+        if (!rb && StartsWith(d->body, "getelementptr ") && d->body.find("addrspace(3)") != std::string::npos)
+            rb = true;
+        // And an address in a local array.
+        if (!rb && (StartsWith(d->body, "getelementptr ") || StartsWith(d->body, "bitcast ")))
+            for (const auto& o : SplitOperands(*d, types)) {
+                auto jt = defs.find(o);
+                if (jt != defs.end() && StartsWith(jt->second->body, "alloca ")) rb = true;
+            }
+        return rb;
+    };
     std::function<bool(const std::string&, char)> need = [&](const std::string& u, char Y) -> bool {
         auto it = defs.find(u);
         if (it == defs.end()) { err = "a value with no definition crosses the split: " + u; return false; }
@@ -541,22 +596,7 @@ SplitResult SplitAtQuery(const std::string& text) {
             carry[Y].push_back(u);
             return true;
         }
-        bool rb = RebuildOp(d->DxOp());
-        if (!rb && StartsWith(d->body, "extractvalue ")) {
-            const auto ops = SplitOperands(*d, types);
-            auto jt = ops.empty() ? defs.end() : defs.find(ops[0]);
-            rb = RebuildOp((jt == defs.end() ? d : jt->second)->DxOp());
-        }
-        // A groupshared address is rebuilt (B holds the same arrays, given
-        // back from the group area when B reads one A wrote).
-        if (!rb && StartsWith(d->body, "getelementptr ") && d->body.find("addrspace(3)") != std::string::npos)
-            rb = true;
-        // And an address in a local array.
-        if (!rb && (StartsWith(d->body, "getelementptr ") || StartsWith(d->body, "bitcast ")))
-            for (const auto& o : SplitOperands(*d, types)) {
-                auto jt = defs.find(o);
-                if (jt != defs.end() && StartsWith(jt->second->body, "alloca ")) rb = true;
-            }
+        const bool rb = rebuildable(d);
         if (rb) {
             rebuild[Y].insert(u);
             for (const auto& o : SplitOperands(*d, types))
@@ -602,6 +642,85 @@ SplitResult SplitAtQuery(const std::string& text) {
             for (const auto& u : ops)
                 if (defs.count(u) && where[defs[u]] != Y && !need(u, Y)) { res.error = err; return res; }
         }
+
+    // The loop (0.88.0). What B stores on a resume edge: H's phi values for
+    // it, which B must have. What A reads inside the loop from before it:
+    // pure values are hoisted to A's entry, anything else gets a phi at H, the
+    // value itself on entering the loop and the stored one on a resume, so A
+    // stores it at every exit. A's local arrays used in the loop are carried
+    // from round to round.
+    std::vector<const llm::Instr*> hphis;
+    if (!loopH.empty())
+        for (const auto& i : fn.FindBlock(loopH)->instrs) if (i.isPhi) hphis.push_back(&i);
+    if (!hphis.empty() && fn.FindBlock(loopH) == S && cut1 < hphis.size()) {
+        res.error = "a query among its loop header's phis";
+        return res;
+    }
+    for (const auto& y : resume)
+        for (const auto* i : hphis)
+            for (const auto& in : i->phiIncoming) {
+                const std::string n = llm::OperandName(in.first);
+                if (in.second == y && !n.empty() && defs.count(n) && where[defs[n]] != 'B' && !need(n, 'B')) {
+                    res.error = err;
+                    return res;
+                }
+            }
+    std::vector<std::string> hoist, outside, looparr;
+    auto has = [](const std::vector<std::string>& v, const std::string& u) {
+        return std::find(v.begin(), v.end(), u) != v.end();
+    };
+    std::function<bool(const std::string&)> hoistChain = [&](const std::string& u) -> bool {
+        if (has(hoist, u)) return true;
+        const llm::Instr* d = defs[u];
+        for (const auto& o : SplitOperands(*d, types)) {
+            if (!defs.count(o) || hreg.count(home[o]) || where[defs[o]] != 'A') continue;
+            const bool al = StartsWith(defs[o]->body, "alloca ");
+            if (!rebuildable(defs[o]) && !al) {
+                res.error = "a value from before the loop the split cannot make again: " + o;
+                return false;
+            }
+            if (!al && !hoistChain(o)) return false;
+        }
+        hoist.push_back(u);
+        return true;
+    };
+    if (!loopH.empty()) {
+        for (const auto& b : fn.blocks) {
+            if (!hreg.count(b.label)) continue;
+            for (size_t k = 0; k < b.instrs.size(); ++k) {
+                if (&b == S && k >= cut1) break;
+                const llm::Instr& i = b.instrs[k];
+                if (b.label == loopH && i.isPhi) continue;
+                for (const auto& u : SplitOperands(i, types)) {
+                    if (!defs.count(u) || where[defs[u]] != 'A' || hreg.count(home[u])) continue;
+                    const llm::Instr* d = defs[u];
+                    if (StartsWith(d->body, "alloca ")) {
+                        if (!AllocaShape(*d).ok) {
+                            res.error = "a local variable of a shape the split does not carry: " + d->body.substr(0, 60);
+                            return res;
+                        }
+                        if (!has(looparr, u)) looparr.push_back(u);
+                    } else if (rebuildable(d)) {
+                        if (!hoistChain(u)) return res;
+                    } else if (!has(outside, u)) {
+                        outside.push_back(u);
+                    }
+                }
+            }
+        }
+        const std::vector<std::string> sa = store['A'];
+        for (const auto& u : sa)
+            if (!hreg.count(home[u]) && !has(outside, u) && !has(hoist, u) && !rebuildable(defs[u])) outside.push_back(u);
+        for (const auto& u : outside) {
+            const std::string t = TypeOf(*defs[u]);
+            if (!Dwords(t)) {
+                res.error = "a value of type " + (t.empty() ? std::string("None") : t) +
+                            " from before the loop is read inside it: " + u;
+                return res;
+            }
+            if (!has(store['A'], u)) store['A'].push_back(u);
+        }
+    }
     std::map<std::string, unsigned> field;
     unsigned K = 1;
     for (char X : { 'A', 'Q' })
@@ -617,12 +736,35 @@ SplitResult SplitAtQuery(const std::string& text) {
             field[u] = K;
             K += (std::max)(s.n, 1u) * (unsigned)Dwords(s.el);
         }
+    for (const auto& u : looparr)
+        if (!field.count(u)) {
+            const AllocaShapeT s = AllocaShape(*defs[u]);
+            field[u] = K;
+            K += (std::max)(s.n, 1u) * (unsigned)Dwords(s.el);
+        }
     for (const auto& u : carry['Q'])
-        if (std::find(carry['B'].begin(), carry['B'].end(), u) != carry['B'].end()) qout.push_back(u);
+        if (has(carry['B'], u) || has(looparr, u)) qout.push_back(u);
     // DXR_TIER11_SPLITPOISON=4, for the suite: Q does not copy out the local
     // arrays it may write, so B reads them as A left them.
     if (const char* p = std::getenv("DXR_TIER11_SPLITPOISON"))
         if (std::atoi(p) == 4) qout.clear();
+    // H's phi values on each resume edge: a field per value B stores there.
+    std::vector<std::string> rvals;
+    for (const auto& y : resume)
+        for (const auto* i : hphis)
+            for (const auto& in : i->phiIncoming) {
+                const std::string n = llm::OperandName(in.first);
+                if (in.second == y && !n.empty() && defs.count(n) && !field.count(n) && !has(rvals, n)) {
+                    const std::string t = TypeOf(*defs[n]);
+                    if (!Dwords(t)) {
+                        res.error = "a value of type " + (t.empty() ? std::string("None") : t) +
+                                    " goes round the loop: " + n;
+                        return res;
+                    }
+                    rvals.push_back(n);
+                }
+            }
+    for (const auto& u : rvals) { field[u] = K; K += (unsigned)Dwords(TypeOf(*defs[u])); }
 
     // Groupshared arrays B reads that A wrote.
     struct Gs { std::string g, ty; unsigned n; std::string el; unsigned off; };
@@ -655,7 +797,12 @@ SplitResult SplitAtQuery(const std::string& text) {
                 if (where[&i] == 'A') inA = true;
                 if (where[&i] == 'B' || rebuild['B'].count(i.result)) inB = true;
             }
-        if (inA && inB) { x.off = G; saved.push_back(x); G += (std::max)(x.n, 1u) * (unsigned)Dwords(x.el); }
+        // In a loop (0.88.0), every array A or B uses: every round's parts.
+        if ((inA && inB) || (!loopH.empty() && (inA || inB))) {
+            x.off = G;
+            saved.push_back(x);
+            G += (std::max)(x.n, 1u) * (unsigned)Dwords(x.el);
+        }
     }
 
     int tmp = 0;
@@ -764,6 +911,17 @@ SplitResult SplitAtQuery(const std::string& text) {
             fromWords(o, u, t, ws);
         }
     };
+    // Value u's field, loaded under another name.
+    auto loadAs = [&](std::vector<std::string>& o, const std::string& u, const std::string& name) {
+        const std::string t = TypeOf(*defs[u]);
+        std::vector<std::string> ws;
+        for (int d = 0; d < Dwords(t); ++d) {
+            const std::string w = fresh("l");
+            rawLoad(o, addr(o, field[u] + (unsigned)d), w);
+            ws.push_back(w);
+        }
+        fromWords(o, name, t, ws);
+    };
     // One array (or scalar, n 0) between memory and the scratch buffer at
     // base + 4 * off, each element its dwords: out from memory, else in.
     // `strided`: thread fi takes elements fi, fi + NT, ... (a group's copy
@@ -858,6 +1016,11 @@ SplitResult SplitAtQuery(const std::string& text) {
     // return) joins the query's path at sp.ajoin instead, so every thread of
     // the group takes A's barrier; it leaves the alive flag 0, so Q and B
     // return for it, as the original did.
+    // `v`, then the loop's local arrays it lacks.
+    auto withLoop = [&](std::vector<std::string> v) {
+        for (const auto& u : looparr) if (!has(v, u)) v.push_back(u);
+        return v;
+    };
     // A path that joins past P (0.87.0), the else of an `if` holding the
     // query: through a block of its own in A storing alive 3 + k, then B
     // resumes it at that block, T, through a block standing in for the A
@@ -908,12 +1071,12 @@ SplitResult SplitAtQuery(const std::string& text) {
         o.push_back("sp.lx" + std::to_string(k) + ":");
         rawStore(o, "%sp.tb", std::to_string(3 + k));
         for (const auto& u : store['A']) {
-            if (std::find(loads['B'].begin(), loads['B'].end(), u) == loads['B'].end()) continue;
+            if (!has(loads['B'], u) && !has(outside, u)) continue;
             if (!dom[x].count(home[u])) continue;
             auto ws = toWords(o, u, TypeOf(*defs[u]));
             for (size_t d = 0; d < ws.size(); ++d) rawStore(o, addr(o, field[u] + (unsigned)d), ws[d]);
         }
-        localCopy(o, true, "sp.lx" + std::to_string(k), carry['B']);
+        localCopy(o, true, "sp.lx" + std::to_string(k), withLoop(carry['B']));
         o.push_back("  br label %sp.ajoin");
         o.push_back("");
     };
@@ -923,7 +1086,7 @@ SplitResult SplitAtQuery(const std::string& text) {
         o.push_back("sp.lv" + std::to_string(aroundIndex(b.label)) + ":");
         rawStore(o, "%sp.tb", "2");
         for (const auto& u : store['A']) {
-            if (std::find(loads['B'].begin(), loads['B'].end(), u) == loads['B'].end()) continue;
+            if (!has(loads['B'], u) && !has(outside, u)) continue;
             if (!dom[b.label].count(home[u])) continue;   // not read on this path: past it, pastBlock's edge
             auto ws = toWords(o, u, TypeOf(*defs[u]));
             for (size_t d = 0; d < ws.size(); ++d) rawStore(o, addr(o, field[u] + (unsigned)d), ws[d]);
@@ -942,7 +1105,7 @@ SplitResult SplitAtQuery(const std::string& text) {
             auto ws = toWords(o, v, TypeOf(*d));
             for (size_t k = 0; k < ws.size(); ++k) rawStore(o, addr(o, field[u] + (unsigned)k), ws[k]);
         }
-        localCopy(o, true, "sp.lv" + std::to_string(aroundIndex(b.label)), carry['B']);
+        localCopy(o, true, "sp.lv" + std::to_string(aroundIndex(b.label)), withLoop(carry['B']));
         o.push_back("  br label %sp.ajoin");
         o.push_back("");
         return true;
@@ -957,41 +1120,222 @@ SplitResult SplitAtQuery(const std::string& text) {
     };
 
     // --- A ---
+    const unsigned rc0 = 3 + (unsigned)past.size();   // the first resume code
+    auto trim = [](std::string v) {
+        while (!v.empty() && v.back() == ' ') v.pop_back();
+        while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+        return v;
+    };
+    // A in a loop (0.88.0): its own entry, holding the local arrays, the
+    // prologue and the pure values the loop reads from before it, then the
+    // round: the first enters at the shader's entry, a later one copies
+    // groupshared memory in and resumes each thread a resume edge left at H,
+    // through a block standing in for that edge in H's phis.
+    auto loopA = [&](std::vector<std::string>& o) -> bool {
+        std::vector<std::string> byLen = outside;
+        std::stable_sort(byLen.begin(), byLen.end(),
+                         [](const std::string& x, const std::string& y) { return x.size() > y.size(); });
+        auto ren = [&](const std::string& line) {
+            if (byLen.empty()) return line;
+            std::string r;
+            size_t i = 0;
+            while (i < line.size()) {
+                bool hit = false;
+                if (line[i] == '%')
+                    for (const auto& u : byLen) {
+                        if (line.compare(i, u.size(), u) != 0) continue;
+                        const size_t e = i + u.size();
+                        if (e < line.size() && (std::isalnum((unsigned char)line[e]) || std::strchr("_.$-", line[e])))
+                            continue;
+                        r += "%sp.h." + u.substr(1);
+                        i = e;
+                        hit = true;
+                        break;
+                    }
+                if (!hit) r += line[i++];
+            }
+            return r;
+        };
+        std::set<const llm::Instr*> skip;
+        for (const auto& u : hoist) skip.insert(defs[u]);
+        std::vector<const llm::Instr*> allocas;
+        for (const auto& b : fn.blocks)
+            for (const auto& i : b.instrs)
+                if (StartsWith(i.body, "alloca ")) { allocas.push_back(&i); skip.insert(&i); }
+        o.push_back("sp.aentry:");
+        for (const auto* i : allocas) o.push_back(i->line);
+        prologue(o);
+        for (const auto& u : hoist) o.push_back(defs[u]->line);
+        rawLoad(o, "12", "%sp.rd");
+        for (const char* l : { "  %sp.rc = icmp eq i32 %sp.rd, 0", "  br i1 %sp.rc, label %sp.afirst, label %sp.aresume",
+                               "", "sp.afirst:" })
+            o.push_back(l);
+        rawStore(o, "%sp.tb", "0");
+        const llm::Block& entry = fn.blocks[0];
+        const std::string elab = entry.index >= 0 ? entry.label.substr(1) : std::string("sp.a0");
+        o.push_back("  br label %" + elab);
+        o.push_back("");
+        o.push_back("sp.aresume:");
+        if (!saved.empty()) {
+            gsCopy(o, false, "sp.aresume");
+            o.push_back(barrier);
+        }
+        rawLoad(o, "%sp.tb", "%sp.al");
+        {
+            std::string sw = "  switch i32 %sp.al, label %sp.ajoin [ ";
+            for (size_t k = 0; k < resume.size(); ++k)
+                sw += (k ? " " : "") + std::string("i32 ") + std::to_string(rc0 + k) + ", label %sp.ares" + std::to_string(k);
+            o.push_back(sw + " ]");
+        }
+        std::vector<std::string> apred;
+        for (size_t k = 0; k < resume.size(); ++k) {
+            o.push_back("");
+            o.push_back("sp.ares" + std::to_string(k) + ":");
+            std::set<std::string> got;
+            for (const auto* i : hphis)
+                for (const auto& in : i->phiIncoming) {
+                    const std::string n = llm::OperandName(in.first);
+                    if (in.second == resume[k] && !n.empty() && defs.count(n) && !got.count(n)) {
+                        got.insert(n);
+                        loadAs(o, n, "%sp.r" + std::to_string(k) + "." + n.substr(1));
+                    }
+                }
+            for (const auto& u : outside) loadAs(o, u, "%sp.o" + std::to_string(k) + "." + u.substr(1));
+            const std::string pr = localCopy(o, false, "sp.ares" + std::to_string(k), looparr);
+            o.push_back("  br label " + loopH);
+            apred.push_back(pr);
+        }
+        o.push_back("");
+        const auto hpreds = fn.Preds()[loopH];
+        for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+            const llm::Block& b = fn.blocks[bi];
+            if (R.count(b.label) && &b != S) continue;
+            if (b.label == P || Bpart.count(b.label)) continue;
+            o.push_back(b.index >= 0 ? header(b) : std::string("sp.a0:"));
+            const bool inloop = hreg.count(b.label) != 0;
+            std::vector<const llm::Instr*> instrs;
+            for (size_t k = 0; k < b.instrs.size(); ++k)
+                if (!(&b == S && k >= cut1)) instrs.push_back(&b.instrs[k]);
+            if (b.label == loopH) {
+                for (const auto* i : instrs) {
+                    if (!i->isPhi) continue;
+                    std::vector<std::pair<std::string, std::string>> ins;
+                    for (const auto& in : i->phiIncoming) {
+                        if (isResume(in.second)) {
+                            const int kk = resumeIndex(in.second);
+                            const std::string n = llm::OperandName(in.first);
+                            ins.push_back({ !n.empty() && defs.count(n) ? "%sp.r" + std::to_string(kk) + "." + n.substr(1)
+                                                                        : trim(in.first),
+                                            "%" + apred[kk] });
+                        } else {
+                            ins.push_back({ hreg.count(in.second) ? ren(trim(in.first)) : trim(in.first), in.second });
+                        }
+                    }
+                    std::string l = i->line.substr(0, i->line.find('['));
+                    while (!l.empty() && l.back() == ' ') l.pop_back();
+                    for (size_t k = 0; k < ins.size(); ++k)
+                        l += (k ? ", [ " : " [ ") + ins[k].first + ", " + ins[k].second + " ]";
+                    o.push_back(l);
+                }
+                // Each value from before the loop gets a phi of its own.
+                for (const auto& u : outside) {
+                    std::string l = "  %sp.h." + u.substr(1) + " = phi " + TypeOf(*defs[u]) + " ";
+                    bool first = true;
+                    for (const auto& pp : hpreds) {
+                        if (isResume(pp)) continue;
+                        l += (first ? "" : ", ") + std::string("[ ") + (hreg.count(pp) ? "%sp.h." + u.substr(1) : u) +
+                             ", " + pp + " ]";
+                        first = false;
+                    }
+                    for (size_t kk = 0; kk < resume.size(); ++kk) {
+                        l += (first ? "" : ", ") + std::string("[ %sp.o") + std::to_string(kk) + "." + u.substr(1) +
+                             ", %" + apred[kk] + " ]";
+                        first = false;
+                    }
+                    o.push_back(l);
+                }
+                std::vector<const llm::Instr*> rest;
+                for (const auto* i : instrs) if (!i->isPhi) rest.push_back(i);
+                instrs = rest;
+            }
+            for (const auto* i : instrs) {
+                if (skip.count(i)) continue;
+                std::string line = retarget(i->line, b);
+                if (trim(line) == "ret void") {
+                    rawStore(o, "%sp.tb", "0");
+                    line = "  br label %sp.ajoin";
+                }
+                o.push_back(inloop ? ren(line) : line);
+            }
+            if (&b == S) {
+                std::vector<std::string> tail = { "  br label %sp.atail", "", "sp.atail:" };
+                rawStore(tail, "%sp.tb", "1");
+                for (const auto& u : store['A']) {
+                    if (!dom[S->label].count(home[u])) continue;
+                    auto ws = toWords(tail, u, TypeOf(*defs[u]));
+                    for (size_t d = 0; d < ws.size(); ++d) rawStore(tail, addr(tail, field[u] + (unsigned)d), ws[d]);
+                }
+                std::vector<std::string> cl = carried;
+                for (const auto& u : looparr) if (!has(cl, u)) cl.push_back(u);
+                localCopy(tail, true, "sp.atail", cl);
+                for (const char* l : { "  br label %sp.ajoin", "", "sp.ajoin:" }) tail.push_back(l);
+                if (!saved.empty()) {
+                    tail.push_back(barrier);
+                    gsCopy(tail, true, "sp.ajoin");
+                }
+                tail.push_back("  ret void");
+                for (const auto& l : tail) o.push_back(ren(l));
+            }
+            o.push_back("");
+            std::vector<std::string> extra;
+            if (isAround(b.label) && !leaveBlock(b, extra)) return false;
+            for (size_t k = 0; k < past.size(); ++k)
+                if (past[k].first == b.label) pastBlock(k, extra);
+            for (const auto& l : extra) o.push_back(inloop ? ren(l) : l);
+        }
+        return true;
+    };
+
     std::vector<std::string> A;
-    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
-        const llm::Block& b = fn.blocks[bi];
-        if (R.count(b.label) && &b != S) continue;
-        if (b.label == P || Bpart.count(b.label)) continue;
-        if (b.index >= 0) A.push_back(header(b));
-        if (bi == 0) {
-            prologue(A);
-            rawStore(A, "%sp.tb", "0");
-        }
-        if (&b == S) {
-            for (size_t k = 0; k < b.instrs.size() && k < cut1; ++k) A.push_back(b.instrs[k].line);
-            A.push_back("  br label %sp.atail");
+    if (!loopH.empty()) {
+        if (!loopA(A)) return res;
+    } else {
+        for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+            const llm::Block& b = fn.blocks[bi];
+            if (R.count(b.label) && &b != S) continue;
+            if (b.label == P || Bpart.count(b.label)) continue;
+            if (b.index >= 0) A.push_back(header(b));
+            if (bi == 0) {
+                prologue(A);
+                rawStore(A, "%sp.tb", "0");
+            }
+            if (&b == S) {
+                for (size_t k = 0; k < b.instrs.size() && k < cut1; ++k) A.push_back(b.instrs[k].line);
+                A.push_back("  br label %sp.atail");
+                A.push_back("");
+                A.push_back("sp.atail:");
+                rawStore(A, "%sp.tb", "1");
+                for (const auto& u : store['A']) {
+                    if (!dom[S->label].count(home[u])) continue;   // read only on a path past P (0.87.0)
+                    auto ws = toWords(A, u, TypeOf(*defs[u]));
+                    for (size_t d = 0; d < ws.size(); ++d) rawStore(A, addr(A, field[u] + (unsigned)d), ws[d]);
+                }
+                localCopy(A, true, "sp.atail", carried);
+                for (const char* l : { "  br label %sp.ajoin", "", "sp.ajoin:" }) A.push_back(l);
+                if (!saved.empty()) {
+                    A.push_back(barrier);
+                    gsCopy(A, true, "sp.ajoin");
+                }
+                A.push_back("  ret void");
+            } else {
+                for (const auto& i : b.instrs) A.push_back(retarget(i.line, b));
+            }
             A.push_back("");
-            A.push_back("sp.atail:");
-            rawStore(A, "%sp.tb", "1");
-            for (const auto& u : store['A']) {
-                if (!dom[S->label].count(home[u])) continue;   // read only on a path past P (0.87.0)
-                auto ws = toWords(A, u, TypeOf(*defs[u]));
-                for (size_t d = 0; d < ws.size(); ++d) rawStore(A, addr(A, field[u] + (unsigned)d), ws[d]);
-            }
-            localCopy(A, true, "sp.atail", carried);
-            for (const char* l : { "  br label %sp.ajoin", "", "sp.ajoin:" }) A.push_back(l);
-            if (!saved.empty()) {
-                A.push_back(barrier);
-                gsCopy(A, true, "sp.ajoin");
-            }
-            A.push_back("  ret void");
-        } else {
-            for (const auto& i : b.instrs) A.push_back(retarget(i.line, b));
+            if (isAround(b.label) && !leaveBlock(b, A)) return res;
+            for (size_t k = 0; k < past.size(); ++k)
+                if (past[k].first == b.label) pastBlock(k, A);
         }
-        A.push_back("");
-        if (isAround(b.label) && !leaveBlock(b, A)) return res;
-        for (size_t k = 0; k < past.size(); ++k)
-            if (past[k].first == b.label) pastBlock(k, A);
+
     }
 
     // --- Q ---
@@ -1053,7 +1397,7 @@ SplitResult SplitAtQuery(const std::string& text) {
     }
     rawLoad(Bt, "%sp.tb", "%sp.al");
     for (const char* l : { "  %sp.alc = icmp ne i32 %sp.al, 0", "  br i1 %sp.alc, label %sp.bgo, label %sp.bret", "",
-                           "sp.bret:", "  ret void", "", "sp.bgo:" })
+                           "sp.bret:", loopH.empty() ? "  ret void" : "  br label %sp.bjoin", "", "sp.bgo:" })
         Bt.push_back(l);
     loadAll(Bt, 'B');
     localCopy(Bt, false, "sp.bgo", carry['B']);
@@ -1073,8 +1417,20 @@ SplitResult SplitAtQuery(const std::string& text) {
         Bt.push_back("  br label %" + P.substr(1));
         Bt.push_back("");
     }
+    // In a loop (0.88.0) B ends every way at sp.bjoin, which takes the
+    // barrier before groupshared memory is copied out: a return leaves the
+    // thread done, an edge back to H goes through its resume block.
+    auto bline = [&](std::string l, const std::string& label) {
+        if (loopH.empty()) { Bt.push_back(l); return; }
+        if (isResume(label)) l = relabel(l, loopH, "%sp.bres" + std::to_string(resumeIndex(label)));
+        if (trim(l) == "ret void") {
+            rawStore(Bt, "%sp.tb", "0");
+            l = "  br label %sp.bjoin";
+        }
+        Bt.push_back(l);
+    };
     Bt.push_back(header(*Pb));
-    for (const auto& i : Pb->instrs) if (!i.isPhi) Bt.push_back(i.line);
+    for (const auto& i : Pb->instrs) if (!i.isPhi) bline(i.line, P);
     Bt.push_back("");
     for (const auto& b : fn.blocks)
         if (Bpart.count(b.label) && b.label != P) {
@@ -1092,16 +1448,48 @@ SplitResult SplitAtQuery(const std::string& text) {
                     const std::regex pat("(,\\s*)" + esc + "(\\s*\\])");
                     l = std::regex_replace(l, pat, "$1%sp.bgx" + std::to_string(k) + "$2");
                 }
-                Bt.push_back(l);
+                bline(l, b.label);
             }
             Bt.push_back("");
         }
+    if (!loopH.empty()) {
+        for (size_t k = 0; k < resume.size(); ++k) {
+            // The edge k back to H: the resume code, H's phi values for this
+            // edge, the loop's local arrays, and another round wanted.
+            Bt.push_back("sp.bres" + std::to_string(k) + ":");
+            rawStore(Bt, "%sp.tb", std::to_string(rc0 + k));
+            std::set<std::string> got;
+            for (const auto* i : hphis)
+                for (const auto& in : i->phiIncoming) {
+                    const std::string n = llm::OperandName(in.first);
+                    if (in.second == resume[k] && !n.empty() && defs.count(n) && !got.count(n)) {
+                        got.insert(n);
+                        auto ws = toWords(Bt, n, TypeOf(*defs[n]));
+                        for (size_t d = 0; d < ws.size(); ++d) rawStore(Bt, addr(Bt, field[n] + (unsigned)d), ws[d]);
+                    }
+                }
+            std::vector<std::string> bl;
+            for (const auto& u : carry['B']) if (has(looparr, u)) bl.push_back(u);
+            localCopy(Bt, true, "sp.bres" + std::to_string(k), bl);
+            rawStore(Bt, "16", "1");
+            Bt.push_back("  br label %sp.bjoin");
+            Bt.push_back("");
+        }
+        Bt.push_back("sp.bjoin:");
+        if (!saved.empty()) {
+            Bt.push_back(barrier);
+            gsCopy(Bt, true, "sp.bjoin");
+        }
+        Bt.push_back("  ret void");
+        Bt.push_back("");
+    }
 
     res.K = K;
     res.G = G;
     for (int c = 0; c < 3; ++c) res.threads[c] = nt[c];
     res.stored = (unsigned)(store['A'].size() + store['Q'].size());
     for (const auto& x : saved) res.saved.push_back(x.g);
+    res.loops = !loopH.empty();
     if (!MakeModule(text, fn, A, sm66, &res.a, &res.error) || !MakeModule(text, fn, Q, sm66, &res.q, &res.error) ||
         !MakeModule(text, fn, Bt, sm66, &res.b, &res.error))
         return res;

@@ -51,7 +51,7 @@ _QUERY_OPS = set(range(178, 216))
 # Rebuilt where needed: handles, system values, constant buffer reads.
 _REBUILD_OPS = {57, 59, 160, 216, 217, 218, 93, 94, 95, 96}
 _BARRIER = 80
-_HDR = 16          # bytes of header: the group counts
+_HDR = 32          # bytes of header: the group counts, the round (0.88.0, at 12), again (at 16)
 
 
 def _type_of(instr):
@@ -193,10 +193,31 @@ def split(text):
     for l in R:
         if S.label not in dom[l]:
             raise Unsupported('a block of the query region the query does not dominate')
-    Bpart = _reach(fn, P)
+    # The query inside a loop (0.88.0): H, the header of the innermost loop
+    # holding the query and its exit. B runs from P to the end or back to H,
+    # and a thread at H resumes in the next round's A, which runs from H to
+    # the query again: every round is A, Q, B.
+    loop_h = None
+    if S.label in _reach(fn, P):
+        best = None
+        for h, _latch, body in fn.natural_loops():
+            if S.label in body and P in body and (best is None or len(body) < len(best[1])):
+                best = (h, body)
+        if best is None:
+            raise Unsupported('the query is reached again after its exit, outside any loop')
+        loop_h = best[0]
+        if loop_h == P or (loop_h in R and loop_h != S.label):
+            raise Unsupported('a query whose region ends at its loop\'s header')
+    Bpart = _reach(fn, P, loop_h)
     if Bpart & R or S.label in Bpart:
         raise Unsupported('the query region is reached again after its exit')
     Pb = fn.block(P)
+    # B's edges back to H, one resume code each.
+    resume = [b.label for b in fn.blocks if b.label in Bpart and loop_h in b.successors()] if loop_h else []
+    hreg = set(b.label for b in fn.blocks
+               if loop_h and b.label not in R and b.label not in Bpart and loop_h in dom[b.label])
+    if loop_h:
+        hreg.add(S.label)
 
     def part(b, k, i):
         if b.label in R:
@@ -231,6 +252,16 @@ def split(text):
     loads = {'Q': [], 'B': []}
     carry = {'Q': [], 'B': []}   # local arrays, by their alloca
 
+    def rebuildable(d):
+        """Made again in a later part rather than stored: a handle, a cbuffer
+        read, a thread or group id, an address in groupshared memory or in a
+        local array."""
+        return d.dxop in _REBUILD_OPS or (d.body.startswith('extractvalue ') and
+                                          defs.get(_operands(d, types)[0], d).dxop in _REBUILD_OPS) or \
+            (d.body.startswith('getelementptr ') and 'addrspace(3)' in d.body) or \
+            (d.body.startswith(('getelementptr ', 'bitcast ')) and
+             any(o in defs and defs[o].body.startswith('alloca ') for o in _operands(d, types)))
+
     def need(u, Y):
         d = defs.get(u)
         if d is None:
@@ -250,11 +281,7 @@ def split(text):
         # A groupshared address is rebuilt (B holds the same arrays, given
         # back from the group area when B reads one A wrote), and so is an
         # address in a local array.
-        if d.dxop in _REBUILD_OPS or (d.body.startswith('extractvalue ') and
-                                      defs.get(_operands(d, types)[0], d).dxop in _REBUILD_OPS) or \
-                (d.body.startswith('getelementptr ') and 'addrspace(3)' in d.body) or \
-                (d.body.startswith(('getelementptr ', 'bitcast ')) and
-                 any(o in defs and defs[o].body.startswith('alloca ') for o in _operands(d, types))):
+        if rebuildable(d):
             rebuild[Y].add(u)
             for o in _operands(d, types):
                 if o in defs:
@@ -289,6 +316,67 @@ def split(text):
             for u in operands(b, i):
                 if u in defs and where[id(defs[u])] != Y:
                     need(u, Y)
+
+    # The loop (0.88.0). What B stores on a resume edge: H's phi values for
+    # it, which B must have. What A reads inside the loop from before it:
+    # pure values are hoisted to A's entry, anything else gets a phi at H, the
+    # value itself on entering the loop and the stored one on a resume, so A
+    # stores it at every exit. A's local arrays used in the loop are carried
+    # from round to round.
+    hphis = [i for i in fn.block(loop_h).instrs if i.is_phi] if loop_h else []
+    if hphis and fn.block(loop_h) is S and cut1 < len(hphis):
+        raise Unsupported('a query among its loop header\'s phis')
+    for y in resume:
+        for i in hphis:
+            for v, blk in i.phi_incoming:
+                n = operand_name(v)
+                if blk == y and n and n in defs and where[id(defs[n])] != 'B':
+                    need(n, 'B')
+    hoist, outside, looparr = [], [], []
+
+    def hoist_chain(u):
+        if u in hoist:
+            return
+        d = defs[u]
+        for o in _operands(d, types):
+            if o in defs and home[o] not in hreg and where[id(defs[o])] == 'A':
+                if not (rebuildable(defs[o]) or defs[o].body.startswith('alloca ')):
+                    raise Unsupported('a value from before the loop the split cannot make again: %s' % o)
+                if not defs[o].body.startswith('alloca '):
+                    hoist_chain(o)
+        hoist.append(u)
+    if loop_h:
+        for b in fn.blocks:
+            if b.label not in hreg:
+                continue
+            for k, i in enumerate(b.instrs):
+                if b is S and k >= cut1:
+                    break
+                if b.label == loop_h and i.is_phi:
+                    continue
+                for u in _operands(i, types):
+                    if u not in defs or where[id(defs[u])] != 'A' or home[u] in hreg:
+                        continue
+                    d = defs[u]
+                    if d.body.startswith('alloca '):
+                        if _alloca_shape(d) is None:
+                            raise Unsupported('a local variable of a shape the split does not carry: %s'
+                                              % d.body[:60])
+                        if u not in looparr:
+                            looparr.append(u)
+                    elif rebuildable(d):
+                        hoist_chain(u)
+                    elif u not in outside:
+                        outside.append(u)
+        for u in list(store['A']):
+            if home[u] not in hreg and u not in outside and u not in hoist and not rebuildable(defs[u]):
+                outside.append(u)
+        for u in outside:
+            if _type_of(defs[u]) not in _DWORDS:
+                raise Unsupported('a value of type %s from before the loop is read inside it: %s'
+                                  % (_type_of(defs[u]), u))
+            if u not in store['A']:
+                store['A'].append(u)
     field, K = {}, 1
     for u in store['A'] + store['Q']:
         field[u] = K
@@ -302,7 +390,25 @@ def split(text):
             ty, n, el = _alloca_shape(defs[u])
             field[u] = K
             K += max(n, 1) * _DWORDS[el]
-    qout = [u for u in carry['Q'] if u in carry['B']]
+    for u in looparr:
+        if u not in field:
+            ty, n, el = _alloca_shape(defs[u])
+            field[u] = K
+            K += max(n, 1) * _DWORDS[el]
+    qout = [u for u in carry['Q'] if u in carry['B'] or u in looparr]
+    # H's phi values on each resume edge: a field per value B stores there.
+    rvals = []
+    for y in resume:
+        for i in hphis:
+            for v, blk in i.phi_incoming:
+                n = operand_name(v)
+                if blk == y and n and n in defs and n not in field and n not in rvals:
+                    if _type_of(defs[n]) not in _DWORDS:
+                        raise Unsupported('a value of type %s goes round the loop: %s' % (_type_of(defs[n]), n))
+                    rvals.append(n)
+    for u in rvals:
+        field[u] = K
+        K += _DWORDS[_type_of(defs[u])]
 
     # Groupshared arrays part B reads that part A wrote: saved per group.
     # DXC leaves every one a scalar or a one-dimensional array of scalars
@@ -325,7 +431,8 @@ def split(text):
                 texts['B'].append(i.body)
     saved, G = [], 0
     for g, ty, n, el in gs:
-        if any(g in l for l in texts['A']) and any(g in l for l in texts['B']):
+        inA, inB = any(g in l for l in texts['A']), any(g in l for l in texts['B'])
+        if (inA and inB) or (loop_h and (inA or inB)):   # in a loop, every round's parts
             saved.append((g, ty, n, el, G))
             G += max(n, 1) * _DWORDS[el]
 
@@ -442,6 +549,16 @@ def split(text):
                 raw_load(o, addr(o, field[u] + d), w)
                 ws.append(w)
             from_words(o, u, t, ws)
+
+    def load_as(o, u, name):
+        """Value u's field, loaded under another name."""
+        t = _type_of(defs[u])
+        ws = []
+        for d in range(_DWORDS[t]):
+            w = fresh('l')
+            raw_load(o, addr(o, field[u] + d), w)
+            ws.append(w)
+        from_words(o, name, t, ws)
 
     def copy_array(o, out, pred, base, g, ty, n, el, off, strided, asp):
         """Copies one array (or scalar, n 0) between memory and the scratch
@@ -561,11 +678,11 @@ def split(text):
         o = ['sp.lx%d:' % k]
         raw_store(o, '%sp.tb', '%d' % (3 + k))
         for u in store['A']:
-            if u in loads['B'] and home[u] in dom[x]:
+            if (u in loads['B'] or u in outside) and home[u] in dom[x]:
                 ws = to_words(o, u, _type_of(defs[u]))
                 for d, w in enumerate(ws):
                     raw_store(o, addr(o, field[u] + d), w)
-        local_copy(o, True, 'sp.lx%d' % k, carry['B'])
+        local_copy(o, True, 'sp.lx%d' % k, carry['B'] + [u for u in looparr if u not in carry['B']])
         o += ['  br label %sp.ajoin', '']
         return o
 
@@ -575,7 +692,7 @@ def split(text):
         o = ['sp.lv%d:' % around.index(b.label)]
         raw_store(o, '%sp.tb', '2')
         for u in store['A']:
-            if u not in loads['B']:
+            if u not in loads['B'] and u not in outside:
                 continue
             if home[u] not in dom[b.label]:
                 continue   # not read on this path: past it, past_block's edge
@@ -590,47 +707,163 @@ def split(text):
             ws = to_words(o, vals[0].strip(), _type_of(d))
             for k, w in enumerate(ws):
                 raw_store(o, addr(o, field[u] + k), w)
-        local_copy(o, True, 'sp.lv%d' % around.index(b.label), carry['B'])
+        local_copy(o, True, 'sp.lv%d' % around.index(b.label),
+                   carry['B'] + [u for u in looparr if u not in carry['B']])
         o += ['  br label %sp.ajoin', '']
         return o
 
     # --- A ---
-    A = []
-    for bi, b in enumerate(fn.blocks):
-        if b.label in R and b is not S:
-            continue
-        if b.label == P or b.label in Bpart:
-            continue
-        if b.header_line:
-            A.append(b.header_line)
-        if bi == 0:
-            prologue(A)
-            raw_store(A, '%sp.tb', '0')
-        if b is S:
-            A += body_lines(b, lambda k, i: k < cut1)
-            A.append('  br label %sp.atail')
-            A += ['', 'sp.atail:']
-            raw_store(A, '%sp.tb', '1')
-            for u in store['A']:
-                if home[u] not in dom[S.label]:
-                    continue   # read only on a path past P (0.87.0)
-                ws = to_words(A, u, _type_of(defs[u]))
-                for d, w in enumerate(ws):
-                    raw_store(A, addr(A, field[u] + d), w)
-            local_copy(A, True, 'sp.atail', carried)
-            A += ['  br label %sp.ajoin', '', 'sp.ajoin:']
-            if saved:
-                A.append(barrier)
-                gs_copy(A, True, 'sp.ajoin')
-            A.append('  ret void')
-        else:
-            A += [retarget(l, b) for l in body_lines(b, lambda k, i: True)]
-        A.append('')
-        if b.label in around:
-            A += leave_block(b)
-        for k, (x, _t) in enumerate(past):
-            if x == b.label:
-                A += past_block(k)
+    rc0 = 3 + len(past)   # the first resume code
+
+    def loop_a():
+        """A in a loop (0.88.0): its own entry, holding the local arrays, the
+        prologue and the pure values the loop reads from before it, then the
+        round: the first enters at the shader's entry, a later one copies
+        groupshared memory in and resumes each thread a resume edge left at H,
+        through a block standing in for that edge in H's phis."""
+        ren_pat = re.compile('(%s)(?![\\w.$-])' % '|'.join(re.escape(u) for u in sorted(outside, key=len, reverse=True))) \
+            if outside else None
+
+        def ren(line):
+            return ren_pat.sub(lambda m: '%sp.h.' + m.group(1)[1:], line) if ren_pat else line
+        skip = set(id(defs[u]) for u in hoist)
+        allocas = [i for b in fn.blocks for i in b.instrs if i.body.startswith('alloca ')]
+        skip |= set(id(i) for i in allocas)
+        o = ['sp.aentry:'] + [i.line for i in allocas]
+        prologue(o)
+        o += [defs[u].line for u in hoist]
+        raw_load(o, '12', '%sp.rd')
+        o += ['  %sp.rc = icmp eq i32 %sp.rd, 0', '  br i1 %sp.rc, label %sp.afirst, label %sp.aresume', '',
+              'sp.afirst:']
+        raw_store(o, '%sp.tb', '0')
+        entry = fn.blocks[0]
+        elab = entry.label[1:] if entry.header_line else 'sp.a0'
+        o += ['  br label %%%s' % elab, '', 'sp.aresume:']
+        if saved:
+            gs_copy(o, False, 'sp.aresume')
+            o.append(barrier)
+        raw_load(o, '%sp.tb', '%sp.al')
+        o.append('  switch i32 %%sp.al, label %%sp.ajoin [ %s ]'
+                 % ' '.join('i32 %d, label %%sp.ares%d' % (rc0 + k, k) for k in range(len(resume))))
+        apred = []
+        for k, y in enumerate(resume):
+            o += ['', 'sp.ares%d:' % k]
+            got = set()
+            for i in hphis:
+                for v, blk in i.phi_incoming:
+                    n = operand_name(v)
+                    if blk == y and n and n in defs and n not in got:
+                        got.add(n)
+                        load_as(o, n, '%%sp.r%d.%s' % (k, n[1:]))
+            for u in outside:
+                load_as(o, u, '%%sp.o%d.%s' % (k, u[1:]))
+            pr = local_copy(o, False, 'sp.ares%d' % k, looparr)
+            o.append('  br label %s' % loop_h)
+            apred.append(pr)
+        o.append('')
+        hpreds = fn.preds()[loop_h]
+        for bi, b in enumerate(fn.blocks):
+            if b.label in R and b is not S:
+                continue
+            if b.label == P or b.label in Bpart:
+                continue
+            o.append(b.header_line if b.header_line else 'sp.a0:')
+            inloop = b.label in hreg
+            instrs = [i for k, i in enumerate(b.instrs) if not (b is S and k >= cut1)]
+            if b.label == loop_h:
+                for i in instrs:
+                    if not i.is_phi:
+                        continue
+                    ins = []
+                    for v, blk in i.phi_incoming:
+                        if blk in resume:
+                            kk = resume.index(blk)
+                            n = operand_name(v)
+                            ins.append(('%%sp.r%d.%s' % (kk, n[1:]) if n and n in defs else v.strip(), '%' + apred[kk]))
+                        else:
+                            ins.append((ren(v.strip()) if blk in hreg else v.strip(), blk))
+                    o.append('%s %s' % (i.line[:i.line.index('[')].rstrip(),
+                                        ', '.join('[ %s, %s ]' % x for x in ins)))
+                # Each value from before the loop gets a phi of its own.
+                for u in outside:
+                    ins = ['[ %s, %s ]' % (u if pp not in hreg else '%sp.h.' + u[1:], pp)
+                           for pp in hpreds if pp not in resume]
+                    ins += ['[ %%sp.o%d.%s, %%%s ]' % (kk, u[1:], apred[kk]) for kk in range(len(resume))]
+                    o.append('  %%sp.h.%s = phi %s %s' % (u[1:], _type_of(defs[u]), ', '.join(ins)))
+                instrs = [i for i in instrs if not i.is_phi]
+            for i in instrs:
+                if id(i) in skip:
+                    continue
+                line = retarget(i.line, b)
+                if line.strip() == 'ret void':
+                    raw_store(o, '%sp.tb', '0')
+                    line = '  br label %sp.ajoin'
+                o.append(ren(line) if inloop else line)
+            if b is S:
+                tail = ['  br label %sp.atail', '', 'sp.atail:']
+                raw_store(tail, '%sp.tb', '1')
+                for u in store['A']:
+                    if home[u] not in dom[S.label]:
+                        continue
+                    ws = to_words(tail, u, _type_of(defs[u]))
+                    for d, w in enumerate(ws):
+                        raw_store(tail, addr(tail, field[u] + d), w)
+                local_copy(tail, True, 'sp.atail', carried + [u for u in looparr if u not in carried])
+                tail += ['  br label %sp.ajoin', '', 'sp.ajoin:']
+                if saved:
+                    tail.append(barrier)
+                    gs_copy(tail, True, 'sp.ajoin')
+                tail.append('  ret void')
+                o += [ren(l) for l in tail]
+            o.append('')
+            extra = []
+            if b.label in around:
+                extra += leave_block(b)
+            for k, (x, _t) in enumerate(past):
+                if x == b.label:
+                    extra += past_block(k)
+            o += [ren(l) for l in extra] if inloop else extra
+        return o
+
+    if loop_h:
+        A = loop_a()
+    else:
+        A = []
+        for bi, b in enumerate(fn.blocks):
+            if b.label in R and b is not S:
+                continue
+            if b.label == P or b.label in Bpart:
+                continue
+            if b.header_line:
+                A.append(b.header_line)
+            if bi == 0:
+                prologue(A)
+                raw_store(A, '%sp.tb', '0')
+            if b is S:
+                A += body_lines(b, lambda k, i: k < cut1)
+                A.append('  br label %sp.atail')
+                A += ['', 'sp.atail:']
+                raw_store(A, '%sp.tb', '1')
+                for u in store['A']:
+                    if home[u] not in dom[S.label]:
+                        continue   # read only on a path past P (0.87.0)
+                    ws = to_words(A, u, _type_of(defs[u]))
+                    for d, w in enumerate(ws):
+                        raw_store(A, addr(A, field[u] + d), w)
+                local_copy(A, True, 'sp.atail', carried)
+                A += ['  br label %sp.ajoin', '', 'sp.ajoin:']
+                if saved:
+                    A.append(barrier)
+                    gs_copy(A, True, 'sp.ajoin')
+                A.append('  ret void')
+            else:
+                A += [retarget(l, b) for l in body_lines(b, lambda k, i: True)]
+            A.append('')
+            if b.label in around:
+                A += leave_block(b)
+            for k, (x, _t) in enumerate(past):
+                if x == b.label:
+                    A += past_block(k)
 
     # --- Q ---
     Q = ['sp.qentry:'] + [defs[u].line for u in carry['Q']]
@@ -679,7 +912,7 @@ def split(text):
         Bt.append(barrier)
     raw_load(Bt, '%sp.tb', '%sp.al')
     Bt += ['  %sp.alc = icmp ne i32 %sp.al, 0', '  br i1 %sp.alc, label %sp.bgo, label %sp.bret', '',
-           'sp.bret:', '  ret void', '', 'sp.bgo:']
+           'sp.bret:', '  br label %sp.bjoin' if loop_h else '  ret void', '', 'sp.bgo:']
     load_all(Bt, 'B')
     local_copy(Bt, False, 'sp.bgo', carry['B'])
     rebuilt(Bt, 'B')
@@ -691,7 +924,22 @@ def split(text):
         Bt += ['', Pb.header_line]
     else:
         Bt += ['  br label %%%s' % P[1:], '', Pb.header_line]
-    Bt += [i.line for i in Pb.instrs if not i.is_phi]
+    def bloop(lines, label):
+        """In a loop (0.88.0) B ends every way at sp.bjoin, which takes the
+        barrier before groupshared memory is copied out: a return leaves the
+        thread done, an edge back to H goes through its resume block."""
+        if not loop_h:
+            return lines
+        out = []
+        for l in lines:
+            if label in resume:
+                l = re.sub(r'label %s(?![\w.$-])' % re.escape(loop_h), 'label %%sp.bres%d' % resume.index(label), l)
+            if l.strip() == 'ret void':
+                raw_store(out, '%sp.tb', '0')
+                l = '  br label %sp.bjoin'
+            out.append(l)
+        return out
+    Bt += bloop([i.line for i in Pb.instrs if not i.is_phi], P)
     Bt.append('')
     for b in fn.blocks:
         if b.label in Bpart and b.label != P:
@@ -701,11 +949,34 @@ def split(text):
                 if t == b.label:   # T's phis: the A block's edge comes from sp.bgxK now
                     lines = [re.sub(r'(,\s*)%s(\s*\])' % re.escape(x), r'\g<1>%%sp.bgx%d\g<2>' % k, l)
                              if l.lstrip().startswith('%') and ' = phi ' in l else l for l in lines]
-            Bt += lines
+            Bt += bloop(lines, b.label)
             Bt.append('')
+    if loop_h:
+        for k, y in enumerate(resume):
+            # The edge k back to H: the resume code, H's phi values for this
+            # edge, the loop's local arrays, and another round wanted.
+            Bt.append('sp.bres%d:' % k)
+            raw_store(Bt, '%sp.tb', '%d' % (rc0 + k))
+            got = set()
+            for i in hphis:
+                for v, blk in i.phi_incoming:
+                    n = operand_name(v)
+                    if blk == y and n and n in defs and n not in got:
+                        got.add(n)
+                        ws = to_words(Bt, n, _type_of(defs[n]))
+                        for d, w in enumerate(ws):
+                            raw_store(Bt, addr(Bt, field[n] + d), w)
+            local_copy(Bt, True, 'sp.bres%d' % k, [u for u in carry['B'] if u in looparr])
+            raw_store(Bt, '16', '1')
+            Bt += ['  br label %sp.bjoin', '']
+        Bt.append('sp.bjoin:')
+        if saved:
+            Bt.append(barrier)
+            gs_copy(Bt, True, 'sp.bjoin')
+        Bt += ['  ret void', '']
 
     info = {'K': K, 'G': G, 'numthreads': nt, 'stored': len(store['A']) + len(store['Q']),
-            'saved': [g for g, _t, _n, _e, _o in saved]}
+            'saved': [g for g, _t, _n, _e, _o in saved], 'loop': bool(loop_h)}
     return (_module(text, fn, A, sm66), _module(text, fn, Q, sm66), _module(text, fn, Bt, sm66), info)
 
 

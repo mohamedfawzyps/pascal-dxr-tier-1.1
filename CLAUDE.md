@@ -165,6 +165,14 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.88.0: PLAN STEP 5 e, THE QUERY INSIDE A LOOP.** Rounds of A, Q, B at
+submit, a flag read back after each B (any thread went round), a wait on
+the fence between rounds. A gets its own entry and resumes threads at the
+loop header H from B's back edges; values from before the loop reach the
+loop through phis at H, pure ones hoisted. Header 32 bytes. 4 dispatch
+cases match (groups leave in different rounds), poison 6 diverges. NEXT:
+step 5 f (a barrier or wave op inside the query region).
+
 **0.87.0: PLAN STEP 5 d, A PATH AROUND THE QUERY REJOINING PAST P.** The
 else of an `if` holding the query: the edge goes through a block of A
 storing alive 3 + k, and B switches on the flag, resuming at the join

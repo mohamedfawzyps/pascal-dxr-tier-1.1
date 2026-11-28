@@ -524,7 +524,13 @@ $cases = @(
     # holding the query.
     @{ name = 'splitpast'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_past.hlsl'); desc = 'an else-branch joining after the query rejoins, and a path around to P' },
     @{ name = 'splitpastsm66'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_past_sm66.hlsl', '--mixed', '--contrib'); desc = 'the same at 6.6 on a mixed scene' },
-    @{ name = 'splitpastind'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_past.hlsl', '--indirect'); desc = 'the same, dispatched indirectly' }
+    @{ name = 'splitpastind'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_past.hlsl', '--indirect'); desc = 'the same, dispatched indirectly' },
+    # The query inside a loop (0.88.0): rounds of A, Q, B at submit until no
+    # thread goes round; groups leave the loop in different rounds.
+    @{ name = 'splitloop'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_loop.hlsl'); desc = 'the query in a loop, 1 to 3 iterations a group, groupshared exchanged between them' },
+    @{ name = 'splitloopsm66'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_loop_sm66.hlsl', '--mixed', '--contrib'); desc = 'the same at 6.6 on a mixed scene' },
+    @{ name = 'splitloopind'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_loop.hlsl', '--indirect'); desc = 'the same, dispatched indirectly' },
+    @{ name = 'splitloopstale'; pat = 'alpha'; extra = @('--cs', 'phase5\cases\split\gs_loop.hlsl', '--rebuild', '--gpuinst'); desc = 'the same, its scene GPU-written and rebuilt' }
 )
 
 $failed = 0
@@ -760,8 +766,10 @@ foreach ($p in @('1', '2')) {
 # =3: a path around the query stores the alive flag 1, so Q runs for it.
 # =4: Q does not copy out the local arrays it may write.
 # =5: a path past P stores the alive flag 2, so B resumes it at P.
+# =6: a split in a loop gets no round after the first.
 foreach ($pf in @(@('3', 'gs_around'), @('3', 'gs_around_sm66'), @('4', 'gs_shapes'), @('4', 'gs_shapes_sm66'),
-                  @('5', 'gs_past'), @('5', 'gs_past_sm66'))) {
+                  @('5', 'gs_past'), @('5', 'gs_past_sm66'), @('6', 'gs_loop'), @('6', 'gs_loop_sm66'),
+                  @('1', 'gs_loop'), @('2', 'gs_loop_sm66'))) {
     $p = $pf[0]; $f = $pf[1]
     $x = @('--cs', "phase5\cases\split\$f.hlsl")
     & .\raytest.exe warp rayquery alpha dp_sp_a.bin @x | Out-Null

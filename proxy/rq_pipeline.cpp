@@ -818,9 +818,11 @@ static std::shared_ptr<Dxr11RayQueryPso::SplitParts> MakeSplit(
     sp->K = s.K;
     sp->G = s.G;
     sp->NT = s.threads[0] * s.threads[1] * s.threads[2];
+    sp->loops = s.loops;
     ProxyLog("[dxr-tier-11-proxy-log] RayQuery compute shader beside groupshared memory, barriers or "
-             "wave ops SPLIT at its query: %u dwords a thread (%u values), %u a group%s\n",
-             s.K, s.stored, s.G, s.saved.empty() ? "" : " (groupshared saved across the query)");
+             "wave ops SPLIT at its query: %u dwords a thread (%u values), %u a group%s%s\n",
+             s.K, s.stored, s.G, s.saved.empty() ? "" : " (groupshared saved across the query)",
+             s.loops ? ", in a loop: rounds at submit" : "");
     return sp;
 }
 

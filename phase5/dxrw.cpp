@@ -164,8 +164,9 @@ int main(int argc, char** argv) {
         }
         std::string saved;
         for (const auto& n : s.saved) saved += (saved.empty() ? "" : ", ") + n;
-        std::printf("split %s: %u dwords a thread (%u values stored), %u a group (%s)\n", argv[2], s.K,
-                    s.stored, s.G, saved.empty() ? "no groupshared saved" : saved.c_str());
+        std::printf("split %s: %u dwords a thread (%u values stored), %u a group (%s)%s\n", argv[2], s.K,
+                    s.stored, s.G, saved.empty() ? "no groupshared saved" : saved.c_str(),
+                    s.loops ? ", in a loop" : "");
         return 0;
     }
     if (argc >= 6 && std::string(argv[1]) == "pointraygen") {

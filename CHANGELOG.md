@@ -24,6 +24,49 @@ not.
 
 ---
 
+## 0.88.0
+
+**Plan step 5 e, first item: the query inside a loop, beside groupshared
+memory and barriers.** Refused by name until now ("the query region is
+reached again after its exit").
+
+- **Rounds.** H is the header of the innermost loop holding the query and
+  its exit. B runs from P to the end or back to H; a thread at H resumes in
+  the next round's A, which runs from H to the query again. Every round is
+  A, Q, B, with the same three shaders. How many rounds only the GPU knows,
+  so a split in a loop runs at submit: after each round's B the shim reads a
+  flag back (any thread went round) and runs another while it is set,
+  waiting on its fence between rounds. A direct dispatch is queued for
+  submit like a deferred one; an indirect one already was. Cut off, named,
+  past 65536 rounds.
+- **A** gets an entry of its own holding the local arrays, the prologue
+  and the pure values the loop reads from before it (hoisted there), then
+  the round from the header: the first enters at the shader's entry; a later
+  one copies groupshared memory in and switches on the alive flag into a
+  resume block per edge back to H, which loads that edge's phi values and
+  stands in for it in H's phis. **A value from before the loop read inside
+  it** gets a phi at H, the value itself on entering the loop and the stored
+  one on a resume, so A stores it at every exit; a local array the loop uses
+  is carried from round to round.
+- **B** ends every way at a join that takes the barrier before groupshared
+  memory is copied out (a return leaves the thread done, alive 0); an edge
+  back to H goes through a block storing its resume code, H's phi values for
+  that edge and the loop's local arrays, and setting the flag. In a loop
+  every groupshared array A or B uses is saved. The header grows to 32
+  bytes: the group counts, the round, the flag. Both rewriters,
+  byte-identical, `dxrw split` says "in a loop".
+- **Tests.** `gs_loop` (1 to 3 iterations a group, so groups leave in
+  different rounds; each ray offset by a neighbour's previous hit exchanged
+  through groupshared memory across two barriers; a value from before the
+  loop read in it), at 6.5 and 6.6. Dispatch suite: `splitloop`,
+  `splitloopsm66` (mixed scene), `splitloopind`, `splitloopstale` (scene
+  GPU-written and rebuilt), all match WARP; 3 rounds counted where 3
+  iterations run. `DXR_TIER11_SPLITPOISON=6` (no round after the first)
+  diverges, and so do 1 and 2 on it. Rewriter checks 123 of 123; dispatch
+  suite 181 of 181 plus every gate.
+- Escher: all 845 dumped Unreal shader inputs lower byte-identically to
+  0.87.0.
+
 ## 0.87.0
 
 **Plan step 5 d, first item: a path around the query that rejoins past

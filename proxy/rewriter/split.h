@@ -21,6 +21,7 @@ struct SplitResult {
     unsigned threads[3] = { 1, 1, 1 };
     unsigned stored = 0;
     std::vector<std::string> saved;
+    bool loops = false;      // the query in a loop: A, Q, B repeat until no thread goes round (0.88.0)
 };
 
 SplitResult SplitAtQuery(const std::string& text);

@@ -128,8 +128,9 @@ def cmd_split(src, a, q, b):
         with io.open(path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(t)
     i = parts[3]
-    print('split %s: %d dwords a thread (%d values stored), %d a group (%s)'
-          % (src, i['K'], i['stored'], i['G'], ', '.join(i['saved']) or 'no groupshared saved'))
+    print('split %s: %d dwords a thread (%d values stored), %d a group (%s)%s'
+          % (src, i['K'], i['stored'], i['G'], ', '.join(i['saved']) or 'no groupshared saved',
+             ', in a loop' if i.get('loop') else ''))
     return 0
 
 

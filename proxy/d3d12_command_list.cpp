@@ -356,6 +356,9 @@ namespace {
 // DXR_TIER11_SPLITPOISON, for the suite's sensitivity check: 1 tells part B
 // one group fewer a row (it reads other threads' values, every slot still in
 // the buffer), 2 skips part A.
+// Rounds of a split in a loop before it is cut off, named (0.88.0).
+const UINT kSplitRounds = 65536;
+
 int SplitPoison() {
     static const int poison = [] {
         char v[8] = {};
@@ -385,7 +388,7 @@ void SplitUavBarrier(ID3D12GraphicsCommandList4* cl) {
 
 void SplitHeader(ID3D12GraphicsCommandList4* cl, ID3D12Resource* scratch, UINT n, const UINT* v) {
     SplitTransition(cl, scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER hdr[3];
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER hdr[5];
     for (UINT i = 0; i < n; ++i) {
         hdr[i].Dest = scratch->GetGPUVirtualAddress() + 4 * i;
         hdr[i].Value = v[i];
@@ -402,7 +405,7 @@ void SplitHeader(ID3D12GraphicsCommandList4* cl, ID3D12Resource* scratch, UINT n
 static ID3D12Resource* SplitScratch(ID3D12Device* dev, Dxr11RayQueryPso::SplitParts& sp,
                                     const Dxr11Bindings& app, UINT x, UINT y, UINT z, const void* owner,
                                     Dxr11Bindings* ext) {
-    const UINT64 bytes = 16 + (UINT64)x * y * z * ((UINT64)sp.NT * sp.K + sp.G) * 4;
+    const UINT64 bytes = 32 + (UINT64)x * y * z * ((UINT64)sp.NT * sp.K + sp.G) * 4;   // a 32-byte header
     ID3D12Resource* scratch = nullptr;
     const char* refuse = nullptr;
     if (bytes > 0xFFFFFFF0ull)
@@ -428,12 +431,14 @@ static ID3D12Resource* SplitScratch(ID3D12Device* dev, Dxr11RayQueryPso::SplitPa
     return scratch;
 }
 
-// Before the query part: the group counts into the header, the extended
+// Before the query part: the group counts, the round and a cleared "again"
+// flag into the header (0.88.0: rounds of a query in a loop), the extended
 // bindings, part A.
 static void SplitBefore(ID3D12GraphicsCommandList4* cl, Dxr11RayQueryPso::SplitParts& sp,
-                        ID3D12Resource* scratch, const Dxr11Bindings& ext, UINT x, UINT y, UINT z) {
-    const UINT counts[3] = { x, y, z };
-    SplitHeader(cl, scratch, 3, counts);
+                        ID3D12Resource* scratch, const Dxr11Bindings& ext, UINT x, UINT y, UINT z,
+                        UINT round) {
+    const UINT counts[5] = { x, y, z, round, 0 };
+    SplitHeader(cl, scratch, 5, counts);
     ext.Replay(cl);
     cl->SetPipelineState(sp.a);
     if (SplitPoison() != 2) cl->Dispatch(x, y, z);
@@ -460,6 +465,18 @@ static void SplitAfter(ID3D12GraphicsCommandList4* cl, Dxr11RayQueryPso::SplitPa
 void Dxr11CommandList::DispatchSplit(UINT x, UINT y, UINT z) {
     const std::shared_ptr<Dxr11RayQueryPso::SplitParts> sp = m_rqPso->Split();
     if (!x || !y || !z) return;
+    // The query in a loop (0.88.0): rounds of A, Q and B until no thread goes
+    // round, which only the GPU knows, so all of it runs at submit.
+    if (sp->loops) {
+        if (!QueueSplitLoop(x, y, z)) {
+            dstats::Add(dstats::kRefusedSplit);
+            static LONG once = 0;
+            if (InterlockedCompareExchange(&once, 1, 0) == 0)
+                ProxyLog("[dxr-tier-11-proxy-log] split RayQuery dispatch in a loop REFUSED: it could not be "
+                         "queued to submit (its scene never seen being built). Nothing is drawn for it.\n");
+        }
+        return;
+    }
     Dxr11Bindings ext;
     ID3D12Resource* scratch = SplitScratch(RealDevice(), *sp, m_bindings, x, y, z, this, &ext);
     if (!scratch) return;
@@ -469,7 +486,7 @@ void Dxr11CommandList::DispatchSplit(UINT x, UINT y, UINT z) {
     // itself at submit) replays these.
     const Dxr11Bindings app = m_bindings;
     m_bindings = ext;
-    SplitBefore(m_real, *sp, scratch, ext, x, y, z);
+    SplitBefore(m_real, *sp, scratch, ext, x, y, z, 0);
     DispatchLowered(x, y, z);
     WorkBarrier();   // a query deferred to submit: B in the segment after it
     SplitAfter(m_real, *sp, scratch, ext, x, y, z, this);
@@ -1718,6 +1735,28 @@ bool Dxr11CommandList::QueueIndirectCompute(ID3D12CommandSignature* sig,
 // A direct Dispatch of a lowered pipeline whose scene is not read from its
 // latest build: queued like an indirect one, so at submit that build has run
 // and its instances can be read (0.52.0).
+// A direct dispatch of a split pipeline in a loop (0.88.0): queued like an
+// indirect one, its group counts known, and drawn at submit in rounds.
+bool Dxr11CommandList::QueueSplitLoop(UINT x, UINT y, UINT z) {
+    if (!RealDevice() || !m_allocator || !m_rqPso) return false;
+    Dxr11PendingDispatch pend;
+    pend.rq = m_rqPso;
+    pend.rqRef = static_cast<ID3D12PipelineState*>(m_rqPso);
+    pend.rqExact = RayQueryScenes(m_rqPso, &pend.rqScenes);
+    if (pend.rqExact) ScenesSel(m_rqPso->Scenes(), m_bindings, &pend.rqSel);
+    for (auto a : pend.rqScenes) {
+        pend.rqBuilds.push_back(astrack::LatestBuild(a));
+        if (!pend.rqBuilds.back()) return false;   // never seen being built
+    }
+    pend.rqDirect = true;
+    pend.rqGroups[0] = x; pend.rqGroups[1] = y; pend.rqGroups[2] = z;
+    pend.rqSplit = true;
+    pend.bindings = m_bindings;
+    pend.bindings.Retain();
+    m_openPendings.push_back(pend);
+    return true;
+}
+
 bool Dxr11CommandList::QueueStaleCompute(UINT x, UINT y, UINT z,
                                          const std::vector<D3D12_GPU_VIRTUAL_ADDRESS>& scenes) {
     if (!RealDevice() || !m_allocator || !m_rqPso) return false;
@@ -1964,28 +2003,35 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
 
             // Take a dispatch list the GPU has finished with, or make a new one.
             // Nothing blocks here: the pool is checked against the fence value
-            // recorded when each list was last submitted.
-            Dxr11DispatchList* slot = nullptr;
-            const UINT64 done = m_fence->GetCompletedValue();
-            for (Dxr11DispatchList& d : m_dispatchPool)
-                if (d.fenceValue <= done) { slot = &d; break; }
-            if (!slot) {
-                Dxr11DispatchList fresh;
-                if (FAILED(dev->CreateCommandAllocator(m_real->GetType(), IID_PPV_ARGS(&fresh.alloc)))) {
-                    ProxyLog("[dxr-tier-11-proxy-log] split submit: allocator creation failed\n");
-                    continue;
+            // recorded when each list was last submitted. An index, since a
+            // split in a loop takes more than one (0.88.0) and the pool grows.
+            auto takeSlot = [&]() -> int {
+                int si = -1;
+                const UINT64 done = m_fence->GetCompletedValue();
+                for (size_t k = 0; k < m_dispatchPool.size(); ++k)
+                    if (m_dispatchPool[k].fenceValue <= done) { si = (int)k; break; }
+                if (si < 0) {
+                    Dxr11DispatchList fresh;
+                    if (FAILED(dev->CreateCommandAllocator(m_real->GetType(), IID_PPV_ARGS(&fresh.alloc)))) {
+                        ProxyLog("[dxr-tier-11-proxy-log] split submit: allocator creation failed\n");
+                        return -1;
+                    }
+                    m_dispatchPool.push_back(fresh);
+                    si = (int)m_dispatchPool.size() - 1;
                 }
-                m_dispatchPool.push_back(fresh);
-                slot = &m_dispatchPool.back();
-            }
-
-            slot->list.Reset();
-            if (FAILED(slot->alloc->Reset()) ||
-                FAILED(dev->CreateCommandList(0, m_real->GetType(), slot->alloc.Get(),
-                                              nullptr, IID_PPV_ARGS(&slot->list)))) {
-                ProxyLog("[dxr-tier-11-proxy-log] split submit: dispatch list creation failed\n");
-                continue;
-            }
+                Dxr11DispatchList& s = m_dispatchPool[si];
+                s.list.Reset();
+                if (FAILED(s.alloc->Reset()) ||
+                    FAILED(dev->CreateCommandList(0, m_real->GetType(), s.alloc.Get(),
+                                                  nullptr, IID_PPV_ARGS(&s.list)))) {
+                    ProxyLog("[dxr-tier-11-proxy-log] split submit: dispatch list creation failed\n");
+                    return -1;
+                }
+                return si;
+            };
+            int si = takeSlot();
+            if (si < 0) continue;
+            Dxr11DispatchList* slot = &m_dispatchPool[si];
 
             // An indirect dispatch of a split pipeline (0.84.0): A before the
             // query part and B after it, all on this list, the query part on
@@ -1997,46 +2043,78 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                                                         groups[2], slot->list.Get(), &ext)
                                          : nullptr;
             const Dxr11Bindings& pq = sp ? ext : pend.bindings;
-            if (sp && scratch) SplitBefore(slot->list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2]);
+            if (sp && scratch) SplitBefore(slot->list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], 0);
             else pend.bindings.Replay(slot->list.Get());
             if (pend.rq && !pend.rqDirect) dstats::Add(dstats::kIndirect);
-            if (sp && !scratch) {
-                // Refused, logged: nothing is drawn for it.
-            } else if (pend.rq && rqOwn) {
-                ID3D12GraphicsCommandList4* sl = slot->list.Get();
-                const Dxr11Bindings& pb = pq;
-                std::vector<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, UINT64>> builds;
-                for (size_t k = 0; k < pend.rqScenes.size() && k < pend.rqBuilds.size(); ++k)
-                    builds.push_back({ pend.rqScenes[k], pend.rqBuilds[k] });
-                if (!RayQueryOwn(pend.rq, sl, groups[0], groups[1], groups[2], pend.rqSel, &builds,
-                                 sl, [sl, &pb] { pb.Replay(sl); }, pb.heaps, rqLayout, rqConflict) &&
-                    rqLayout < 0)
-                    pend.rq->DispatchAsRays(sl, groups[0], groups[1], groups[2],
-                                            astrack::RecordKinds(&pend.rqScenes), sl, &pend.rqScenes);
-            } else if (pend.rq)
-                pend.rq->DispatchAsRays(slot->list.Get(), groups[0], groups[1], groups[2],
-                                        astrack::RecordKinds(pend.rqExact ? &pend.rqScenes : nullptr),
-                                        slot->list.Get(), pend.rqExact ? &pend.rqScenes : nullptr);
-            else if (std::shared_ptr<gidx::Info> gi =
-                         pend.giScenesSet ? gidx::Get(pend.bindings.stateObject) : nullptr) {
-                Microsoft::WRL::ComPtr<ID3D12Device5> dev5;
-                slot->list->GetDevice(IID_PPV_ARGS(&dev5));
-                ID3D12GraphicsCommandList4* sl = slot->list.Get();
-                const Dxr11Bindings& pb = pend.bindings;
-                DispatchGeometryIndex(sl, dev5.Get(), *gi, pb.stateObject, pend.giScenes,
-                                      pend.giExact, pend.giSel, DispatchPairs(*gi, pb, desc), sl, desc,
-                                      pb.heaps,
-                                      [sl, &pb] { pb.Replay(sl); });
-            } else if (std::shared_ptr<rgq::Info> rgi = rgq::Get(pend.bindings.stateObject)) {
-                // An indirect dispatch of a RayQuery raygen's pipeline (0.81.0).
-                ID3D12GraphicsCommandList4* sl = slot->list.Get();
-                const Dxr11Bindings& pb = pend.bindings;
-                DispatchRaygenQuery(sl, *rgi, pb, desc, sl, [sl, &pb] { pb.Replay(sl); });
-            } else {
-                slot->list->DispatchRays(&desc);
+            // The query part, or the dispatch itself, on list `ql`.
+            auto issue = [&](ID3D12GraphicsCommandList4* ql) {
+                if (sp && !scratch) {
+                    // Refused, logged: nothing is drawn for it.
+                } else if (pend.rq && rqOwn) {
+                    ID3D12GraphicsCommandList4* sl = ql;
+                    const Dxr11Bindings& pb = pq;
+                    std::vector<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, UINT64>> builds;
+                    for (size_t k = 0; k < pend.rqScenes.size() && k < pend.rqBuilds.size(); ++k)
+                        builds.push_back({ pend.rqScenes[k], pend.rqBuilds[k] });
+                    if (!RayQueryOwn(pend.rq, sl, groups[0], groups[1], groups[2], pend.rqSel, &builds,
+                                     sl, [sl, &pb] { pb.Replay(sl); }, pb.heaps, rqLayout, rqConflict) &&
+                        rqLayout < 0)
+                        pend.rq->DispatchAsRays(sl, groups[0], groups[1], groups[2],
+                                                astrack::RecordKinds(&pend.rqScenes), sl, &pend.rqScenes);
+                } else if (pend.rq)
+                    pend.rq->DispatchAsRays(ql, groups[0], groups[1], groups[2],
+                                            astrack::RecordKinds(pend.rqExact ? &pend.rqScenes : nullptr),
+                                            ql, pend.rqExact ? &pend.rqScenes : nullptr);
+                else if (std::shared_ptr<gidx::Info> gi =
+                             pend.giScenesSet ? gidx::Get(pend.bindings.stateObject) : nullptr) {
+                    Microsoft::WRL::ComPtr<ID3D12Device5> dev5;
+                    slot->list->GetDevice(IID_PPV_ARGS(&dev5));
+                    ID3D12GraphicsCommandList4* sl = ql;
+                    const Dxr11Bindings& pb = pend.bindings;
+                    DispatchGeometryIndex(sl, dev5.Get(), *gi, pb.stateObject, pend.giScenes,
+                                          pend.giExact, pend.giSel, DispatchPairs(*gi, pb, desc), sl, desc,
+                                          pb.heaps,
+                                          [sl, &pb] { pb.Replay(sl); });
+                } else if (std::shared_ptr<rgq::Info> rgi = rgq::Get(pend.bindings.stateObject)) {
+                    // An indirect dispatch of a RayQuery raygen's pipeline (0.81.0).
+                    ID3D12GraphicsCommandList4* sl = ql;
+                    const Dxr11Bindings& pb = pend.bindings;
+                    DispatchRaygenQuery(sl, *rgi, pb, desc, sl, [sl, &pb] { pb.Replay(sl); });
+                } else {
+                    slot->list->DispatchRays(&desc);
+                }
+            };
+            issue(slot->list.Get());
+            // In a loop (0.88.0) every round's B says whether another is wanted:
+            // read back once the round has run.
+            const bool rounds = sp && scratch && sp->loops;
+            Microsoft::WRL::ComPtr<ID3D12Resource> again;
+            auto copyAgain = [&](ID3D12GraphicsCommandList4* ql) {
+                D3D12_RESOURCE_BARRIER br{};
+                br.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                br.Transition.pResource = scratch;
+                br.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                br.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                br.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                ql->ResourceBarrier(1, &br);
+                ql->CopyBufferRegion(again.Get(), 0, scratch, 16, 4);
+                std::swap(br.Transition.StateBefore, br.Transition.StateAfter);
+                ql->ResourceBarrier(1, &br);
+            };
+            if (rounds) {
+                D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC rd{};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rd.Width = 256; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+                rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+                rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&again))))
+                    again.Reset();
             }
             if (sp && scratch)
                 SplitAfter(slot->list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], slot->list.Get());
+            if (rounds && again) copyAgain(slot->list.Get());
             if (FAILED(slot->list->Close())) {
                 gpuhold::Detach(slot->list.Get());   // never submitted
                 continue;
@@ -2051,6 +2129,52 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             ++m_fenceValue;
             queue->Signal(m_fence.Get(), m_fenceValue);
             slot->fenceValue = m_fenceValue;
+
+            // More rounds (0.88.0): wait for the one submitted, and while its B
+            // sent a thread round the loop, run A, Q and B again.
+            if (rounds && !again) {
+                dstats::Add(dstats::kRefusedSplit);
+                ProxyLog("[dxr-tier-11-proxy-log] split RayQuery dispatch in a loop: its readback could not "
+                         "be created, so only its first round is drawn\n");
+            }
+            for (UINT round = 1; rounds && again; ++round) {
+                if (m_fence->GetCompletedValue() < m_fenceValue) {
+                    m_fence->SetEventOnCompletion(m_fenceValue, evt);
+                    WaitForSingleObject(evt, INFINITE);
+                }
+                UINT flag = 0;
+                void* mp = nullptr;
+                D3D12_RANGE rr{ 0, 4 };
+                if (SUCCEEDED(again->Map(0, &rr, &mp)) && mp) {
+                    std::memcpy(&flag, mp, 4);
+                    D3D12_RANGE nw{ 0, 0 };
+                    again->Unmap(0, &nw);
+                }
+                if (!flag || SplitPoison() == 6) break;   // =6, for the suite: no round after the first
+                if (round >= kSplitRounds) {
+                    dstats::Add(dstats::kRefusedSplit);
+                    ProxyLog("[dxr-tier-11-proxy-log] split RayQuery dispatch in a loop REFUSED past round %u: "
+                             "threads still go round. What is drawn stops there.\n", round);
+                    break;
+                }
+                si = takeSlot();
+                if (si < 0) break;
+                Dxr11DispatchList& s = m_dispatchPool[si];
+                SplitBefore(s.list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], round);
+                issue(s.list.Get());
+                SplitAfter(s.list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], s.list.Get());
+                copyAgain(s.list.Get());
+                if (FAILED(s.list->Close())) {
+                    gpuhold::Detach(s.list.Get());
+                    break;
+                }
+                ID3D12CommandList* dl[] = { s.list.Get() };
+                submit(queue, 1, dl);
+                gpuhold::SubmittedOnce(queue, s.list.Get());
+                ++m_fenceValue;
+                queue->Signal(m_fence.Get(), m_fenceValue);
+                s.fenceValue = m_fenceValue;
+            }
 
             static LONG once = 0, onceRq = 0;
             if (pend.rq) {

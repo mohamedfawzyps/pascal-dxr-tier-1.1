@@ -137,6 +137,7 @@ public:
         ID3D12RootSignature* rs = nullptr;   // the application's, extended
         UINT param = 0;                      // the scratch buffer's root parameter
         UINT K = 0, G = 0, NT = 0;           // dwords a thread, a group; threads a group
+        bool loops = false;                  // in a loop: A, Q, B in rounds at submit (0.88.0)
         std::mutex lock;
         std::vector<std::pair<ID3D12Resource*, const void*>> pool;   // buffer, last list
         // A scratch buffer of at least `bytes` that no other list can still
