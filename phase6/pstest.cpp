@@ -99,6 +99,20 @@ static const D3D12_SO_DECLARATION_ENTRY kSoDeclExtra[3] = {
 };
 static bool g_soExtra = false;   // --soextra: NORMAL0.xyz too, 36 bytes a vertex
 static const UINT kSoStride = 24, kSoStrideExtra = 36;
+// --query occ|stats|so (0.103.0): the draw inside a query the application
+// begins before it and ends after it, resolved and written to <out>.q (the
+// query type, then its UINT64s), which diff compares: occlusion exactly; the
+// pipeline statistics a draw fixes (IA vertices and primitives, GS
+// invocations and primitives, clipper invocations, HS invocations, and CS
+// invocations, 0 for a draw); stream output statistics exactly. The rest are
+// printed. --queryctl: the same with a draw of its own before and after the
+// measured one, outside the query, which must not count.
+static int g_query = 0;
+static bool g_queryOuter = false;
+// --uavout (0.103.0): the first 64 bytes of u0 after the draw written to
+// <out>.u and compared exactly: what the application's own stages wrote
+// there (gs/gs_count.hlsl counts its invocations).
+static bool g_uavOut = false;
 static const UINT64 kSoBytes = 1u << 20;
 
 // The ray of an invocation: through its pixel, offset by its primitive.
@@ -892,6 +906,20 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         Barrier(g.list.Get(), soFill.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_STREAM_OUT);
         g.flush();
     }
+    // --query (0.103.0).
+    ComPtr<ID3D12QueryHeap> qHeap;
+    ComPtr<ID3D12Resource> qRb;
+    D3D12_QUERY_TYPE qType = D3D12_QUERY_TYPE_OCCLUSION;
+    if (g_query) {
+        D3D12_QUERY_HEAP_DESC qd{};
+        qd.Count = 1;
+        qd.Type = g_query == 1 ? D3D12_QUERY_HEAP_TYPE_OCCLUSION
+                : g_query == 2 ? D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS : D3D12_QUERY_HEAP_TYPE_SO_STATISTICS;
+        qType = g_query == 1 ? D3D12_QUERY_TYPE_OCCLUSION
+              : g_query == 2 ? D3D12_QUERY_TYPE_PIPELINE_STATISTICS : D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0;
+        HR(g.dev->CreateQueryHeap(&qd, IID_PPV_ARGS(&qHeap)), "CreateQueryHeap");
+        qRb = Buffer(g.dev.Get(), 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
     auto bindDraw = [&](ID3D12PipelineState* p) {
         g.list->SetPipelineState(p);
         g.list->SetGraphicsRootSignature(rs.Get());
@@ -917,6 +945,8 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
                 }
             }
         };
+        if (g_queryOuter) issue();   // outside the query: must not count
+        if (g_query) g.list->BeginQuery(qHeap.Get(), qType, 0);
         if (g_so) {
             if (g_soProbe) {
                 D3D12_STREAM_OUTPUT_BUFFER_VIEW none[4] = {};
@@ -927,6 +957,11 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
             g.list->SOSetTargets(0, 1, &v);
         }
         issue();
+        if (g_query) {
+            g.list->EndQuery(qHeap.Get(), qType, 0);
+            g.list->ResolveQueryData(qHeap.Get(), qType, 0, 1, qRb.Get(), 0);
+        }
+        if (g_queryOuter) issue();
     };
     std::vector<ComPtr<ID3D12PipelineState>> live;   // held until the list has run
     if (!split) {
@@ -977,6 +1012,12 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R32G32B32A32_FLOAT, kW, kH, 1, pitch };
     src.pResource = rt.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    ComPtr<ID3D12Resource> uRb;
+    if (g_uavOut) {
+        uRb = Buffer(g.dev.Get(), 64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        Barrier(g.list.Get(), nodes.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        g.list->CopyBufferRegion(uRb.Get(), 0, nodes.Get(), 0, 64);
+    }
     ComPtr<ID3D12Resource> soRb;
     if (g_so) {
         soRb = Buffer(g.dev.Get(), kSoBytes + 64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1004,6 +1045,29 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         std::fclose(fs);
         soRb->Unmap(0, nullptr);
         std::printf("[%s] stream output %llu bytes\n", warp ? "warp" : "hw", *static_cast<unsigned long long*>(p));
+    }
+    if (g_uavOut) {
+        HR(uRb->Map(0, nullptr, &p), "map u0");
+        FILE* fu = std::fopen((std::string(outPath) + ".u").c_str(), "wb");
+        if (!fu) throw std::runtime_error("cannot write u0");
+        std::fwrite(p, 1, 64, fu);
+        std::fclose(fu);
+        const UINT* u = static_cast<const UINT*>(p);
+        std::printf("[%s] u0 %u %u %u %u\n", warp ? "warp" : "hw", u[0], u[1], u[2], u[3]);
+        uRb->Unmap(0, nullptr);
+    }
+    if (g_query) {
+        HR(qRb->Map(0, nullptr, &p), "map query");
+        UINT64 v[12] = {};
+        v[0] = (UINT64)g_query;
+        std::memcpy(v + 1, p, 11 * 8);
+        qRb->Unmap(0, nullptr);
+        FILE* fq = std::fopen((std::string(outPath) + ".q").c_str(), "wb");
+        if (!fq) throw std::runtime_error("cannot write the query");
+        std::fwrite(v, 8, 12, fq);
+        std::fclose(fq);
+        std::printf("[%s] query %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", warp ? "warp" : "hw",
+                    v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]);
     }
     std::printf("[%s] wrote %s\n", warp ? "warp" : "hw", outPath);
     return 0;
@@ -1059,6 +1123,39 @@ static int Diff(const char* a, const char* b) {
                     (unsigned long long)fb, sbad);
         if (fa != fb || sa.size() != sb.size() || sbad) ++bad;
     }
+    // u0 (0.103.0), when the first was written with it: exactly.
+    std::vector<char> ua, ub;
+    if (readAll(std::string(a) + ".u", &ua)) {
+        if (!readAll(std::string(b) + ".u", &ub)) ub.clear();
+        UINT x0[4] = {}, y0[4] = {};
+        if (ua.size() >= 16) std::memcpy(x0, ua.data(), 16);
+        if (ub.size() >= 16) std::memcpy(y0, ub.data(), 16);
+        const bool same = ua == ub;
+        std::printf("u0 %u %u against %u %u, %s\n", x0[0], x0[1], y0[0], y0[1], same ? "the same" : "different");
+        if (!same) ++bad;
+    }
+    // The query (0.103.0), when the first was written with one.
+    std::vector<char> qa, qb;
+    if (readAll(std::string(a) + ".q", &qa)) {
+        if (!readAll(std::string(b) + ".q", &qb)) qb.clear();
+        UINT64 x0[12] = {}, y0[12] = {};
+        if (qa.size() >= sizeof(x0)) std::memcpy(x0, qa.data(), sizeof(x0));
+        if (qb.size() >= sizeof(y0)) std::memcpy(y0, qb.data(), sizeof(y0));
+        // Pipeline statistics: IAVertices, IAPrimitives, VSInvocations,
+        // GSInvocations, GSPrimitives, CInvocations, CPrimitives, PSInvocations,
+        // HSInvocations, DSInvocations, CSInvocations (fields 1..11).
+        static const bool exactStats[12] = { true, true, true, false, true, true, true, false, false, true, false, true };
+        const int n = x0[0] == 1 ? 2 : x0[0] == 2 ? 12 : 3;
+        UINT qbad = qa.size() != qb.size() || x0[0] != y0[0];
+        std::string sx, sy;
+        for (int i = 1; i < n; ++i) {
+            if ((x0[0] != 2 || exactStats[i]) && x0[i] != y0[i]) ++qbad;
+            sx += " " + std::to_string(x0[i]);
+            sy += " " + std::to_string(y0[i]);
+        }
+        std::printf("query%s against%s, fields differing %u\n", sx.c_str(), sy.c_str(), qbad);
+        if (qbad) ++bad;
+    }
     std::printf("RESULT: %s\n", bad ? "DIVERGE" : "MATCH");
     return bad ? 1 : 0;
 }
@@ -1087,6 +1184,12 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--sonoraster") g_so = 2;
             if (std::string(argv[i]) == "--soextra") { g_so = (std::max)(g_so, 1); g_soExtra = true; }
             if (std::string(argv[i]) == "--soprobe" && i + 1 < argc) g_soProbe = std::atoi(argv[++i]);
+            if (std::string(argv[i]) == "--query" && i + 1 < argc) {
+                const std::string q = argv[++i];
+                g_query = q == "occ" ? 1 : q == "stats" ? 2 : q == "so" ? 3 : 0;
+            }
+            if (std::string(argv[i]) == "--queryctl") g_queryOuter = true;
+            if (std::string(argv[i]) == "--uavout") g_uavOut = true;
             if (std::string(argv[i]) == "--count") g_indirect = g_count = true;
             if (std::string(argv[i]) == "--indexed") g_indirect = g_indexed = true;
         }

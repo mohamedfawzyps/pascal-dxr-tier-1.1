@@ -402,6 +402,13 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   split draw and ended after it, and an application geometry shader writing
   UAVs behind a RayQuery pixel shader (run once a pass); then mesh and
   amplification.
+- c. Queries and stage side effects DONE 0.103.0: an application query open
+  across a split ended and begun again around the shim's work (the
+  segment's Close had failed; Unreal opens one around every list in a build
+  with stats), the last pass counted in a part, the parts added when it is
+  resolved; a geometry or hull shader's UAV writes left out of the passes
+  before the last. Named, not measured: a lowered compute dispatch's CS
+  invocations in a pipeline statistics query. Next: mesh and amplification.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

@@ -53,6 +53,10 @@ int HsOutputPrimitive(const std::string& text);
 // A hull shader's tessellator domain (0.102.0): 1 isoline, 2 tri, 3 quad; 0
 // when not found.
 int HsDomain(const std::string& text);
+// split.py's quiet_stage (0.103.0): a geometry or hull shader with its UAV
+// writes removed, for a split pixel shader's passes before its last; false
+// with *why when a removed write's result is used.
+bool QuietStage(const std::string& text, std::string* out, std::string* why);
 bool DsTess(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why);
 bool TessGs(const std::string& ds, const std::string& ps, int rowTess, int rowKey, int nv, std::string* out,
             std::string* why, int rot = 0, bool allOutputs = false);

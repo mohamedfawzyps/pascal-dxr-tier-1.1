@@ -488,11 +488,29 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     }
     if (tess && !gsMode && !rq::TessGs(dsOut, folded, dsRow, s.instRow, nv, &gsOut, &err, rot, allOut))
         return fail(err);
-    std::vector<uint8_t> a, b, qb, vs, fpart, gsb, hsb, dsb;
+    std::vector<uint8_t> a, b, qb, vs, fpart, gsb, hsb, dsb, gsqb, hsqb;
     if ((gsMode || tess) && !AssembleParts(gsOut, &gsb, &err))
         return fail("the geometry shader writing the key does not assemble: " + err);
     if (tess && !AssembleParts(hsOut, &hsb, &err))
         return fail("the hull shader passing the instance does not assemble: " + err);
+    // The passes before the last (0.103.0): a geometry or hull shader runs a
+    // fixed number of times, so its UAV writes happen in the last pass alone
+    // (measured: gs_count counted 9 invocations for 3 when every pass wrote).
+    // A vertex or domain shader's run count is the implementation's anyway
+    // (the 1070 ran a vertex shader 1216 times for 578 vertices, 0.100.0).
+    // DXR_TIER11_SPLITPOISON=27, for the suite: every pass writes.
+    std::string gsQuiet = gsOut, hsQuiet = hsOut;
+    bool quiet = true;
+    {
+        char pv[8] = {};
+        if (GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) && std::atoi(pv) == 27) quiet = false;
+    }
+    if (quiet && (gsMode || tess) && !rq::QuietStage(gsOut, &gsQuiet, &err)) return fail(err);
+    if (quiet && tess && !rq::QuietStage(hsOut, &hsQuiet, &err)) return fail(err);
+    if (gsQuiet != gsOut && !AssembleParts(gsQuiet, &gsqb, &err))
+        return fail("the geometry shader without its UAV writes does not assemble: " + err);
+    if (hsQuiet != hsOut && !AssembleParts(hsQuiet, &hsqb, &err))
+        return fail("the hull shader without its UAV writes does not assemble: " + err);
     if (tess && !AssembleParts(dsOut, &dsb, &err))
         return fail("the domain shader writing its domain point does not assemble: " + err);
     if (!AssembleParts(s.a, &a, &err)) return fail("the part before the query does not assemble: " + err);
@@ -519,6 +537,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     self->K = s.K;
     self->key = s.nodeKey;
     self->so = in.soEntries != 0;
+    self->addedGs = tess && !gsMode;
 
     // Q: an ordinary RayQuery compute shader, lowered as any.
     D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
@@ -545,6 +564,10 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
         st.hs = D3D12_SHADER_BYTECODE{ hsb.data(), hsb.size() };
         st.ds = D3D12_SHADER_BYTECODE{ dsb.data(), dsb.size() };
     }
+    // The last pass's stages (0.103.0), the others' without their UAV writes.
+    const DrawStages stLast = st;
+    if (!gsqb.empty()) st.gs = D3D12_SHADER_BYTECODE{ gsqb.data(), gsqb.size() };
+    if (!hsqb.empty()) st.hs = D3D12_SHADER_BYTECODE{ hsqb.data(), hsqb.size() };
     auto with = [&](const D3D12_SHADER_BYTECODE& ps) { DrawStages t = st; t.ps = ps; return t; };
     // Pass 1 (and 0): part A, nothing written but the nodes, nothing tested.
     HRESULT hr = make(0, self->rs, with(ab), &self->pass1);
@@ -558,7 +581,11 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     }
     // Pass 2: the draw as the application made it, part B; with the query in
     // a loop, part F.
-    hr = make(1, self->rs, with(s.loops ? fb : bb), &self->pass2);
+    {
+        DrawStages t = stLast;
+        t.ps = s.loops ? fb : bb;
+        hr = make(1, self->rs, t, &self->pass2);
+    }
     if (FAILED(hr)) return bail(hrText("its second pass", hr));
     // What the application holds: its own pipeline without the pixel shader.
     // Never drawn with.

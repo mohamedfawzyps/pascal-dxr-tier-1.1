@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "geom_index_so.h"
+#include "query_split.h"
 
 namespace rgq { struct Info; }
 
@@ -129,6 +130,9 @@ struct Dxr11GfxState {
 // once pass 0's count is read back (rq_pipeline.h, Dxr11DrawPso).
 struct Dxr11DrawPend {
     Dxr11GfxState gfx;                         // retained
+    // The application's queries open at the draw (0.103.0): its last pass,
+    // the draw as the application made it, counted at submit in these parts.
+    qsplit::Parts queryParts;
     std::vector<ID3D12DescriptorHeap*> heaps;  // retained
     bool indexed = false;
     UINT args[5] = { 0, 0, 0, 0, 0 };
@@ -249,6 +253,15 @@ extern const GUID IID_Dxr11CommandList;
 
 class Dxr11RayQueryPso;
 class Dxr11DrawPso;
+
+// An application query open on the list (0.103.0), and the parts it was cut
+// into where the shim's own work went between.
+struct Dxr11ActiveQuery {
+    Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap;
+    D3D12_QUERY_TYPE type = D3D12_QUERY_TYPE_OCCLUSION;
+    UINT index = 0;
+    qsplit::Parts parts;
+};
 namespace gidx { struct Scenes; struct Info; struct LocalRecord; }
 
 class Dxr11CommandList : public ID3D12GraphicsCommandList10 {
@@ -529,4 +542,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device5>              m_device;
     Dxr11Bindings                                      m_bindings;   // compute
     Dxr11GfxState                                      m_gfx;        // everything else
+    // The application's open queries (0.103.0), ended and begun again around
+    // the shim's own work in this list.
+    std::vector<Dxr11ActiveQuery>                      m_queries;
+    void SuspendQueries(ID3D12GraphicsCommandList4* cl);
+    void ResumeQueries(ID3D12GraphicsCommandList4* cl);
 };

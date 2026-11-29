@@ -24,6 +24,71 @@ not.
 
 ---
 
+## 0.103.0
+
+**Plan step 6: an application query open across a split, and an
+application geometry or hull shader's UAV writes behind a split pixel
+shader.** Both were suspected in 0.102.0. Measured now, both were real.
+
+- **A query open across a split made the shim's segment `Close` fail.**
+  Measured (`pstest --query`): "Close fails because the command list has
+  queries outstanding". Everything after that went to a closed list, and the
+  application's own `Close` returned E_FAIL.
+  - **Unreal opens a pipeline statistics query around every direct command
+    list in a build with stats.** `D3D12RHI_ENABLE_PIPELINE_STATISTICS` is
+    `(1 && STATS)`, and `BeginLocalQueries` /
+    `FD3D12ContextCommon::OpenCommandList` do the rest (read in the 5.7
+    clone).
+  - So in a Development build, which the ray tracing debug view needs, the
+    first split would have broken the frame. Escher's Shipping build has no
+    stats, which is why no game run showed it.
+- **The fix, `proxy/query_split`:**
+  - The shim tracks the application's open queries (all but timestamps).
+  - Around its own work in the application's list (a draw's pass 0) and at
+    every segment cut, it ends each open query, resolves it into a part, and
+    begins it again after.
+  - It counts the split draw's last pass, the draw as the application made
+    it, in a part of its own at submit.
+  - When the application resolves the query, the parts are added into the
+    value it gets (`query_add.hlsl`): sums, or an OR for binary occlusion.
+    A part is always written in an earlier submission than the one that
+    reads it, so it is read through implicit promotion.
+  - A draw with no pixel invocation now also runs at submit when a query is
+    open at it, since its other stages count.
+- **Behind tessellation the pass-through geometry shader the shim adds
+  counted as the application's** (72 geometry shader invocations where the
+  pipeline has none). That part's two geometry shader fields are cleared.
+- **An application geometry or hull shader ran in every pass of a split
+  pixel shader**, so its UAV writes repeated. Measured with `gs_count`: 9
+  invocations and 53 emits where WARP, and the 1070 with a query-free pixel
+  shader, give 3 and 17.
+  - Both stages run a fixed number of times. So the passes before the last
+    now get the stage with its UAV writes removed (`quiet_stage` /
+    `QuietStage`, byte-identical), and only the last pass keeps them.
+  - A write whose result the stage uses is refused by name (`gs_slot`).
+  - A vertex or domain shader keeps its writes in every pass, because its
+    run count is the implementation's anyway (the 1070 ran a vertex shader
+    1216 times for 578 vertices, 0.100.0).
+  - Found on the way: a hull shader's two functions number their values
+    apart, so a result's uses are looked for within its own function.
+- **Not built, named:** a lowered compute dispatch inside a pipeline
+  statistics query. It runs as `DispatchRays`, and whether that counts the
+  original's CS invocations on the 1070 is not measured.
+- **Tests:**
+  - `pstest --query occ|stats|so`, `--queryctl` (draws outside the query
+    must not count) and `--uavout`.
+  - Compared: occlusion and stream output statistics exactly, and the
+    pipeline statistics a draw fixes. Vertex and pixel shader invocations
+    are the implementation's: WARP 16896, the 1070 11608.
+  - 19 new dispatch cases, through every draw shape. Poisons:
+    - 23: left open, no image.
+    - 24: parts not added.
+    - 25: last pass not counted.
+    - 26: pass-through invocations kept.
+    - 27: every pass writes.
+  - The debug layer is silent on the shim's queries.
+  - Rewriter checks 180 of 180. Dispatch suite dispatch suite green (112 draw cases, 19 new, 300 poison checks), Escher 845 of 845 byte-identical.
+
 ## 0.102.0
 
 **Plan step 6 c: a RayQuery vertex shader with STREAM OUTPUT is drawn, and

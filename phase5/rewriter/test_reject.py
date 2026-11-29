@@ -1105,6 +1105,36 @@ def main():
     else:
         print('  FAILED   %-34s input missing (build_phase5.bat)' % 'tess')
         ok.append(False)
+    # 0.103.0: a geometry or hull shader's UAV writes left out of a split
+    # pixel shader's passes before its last; refused where their result is
+    # used.
+    for f, sub in (('gs_count', 'gs'), ('hs_count', 'tess')):
+        path = os.path.join('phase6', 'cases', sub, f + '.ll')
+        r = stage_checks('quiet (%s)' % f, 'quiet', [path], []) if os.path.isfile(path) else False
+        good = isinstance(r, tuple) and r[0]
+        if good:
+            q = io.open(r[1], encoding='utf-8').read()
+            good = 'atomicBinOp' not in q and 'atomicBinOp' in io.open(path, encoding='utf-8').read()
+            print('  %s %-34s %s' % ('ok      ' if good else 'FAILED  ', 'quiet (%s), writes' % f,
+                                     'its atomics removed' if good else 'atomics not as expected'))
+        ok.append(good)
+    slot = os.path.join('phase6', 'cases', 'gs', 'gs_slot.ll')
+    if os.path.isfile(slot):
+        import subprocess
+        import tempfile
+        d = tempfile.mkdtemp()
+        r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'quiet', slot,
+                             os.path.join(d, 'p.ll')], capture_output=True, text=True)
+        r2 = subprocess.run([DXRW, 'quiet', slot, os.path.join(d, 'c.ll')], capture_output=True, text=True)
+        good = r1.returncode == 2 and r2.returncode == 2 and r1.stderr.strip() == r2.stderr.strip() and \
+            'result of a UAV write' in r1.stderr
+        print('  %s %-34s %s' % ('ok      ' if good else 'FAILED  ', 'quiet (gs_slot)',
+                                 'refused by both: ' + r1.stderr.strip()[9:80] if good else
+                                 (r1.stderr.strip()[:60] + ' | ' + r2.stderr.strip()[:60])))
+        ok.append(good)
+    else:
+        print('  FAILED   %-34s input missing (build_phase5.bat)' % 'gs_slot')
+        ok.append(False)
     # Plan step 6 c: a RayQuery vertex shader, split across its draw (its key
     # inputs added when it does not read them, a query in a loop, outputs
     # before the query by hand).

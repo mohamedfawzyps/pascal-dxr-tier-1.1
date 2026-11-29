@@ -165,6 +165,20 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.103.0: PLAN STEP 6, A QUERY OPEN ACROSS A SPLIT, AND A GEOMETRY OR
+HULL SHADER'S UAV WRITES BEHIND A SPLIT PIXEL SHADER.** Both measured real.
+**A query open across a split made the segment's `Close` fail** ("queries
+outstanding"), and with it the application's list; **Unreal opens a
+pipeline statistics query around every direct list in a build with stats**
+(`D3D12RHI_ENABLE_PIPELINE_STATISTICS = STATS`), so a Development build
+would break at the first split. Now each open query is ended and begun
+again around the shim's work, the last pass counted in a part of its own,
+the parts added at resolve (`proxy/query_split`). A geometry or hull shader
+ran in every pass (9 invocations for 3): the passes before the last get it
+without its UAV writes (`quiet_stage` / `QuietStage`). NEXT: mesh and
+amplification (and, named, a lowered compute dispatch's CS invocations in a
+pipeline statistics query, not measured).
+
 **0.102.0: PLAN STEP 6 c, STREAM OUTPUT FROM A SPLIT DRAW, AND A FLAT
 ATTRIBUTE BEHIND TESSELLATION WAS WRONG ON EVERY PIXEL SINCE 0.99.0.**
 Written by the last pass alone, the earlier ones with the targets unbound

@@ -243,6 +243,7 @@ HRESULT STDMETHODCALLTYPE Dxr11CommandList::Reset(ID3D12CommandAllocator* a, ID3
     gpuhold::Detach(this);
     m_segments.clear();
     m_openPendings.clear();
+    m_queries.clear();
     m_bindings.ReleaseAll();
     m_gfx.ReleaseAll();
     m_gfx = Dxr11GfxState{};
@@ -560,6 +561,36 @@ void BindDrawPass(ID3D12GraphicsCommandList4* cl, const Dxr11GfxState& g, Dxr11D
         cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
 }
 
+// The last pass inside the application's queries open at the draw
+// (0.103.0), each in its part. DXR_TIER11_SPLITPOISON=25, for the suite: not
+// counted.
+void CountPass(ID3D12GraphicsCommandList4* cl, const Dxr11DrawPend& d, bool begin, const void* owner) {
+    if (SplitPoison() == 25) return;
+    for (const auto& p : d.queryParts) {
+        if (begin) {
+            cl->BeginQuery(p->heap.Get(), p->type, 0);
+            continue;
+        }
+        cl->EndQuery(p->heap.Get(), p->type, 0);
+        cl->ResolveQueryData(p->heap.Get(), p->type, 0, 1, p->buf.Get(), 0);
+        gpuhold::Use(p->buf.Get(), owner);
+        // Behind tessellation, the shim's own pass-through geometry shader:
+        // not the application's, so its invocations and primitives (bytes 24
+        // to 40, the same in both statistics layouts) are cleared, after the
+        // resolve has landed. =26, for the suite: kept.
+        if (d.dp->addedGs && SplitPoison() != 26 &&
+            (p->type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS || p->type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1)) {
+            Microsoft::WRL::ComPtr<ID3D12Device> dev;
+            cl->GetDevice(IID_PPV_ARGS(&dev));
+            if (ID3D12Resource* z = dev ? d.dp->Fill(dev.Get(), 16, false) : nullptr) {
+                SplitTransition(cl, p->buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                SplitTransition(cl, p->buf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                cl->CopyBufferRegion(p->buf.Get(), 24, z, 0, 16);
+            }
+        }
+    }
+}
+
 // Passes 1 and 2. An indirect draw runs its commands one by one, each with
 // its index at pool header dword 24 (0.93.0); a direct draw is command 0.
 void IssueDraw(ID3D12GraphicsCommandList4* cl, const Dxr11DrawPend& d, ID3D12Resource* scratch) {
@@ -757,11 +788,25 @@ void Dxr11CommandList::DrawSplitCommon(std::shared_ptr<Dxr11DrawPend> pend) {
     if (pixel)
         if (const char* w = prepare(pixel, dp, &pdPixel)) return RefuseDraw(w);
 
+    // The application's queries open at the draw (0.103.0): pass 0 runs
+    // outside them, and the last pass, the draw as the application made it,
+    // is counted at submit in a part of the shim's own for each.
+    {
+        Dxr11DrawPend& last = pixel ? *pixel : *pend;
+        for (auto& q : m_queries) {
+            auto part = qsplit::New(dev, m_real, q.type, true, this);
+            if (!part) continue;
+            q.parts.push_back(part);
+            last.queryParts.push_back(part);
+        }
+    }
+    SuspendQueries(m_real);
     std::string why;
     const bool ok = RecordPass0(m_real, dev, *pend, pd.readback.Get(), &why);
     // The application's state back, for whatever it records after the draw.
     m_gfx.Replay(m_real);
     if (pend->countBuf) RestoreComputeAfterCapture();
+    ResumeQueries(m_real);
     if (!ok) return RefuseDraw(why.c_str());
     m_openPendings.push_back(pd);
     if (pixel) m_openPendings.push_back(pdPixel);
@@ -850,7 +895,9 @@ static void DrawAfter(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Re
     d.gfx.Replay(cl);
     if (!d.dp->loops && d.then) return DrawThen(cl, d, scratch, owner);
     BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->loops ? d.dp->passB : d.dp->pass2, d.vsPool.Get());
+    if (!d.dp->loops) CountPass(cl, d, true, owner);
     IssueDraw(cl, d, scratch);
+    if (!d.dp->loops) CountPass(cl, d, false, owner);
     SplitUavBarrier(cl);
     gpuhold::Use(scratch, owner);
     if (d.vsPool) gpuhold::Use(d.vsPool.Get(), owner);
@@ -881,7 +928,9 @@ static void DrawFinal(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Re
     if (!d.heaps.empty()) cl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
     d.gfx.Replay(cl);
     BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->pass2, d.vsPool.Get());
+    CountPass(cl, d, true, owner);
     IssueDraw(cl, d, scratch);
+    CountPass(cl, d, false, owner);
     SplitUavBarrier(cl);
     gpuhold::Use(scratch, owner);
     if (d.vsPool) gpuhold::Use(d.vsPool.Get(), owner);
@@ -1140,9 +1189,78 @@ void STDMETHODCALLTYPE Dxr11CommandList::ClearRenderTargetView(D3D12_CPU_DESCRIP
 void STDMETHODCALLTYPE Dxr11CommandList::ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c, ID3D12Resource* res, const UINT v[4], UINT n, const D3D12_RECT* r) { WorkBarrier(); FWD(ClearUnorderedAccessViewUint(g, c, res, v, n, r)); }
 void STDMETHODCALLTYPE Dxr11CommandList::ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c, ID3D12Resource* res, const FLOAT v[4], UINT n, const D3D12_RECT* r) { WorkBarrier(); FWD(ClearUnorderedAccessViewFloat(g, c, res, v, n, r)); }
 void STDMETHODCALLTYPE Dxr11CommandList::DiscardResource(ID3D12Resource* r, const D3D12_DISCARD_REGION* d) { WorkBarrier(); FWD(DiscardResource(r, d)); }
-void STDMETHODCALLTYPE Dxr11CommandList::BeginQuery(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i) { WorkBarrier(); FWD(BeginQuery(h, t, i)); }
-void STDMETHODCALLTYPE Dxr11CommandList::EndQuery(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i) { WorkBarrier(); FWD(EndQuery(h, t, i)); }
-void STDMETHODCALLTYPE Dxr11CommandList::ResolveQueryData(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT s, UINT n, ID3D12Resource* d, UINT64 o) { WorkBarrier(); FWD(ResolveQueryData(h, t, s, n, d, o)); }
+// The application's queries (0.103.0): kept while open, so the shim can end
+// and begin them again around work of its own in this list (query_split.h).
+void STDMETHODCALLTYPE Dxr11CommandList::BeginQuery(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i) {
+    WorkBarrier();
+    if (h && qsplit::Tracked(t)) {
+        Dxr11ActiveQuery q;
+        q.heap = h;
+        q.type = t;
+        q.index = i;
+        m_queries.push_back(q);
+    }
+    FWD(BeginQuery(h, t, i));
+}
+void STDMETHODCALLTYPE Dxr11CommandList::EndQuery(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i) {
+    WorkBarrier();   // a split before it ends its part of the query
+    FWD(EndQuery(h, t, i));
+    for (size_t k = 0; k < m_queries.size(); ++k)
+        if (m_queries[k].heap.Get() == h && m_queries[k].type == t && m_queries[k].index == i) {
+            qsplit::Remember(h, i, m_queries[k].parts);
+            m_queries.erase(m_queries.begin() + k);
+            break;
+        }
+}
+
+// Before work of the shim's own on `cl`, or a cut: each open query ended and
+// resolved into a part. DXR_TIER11_SPLITPOISON=23, for the suite: left open,
+// as before 0.103.0 (the segment's Close fails).
+void Dxr11CommandList::SuspendQueries(ID3D12GraphicsCommandList4* cl) {
+    if (m_queries.empty() || SplitPoison() == 23) return;
+    ID3D12Device5* dev = RealDevice();
+    for (auto& q : m_queries) {
+        cl->EndQuery(q.heap.Get(), q.type, q.index);
+        auto part = dev ? qsplit::New(dev, cl, q.type, false, this, false) : nullptr;
+        if (!part) {
+            static LONG once = 0;
+            if (InterlockedCompareExchange(&once, 1, 0) == 0)
+                ProxyLog("[dxr-tier-11-proxy-log] an application query across the shim's work: a part could not be "
+                         "made, so the query misses what came before it\n");
+            continue;
+        }
+        cl->ResolveQueryData(q.heap.Get(), q.type, q.index, 1, part->buf.Get(), 0);
+        q.parts.push_back(part);
+    }
+}
+// After it: each begun again.
+void Dxr11CommandList::ResumeQueries(ID3D12GraphicsCommandList4* cl) {
+    if (SplitPoison() == 23) return;
+    for (auto& q : m_queries) cl->BeginQuery(q.heap.Get(), q.type, q.index);
+}
+// A query cut into parts (0.103.0): the parts added into what it resolves.
+// DXR_TIER11_SPLITPOISON=24, for the suite: not added.
+void STDMETHODCALLTYPE Dxr11CommandList::ResolveQueryData(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT s, UINT n, ID3D12Resource* d, UINT64 o) {
+    WorkBarrier();
+    FWD(ResolveQueryData(h, t, s, n, d, o));
+    if (!h || !d || !qsplit::Tracked(t) || SplitPoison() == 24) return;
+    ID3D12Device5* dev = RealDevice();
+    bool added = false;
+    for (UINT k = 0; k < n && dev; ++k) {
+        const qsplit::Parts parts = qsplit::Recall(h, s + k);
+        if (parts.empty()) continue;
+        const char* why = nullptr;
+        if (!qsplit::Add(m_real, dev, h, t, s + k, parts, d, o + (UINT64)k * qsplit::Bytes(t), this, &why)) {
+            static LONG once = 0;
+            if (InterlockedCompareExchange(&once, 1, 0) == 0)
+                ProxyLog("[dxr-tier-11-proxy-log] an application query across the shim's work REFUSED: %s, so it "
+                         "reads only its last part\n", why ? why : "?");
+            continue;
+        }
+        added = true;
+    }
+    if (added) RestoreComputeAfterCapture();
+}
 void STDMETHODCALLTYPE Dxr11CommandList::SetPredication(ID3D12Resource* b, UINT64 o, D3D12_PREDICATION_OP op) { WorkBarrier(); FWD(SetPredication(b, o, op)); }
 void STDMETHODCALLTYPE Dxr11CommandList::SetMarker(UINT m, const void* d, UINT s) { FWD(SetMarker(m, d, s)); }
 void STDMETHODCALLTYPE Dxr11CommandList::BeginEvent(UINT m, const void* d, UINT s) { FWD(BeginEvent(m, d, s)); }
@@ -2193,6 +2311,9 @@ void Dxr11CommandList::FlushQueuedSplit() {
     ID3D12Device5* dev = RealDevice();
     if (!dev || !m_allocator) return;
 
+    // An application query open across the cut (0.103.0): ended here, begun
+    // again in the continuation, the parts added when it is resolved.
+    SuspendQueries(m_real);
     if (FAILED(m_real->Close())) {
         ProxyLog("[dxr-tier-11-proxy-log] split: Close failed on the segment\n");
         return;
@@ -2232,6 +2353,7 @@ void Dxr11CommandList::FlushQueuedSplit() {
     // because the app carries on recording draws into it.
     m_bindings.Replay(m_real);
     m_gfx.Replay(m_real);
+    ResumeQueries(m_real);
 }
 
 bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submit) {
@@ -2325,7 +2447,9 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                     // the rasterizer write whatever reaches a pixel. Then a pool
                     // of one node, the passes run, and none finds one.
                     if (!drawCount) {
-                        if (!pend.rqDraw->dp->so || !pend.rqDraw->gfx.hasSO) continue;
+                        // A query open at it too (0.103.0): its other stages count.
+                        if ((!pend.rqDraw->dp->so || !pend.rqDraw->gfx.hasSO) && pend.rqDraw->queryParts.empty())
+                            continue;
                         drawCount = 1;
                     }
                     groups[0] = (drawCount + 63) / 64; groups[1] = 1; groups[2] = 1;

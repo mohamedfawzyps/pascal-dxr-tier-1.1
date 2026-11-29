@@ -1391,7 +1391,53 @@ else {
         @{ n = 'ps_gs';          x = $tessLine + @('--so'); r = $replayGs; p = @('19', '20'); m = @{ '21' = 'isolines are not rotated' };
            d = 'stream output behind isolines' },
         @{ n = 'ps_gs';          x = $tessTri + @('--so', '--stream'); r = $replayGs; p = @('14', '19', '21'); m = @{};
-           d = 'stream output behind tessellation, the stream form' })
+           d = 'stream output behind tessellation, the stream form' },
+        # 0.103.0: an application query open across the split draw (pstest
+        # --query occ|stats|so; --queryctl adds draws outside it), its fixed
+        # values compared. =23 leaves it open across the shim's work (the
+        # segment's Close fails: no image), =24 adds no parts, =25 does not
+        # count the last pass, =26 keeps the pass-through geometry shader's
+        # invocations behind tessellation. And the application's geometry or
+        # hull shader writing a UAV (gs_count, hs_count, read back by
+        # --uavout): =27 lets every pass write.
+        @{ n = 'ps_base';        x = @('--query', 'occ'); p = @('7', '23', '24', '25'); m = @{};
+           d = 'an occlusion query open across the split draw' },
+        @{ n = 'ps_base';        x = @('--query', 'stats', '--queryctl'); p = @('24', '25'); m = @{};
+           d = 'pipeline statistics, draws outside the query' },
+        @{ n = 'ps_base';        x = @('--so', '--query', 'so'); p = @('25'); m = @{}; d = 'stream output statistics' },
+        @{ n = 'ps_base';        x = @('--sonoraster', '--query', 'stats'); p = @('25'); m = @{};
+           d = 'pipeline statistics, nothing rasterized' },
+        @{ n = 'ps_inst';        x = @('--inst', '3', '--indirect', '--query', 'stats', '--queryctl'); p = @('25'); m = @{};
+           d = 'pipeline statistics, an indirect draw of instanced commands' },
+        @{ n = 'ps_loop';        x = @('--count', '--query', 'occ'); p = @('6', '25'); m = @{};
+           d = 'an occlusion query, rounds and part F, a count buffer' },
+        @{ n = 'ps_loop';        x = @('--stream', '--query', 'stats'); p = @('25'); m = @{};
+           d = 'pipeline statistics, rounds, the stream form' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; x = @('--inst', '2', '--query', 'stats');
+           p = @('17', '24', '25'); m = @{}; d = 'pipeline statistics, a RayQuery vertex shader' },
+        @{ n = 'vsq_loop';       v = 'phase6\cases\vsq\vsq_loop.hlsl'; x = @('--inst', '2', '--so', '--query', 'so');
+           p = @('25'); m = @{}; d = 'stream output statistics, the vertex query in a loop' },
+        @{ n = 'vsq_back';       v = 'phase6\cases\vsq\vsq_back.hlsl'; f = 'phase6\cases\ps_vsq.hlsl';
+           x = @('--inst', '2', '--query', 'stats'); p = @('18', '25'); m = @{}; d = 'pipeline statistics, both stages' },
+        @{ n = 'vsq_loop';       v = 'phase6\cases\vsq\vsq_loop.hlsl'; f = 'phase6\cases\ps_vsq_loop.hlsl';
+           x = @('--inst', '2', '--count', '--query', 'occ'); p = @('25'); m = @{}; d = 'an occlusion query, both in loops' },
+        @{ n = 'ps_gs';          x = @('--gs', 'phase6\cases\gs\gs_dup.hlsl', '--query', 'stats'); p = @('15', '25'); m = @{};
+           d = 'pipeline statistics behind a geometry shader' },
+        @{ n = 'ps_gs';          x = $tessTri + @('--query', 'stats'); r = $replayGs; p = @('25', '26'); m = @{};
+           d = 'pipeline statistics behind tessellation (the pass-through is not the application''s)' },
+        @{ n = 'ps_gs';          x = $tessTri + @('--so', '--query', 'so'); r = $replayGs; p = @('25'); m = @{};
+           d = 'stream output statistics behind tessellation' },
+        @{ n = 'ps_gs';          x = @('--gs', 'phase6\cases\gs\gs_count.hlsl', '--uavout'); p = @('15', '27'); m = @{};
+           d = 'a geometry shader counting itself in a UAV (9 for 3 before 0.103.0)' },
+        @{ n = 'ps_gs';          x = @('--gs', 'phase6\cases\gs\gs_count.hlsl', '--uavout', '--indirect', '--inst', '3');
+           p = @('27'); m = @{}; d = 'the same, an indirect draw of instanced commands' },
+        @{ n = 'ps_gs';          x = @('--hs', 'phase6\cases\tess\hs_count.hlsl', '--ds', 'phase6\cases\tess\ds_fold.hlsl', '--uavout');
+           r = $replayGs; p = @('27'); m = @{}; d = 'a hull shader counting its patches in a UAV' },
+        @{ n = 'ps_gs';          x = $tessTri + @('--gs', 'phase6\cases\gs\gs_count.hlsl', '--uavout', '--query', 'stats');
+           r = $replayGs; p = @('25', '27'); m = @{}; d = 'tessellation and a counting geometry shader, pipeline statistics' },
+        @{ n = 'vsq_plain';      v = 'phase6\cases\vsq\vsq_plain.hlsl'; x = @('--ps', $ctlPs, '--gs', 'phase6\cases\gs\gs_count.hlsl', '--uavout');
+           p = @('17'); m = @{ '27' = 'a vertex query''s passes before the last have no geometry shader' };
+           d = 'a RayQuery vertex shader before a counting geometry shader' })
     # 0.96.0: modules made by hand (phase6\cases\hand), DXIL DXC does not emit,
     # assembled and signed here; pstest takes the container on both sides.
     foreach ($h in Get-ChildItem phase6\cases\hand\*.ll) {
@@ -1405,13 +1451,16 @@ else {
         $file = if ($c.f) { $c.f } else { "phase6\cases\$($c.n).hlsl" }
         $args6 = if ($c.v -and $c.f) { @('--vs', $c.v, '--ps', $c.f) + $c.x }
                  elseif ($c.v) { @('--vs', $c.v) + $c.x } else { @('--ps', $file) + $c.x }
-        Remove-Item $a, "$a.so", $b, "$b.so" -ErrorAction SilentlyContinue
+        Remove-Item $a, "$a.so", "$a.q", "$a.u", $b, "$b.so", "$b.q", "$b.u" -ErrorAction SilentlyContinue
         if ($c.r) {
             & .\pstest.exe hw "ps_${k}_c.bin" --ps $c.r[0] @($c.x) | Out-Null
             & .\pstest.exe warp $a --replay "ps_${k}_c.bin" --cs $c.r[1] | Out-Null
             # 0.102.0: its stream output is the 1070's own, the pixel shader's
             # query-free control writing the same.
             if (Test-Path "ps_${k}_c.bin.so") { Move-Item -Force "ps_${k}_c.bin.so" "$a.so" }
+            # 0.103.0: its query and UAV results too, the 1070's own.
+            if (Test-Path "ps_${k}_c.bin.q") { Move-Item -Force "ps_${k}_c.bin.q" "$a.q" }
+            if (Test-Path "ps_${k}_c.bin.u") { Move-Item -Force "ps_${k}_c.bin.u" "$a.u" }
             Remove-Item "ps_${k}_c.bin" -ErrorAction SilentlyContinue
         } else {
             & .\pstest.exe warp $a @args6 | Out-Null
@@ -1420,6 +1469,8 @@ else {
         $diff = & .\pstest.exe diff $a $b 2>&1
         $line = ($diff | Select-String 'pixels drawn').Line
         if ($diff -match 'stream output') { $line += '; ' + ($diff | Select-String 'stream output').Line }
+        if ($diff -match 'query ') { $line += '; ' + ($diff | Select-String 'query ').Line }
+        if ($diff -match 'u0 ') { $line += '; ' + ($diff | Select-String 'u0 ').Line }
         $name = (@($c.n) + $(if ($c.v -and $c.f) { @('+', (Split-Path -Leaf $c.f)) } else { @() }) + $c.x) -join ' '
         if ($diff -match 'RESULT: MATCH') { Write-Host "  $name : PASS ($($c.d)): $line" }
         else { Write-Host "  $name : FAIL ($($c.d)): $line"; $failed++ }
@@ -1427,12 +1478,13 @@ else {
             $env:DXR_TIER11_SPLITPOISON = $p
             # 0.101.0: a run that writes no image must not compare as the last
             # one (a poison removing the device "matched" that way).
-            Remove-Item $b, "$b.so" -ErrorAction SilentlyContinue
+            Remove-Item $b, "$b.so", "$b.q", "$b.u" -ErrorAction SilentlyContinue
             & .\pstest.exe hw $b @args6 | Out-Null
             Remove-Item env:DXR_TIER11_SPLITPOISON
             $diff = & .\pstest.exe diff $a $b 2>&1
             # 0.102.0: =22's pipeline is refused, so no image: it diverges.
-            if (-not (Test-Path $b) -and $p -eq '22') { $diff = 'RESULT: DIVERGE (no image: refused)' }
+            # 0.103.0: =23's segment Close fails, so no image either.
+            if (-not (Test-Path $b) -and ($p -eq '22' -or $p -eq '23')) { $diff = 'RESULT: DIVERGE (no image)' }
             if ($c.m.ContainsKey($p)) {
                 if ($diff -match 'RESULT: MATCH') { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: matches, $($c.m[$p])" }
                 else { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: diverges (expected to match: $($c.m[$p]))"; $failed++ }
@@ -1440,7 +1492,7 @@ else {
             elseif ($diff -match 'RESULT: DIVERGE') { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: diverges" }
             else { Write-Host "  POISON NOT SEEN: $name, DXR_TIER11_SPLITPOISON=$p"; $failed++ }
         }
-        Remove-Item $a, "$a.so", $b, "$b.so" -ErrorAction SilentlyContinue
+        Remove-Item $a, "$a.so", "$a.q", "$a.u", $b, "$b.so", "$b.q", "$b.u" -ErrorAction SilentlyContinue
     }
     $env:DXR_TIER11 = ''
 }

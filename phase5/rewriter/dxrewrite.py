@@ -146,6 +146,22 @@ def cmd_tessstage(kind, src, dst, row_in, row_out):
     return 0
 
 
+def cmd_quiet(src, dst):
+    """A stage's UAV writes removed, for a split pixel shader's passes
+    before its last (0.103.0): see split.quiet_stage."""
+    import split
+    text = normalize(io.open(src, encoding='utf-8').read())
+    try:
+        out = split.quiet_stage(text)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('quiet %s -> %s' % (src, dst))
+    return 0
+
+
 def cmd_tessgs(ds, ps, dst, row_tess, row_key, prim, rot=0, all_outputs=False):
     """The pass-through geometry shader the shim adds behind tessellation
     (0.99.0): see split.tess_gs."""
@@ -261,6 +277,8 @@ def main(argv):
         return cmd_gskey(argv[2], argv[3], int(argv[4]), int(argv[5]), len(argv) >= 7 and argv[6] == 'tess')
     if len(argv) >= 6 and argv[1] in ('hsinst', 'dstess'):
         return cmd_tessstage(argv[1], argv[2], argv[3], int(argv[4]), int(argv[5]))
+    if len(argv) >= 4 and argv[1] == 'quiet':
+        return cmd_quiet(argv[2], argv[3])
     if len(argv) >= 8 and argv[1] == 'tessgs':
         # 0.102.0: [rot] [all]
         return cmd_tessgs(argv[2], argv[3], argv[4], int(argv[5]), int(argv[6]), argv[7],

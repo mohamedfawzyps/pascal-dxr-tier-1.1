@@ -1609,6 +1609,89 @@ bool TessGs(const std::string& ds, const std::string& ps, int rowTess, int rowKe
 }
 
 // split.py's scratch_reg (0.101.0): a part's node pool at u`reg`.
+// split.py's quiet_stage (0.103.0): a geometry or hull shader for a split
+// pixel shader's passes before its last, its UAV writes removed.
+bool QuietStage(const std::string& text, std::string* out, std::string* why) {
+    std::vector<std::string> lines;
+    for (size_t at = 0;;) {
+        const size_t nl = text.find('\n', at);
+        lines.push_back(text.substr(at, nl == std::string::npos ? std::string::npos : nl - at));
+        if (nl == std::string::npos) break;
+        at = nl + 1;
+    }
+    static const std::regex kOp(R"RX(@dx\.op\.[\w.]+\(i32 (\d+)[,)])RX");
+    static const std::regex kDef(R"RX(^  (%[\w.]+) = )RX");
+    static const int kWrites[] = { 67, 69, 70, 78, 79, 140, 225 };
+    std::vector<std::string> kept;
+    int removed = 0;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string& l = lines[i];
+        std::smatch m;
+        bool write = false;
+        if (StartsWith(l, "  ") && l.find(" call ") != std::string::npos && std::regex_search(l, m, kOp)) {
+            const int op = std::stoi(m[1].str());
+            for (int w : kWrites) write = write || op == w;
+        }
+        if (!write) {
+            kept.push_back(l);
+            continue;
+        }
+        std::smatch d;
+        if (std::regex_search(l, d, kDef)) {
+            std::string esc;
+            for (char c : d[1].str()) {
+                if (c == '.') esc += "\\.";
+                else esc += c;
+            }
+            const std::regex use(esc + "(?![\\w.])");
+            // Within its own function: a hull shader's two number apart.
+            size_t lo = 0, hi = lines.size();
+            for (size_t k = 0; k < i; ++k)
+                if (StartsWith(lines[k], "define ")) lo = k;
+            for (size_t k = i; k < lines.size(); ++k)
+                if (lines[k] == "}") { hi = k; break; }
+            for (size_t k = lo; k < hi; ++k)
+                if (k != i && std::regex_search(lines[k], use)) {
+                    *why = "a stage before a split pixel shader that uses the result of a UAV write (dx.op " +
+                           m[1].str() + ")";
+                    return false;
+                }
+        }
+        ++removed;
+    }
+    if (!removed) {
+        *out = text;
+        return true;
+    }
+    std::string body;
+    for (size_t i = 0; i < kept.size(); ++i) {
+        if (i) body += '\n';
+        body += kept[i];
+    }
+    static const std::regex kDecl(R"RX(^declare .*?(@dx\.op\.[\w.]+)\()RX");
+    std::vector<std::string> fin;
+    for (const auto& l : kept) {
+        std::smatch d;
+        if (std::regex_search(l, d, kDecl)) {
+            const std::string name = d[1].str() + "(";
+            size_t n = 0;
+            for (size_t at = body.find(name); at != std::string::npos; at = body.find(name, at + 1)) ++n;
+            if (n == 1) {
+                if (!fin.empty() && StartsWith(fin.back(), "; Function Attrs:")) fin.pop_back();
+                continue;
+            }
+        }
+        fin.push_back(l);
+    }
+    std::string o;
+    for (size_t i = 0; i < fin.size(); ++i) {
+        if (i) o += '\n';
+        o += fin[i];
+    }
+    *out = o;
+    return true;
+}
+
 bool ScratchRegister(const std::string& text, int reg, std::string* out, std::string* why) {
     std::vector<std::string> lines;
     for (size_t at = 0;;) {

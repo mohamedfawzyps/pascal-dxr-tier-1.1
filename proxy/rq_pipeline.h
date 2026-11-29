@@ -397,6 +397,10 @@ public:
     // Stream output declared (0.102.0): pass 2 runs even when pass 0 counted
     // no invocation, since its earlier stages write it whatever is rasterized.
     bool so = false;
+    // A pass-through geometry shader the shim added behind tessellation
+    // (0.99.0): a pipeline statistics query must not see its invocations
+    // (0.103.0).
+    bool addedGs = false;
     // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): this
     // object is the pixel stage, its vertex shader the vertex stage's part B
     // (or F), and `vsStage` the vertex stage (passes 0 and 1, Q, B's rounds;

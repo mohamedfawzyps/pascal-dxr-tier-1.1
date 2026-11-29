@@ -230,6 +230,19 @@ int main(int argc, char** argv) {
                     std::atoi(argv[5]));
         return 0;
     }
+    if (argc >= 4 && std::string(argv[1]) == "quiet") {
+        // A stage's UAV writes removed (0.103.0): <in.ll> <out.ll>.
+        std::string raw;
+        if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
+        std::string out, why;
+        if (!rq::QuietStage(llm::Normalize(raw), &out, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        if (!WriteAll(argv[3], out)) { std::printf("cannot write %s\n", argv[3]); return 1; }
+        std::printf("quiet %s -> %s\n", argv[2], argv[3]);
+        return 0;
+    }
     if (argc >= 8 && std::string(argv[1]) == "tessgs") {
         // The pass-through geometry shader the shim adds behind tessellation
         // (0.99.0): <ds.ll> <ps.ll> <out.ll> <rowTess> <rowKey> <tri|line|point>

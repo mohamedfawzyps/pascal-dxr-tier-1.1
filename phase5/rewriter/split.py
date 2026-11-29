@@ -977,6 +977,50 @@ def instance_vs(text, row):
     return _resolve_attrs(text.rstrip('\n') + '\n' + '\n'.join(add) + '\n')
 
 
+# dx.op stores, atomics and counter updates: what a stage writes to a UAV
+# (0.103.0): textureStore, bufferStore, bufferUpdateCounter, atomicBinOp,
+# atomicCompareExchange, rawBufferStore, textureStoreSample.
+_UAV_WRITES = (67, 69, 70, 78, 79, 140, 225)
+
+
+def quiet_stage(text):
+    """A geometry or hull shader for a split pixel shader's passes before
+    its last (0.103.0): the same with every UAV write removed. Those stages
+    run a fixed number of times, so an application's writes there (a count,
+    an append) must happen once, in the last pass, which keeps them. A write
+    whose result the stage uses is refused: without it the stage would not
+    emit what it does in the last pass. Declarations left unused go too."""
+    lines = text.split('\n')
+    out, removed = [], 0
+    for i, l in enumerate(lines):
+        m = re.search(r'@dx\.op\.[\w.]+\(i32 (\d+)[,)]', l)
+        if l.startswith('  ') and ' call ' in l and m and int(m.group(1)) in _UAV_WRITES:
+            r = re.match(r'^  (%[\w.]+) = ', l)
+            if r:
+                # Within its own function: a hull shader's two number apart.
+                lo = max([k for k in range(i) if lines[k].startswith('define ')] or [0])
+                hi = next((k for k in range(i, len(lines)) if lines[k] == '}'), len(lines))
+                use = re.compile(re.escape(r.group(1)) + r'(?![\w.])')
+                if any(use.search(lines[k]) for k in range(lo, hi) if k != i):
+                    raise Unsupported('a stage before a split pixel shader that uses the result of a UAV write '
+                                      '(dx.op %s)' % m.group(1))
+            removed += 1
+            continue
+        out.append(l)
+    if not removed:
+        return text
+    body = '\n'.join(out)
+    final = []
+    for l in out:
+        d = re.match(r'^declare .*?(@dx\.op\.[\w.]+)\(', l)
+        if d and body.count(d.group(1) + '(') == 1:
+            if final and final[-1].startswith('; Function Attrs:'):
+                final.pop()
+            continue
+        final.append(l)
+    return '\n'.join(final)
+
+
 def scratch_reg(text, reg):
     """A split part's scratch buffer (its node pool) at u`reg` in SPACE
     instead of u0: a RayQuery vertex shader's parts beside a RayQuery pixel
