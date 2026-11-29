@@ -24,6 +24,45 @@ not.
 
 ---
 
+## 0.105.0
+
+**Plan step 6 d: a RayQuery mesh shader writing outputs before its query is
+drawn.** Refused by name in 0.104.0.
+
+- **What runs before the query's exit P runs in compute**, which has no mesh
+  outputs. So each vertex store, primitive store and `EmitIndices` there
+  moves to P (`_sink_mesh_ops` / `SinkMeshOps`, which takes over 0.104.0's
+  move of `SetMeshOutputCounts`; both rewriters, byte-identical). None reads
+  the query, and a mesh shader cannot read its outputs back, so only the
+  paths matter.
+  - **An op whose block dominates P and is post-dominated by it** moves as it
+    is: P is on exactly its paths.
+  - **An op in the arm of an if-then** moves under a flag. The join must
+    dominate P and be post-dominated by it. The arm is entered at E, its
+    every block dominated by E, and every path from E to the join passes the
+    op. The flag is a phi at the join (true from the arm's exit, false from
+    the branch around it), and the op's operands from the arm come in phis
+    there too.
+  - The split carries the flag and the operands across the query, and B runs
+    the op at P where the flag is set. Order is kept.
+  - DXC turned `ms_outprim`'s short-circuit `&&` into an inner if, so the arm
+    is several blocks.
+  - Entered from an entry block with no label, which a phi has to name, the
+    entry gets `bb0:`, the name the normaliser gives it.
+- **Still refused by name:** outputs before the query in both arms of an
+  if-else, or on any other path (`ms_outelse`). Then the rest of step 6:
+  - the query in a loop;
+  - an indirect `DispatchMesh`;
+  - a RayQuery pixel shader behind a mesh shader;
+  - an amplification shader.
+- **Tests:**
+  - `ms_outfirst` (positions and indices before the query, the indices in an
+    if-then) and `ms_outprim` (a per-primitive `SV_CullPrimitive` before the
+    query in a branching arm) match WARP's native run through the shim.
+  - Poisons: 28 diverges, and 29 (the flag swapped) diverges on every pixel.
+  - The debug layer is silent.
+  - Rewriter checks 187 of 187. Dispatch suite dispatch suite green (120 draw cases, 8 of them mesh on WARP through the shim, 312 poison checks), Escher 845 of 845 byte-identical.
+
 ## 0.104.0
 
 **Plan step 6 d: a RayQuery MESH shader is drawn.** It was refused by name,

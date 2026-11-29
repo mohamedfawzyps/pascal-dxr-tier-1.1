@@ -1147,13 +1147,16 @@ def _ms_as_cs(text):
     return text, (entry[2], mesh_ref, nt_ref, view[0] if view else None)
 
 
-def _sink_mesh_counts(text):
-    """A mesh shader's SetMeshOutputCounts moved from before its query's
-    exit P to P's start (0.104.0): DXC put ms_base's between Proceed() and the
-    committed reads, inside the region that runs in compute. It reads nothing
-    of the query; where its block dominates P and P post-dominates it, P is on
-    exactly the paths it was, so the move changes nothing but the part it is
-    in. Elsewhere refused by name."""
+def _sink_mesh_ops(text):
+    """A mesh shader's ops before its query's exit P moved to P (0.104.0:
+    SetMeshOutputCounts; 0.105.0: its outputs, vertex and primitive stores
+    and EmitIndices), since what runs before P runs in compute. None reads
+    the query, and a mesh shader cannot read its outputs back, so only the
+    paths matter. One whose block dominates P and is post-dominated by it
+    moves as it is: P is on exactly its paths. One in the arm of an if-then
+    whose join dominates P (and is post-dominated by it) moves under a flag,
+    set by a phi at the join, its operands from the arm phis there too, and
+    runs at P where the flag is set. Order kept. Elsewhere refused by name."""
     m = Module(text)
     fn = m.functions[0]
     qblocks, S = [], None
@@ -1175,30 +1178,115 @@ def _sink_mesh_counts(text):
         return text   # the split refuses it by name
     after = _reach(fn, P)
     dom = fn.dominators()
-    moves = []
+    preds = fn.preds()
+    plan = []
     for b in fn.blocks:
         if b.label in after:
             continue
         for i in b.instrs:
+            if i.dxop not in (168, 169, 171, 172):
+                continue
+            if b.label in dom[P] and P in pdom[b.label]:
+                plan.append((i.index, None))
+                continue
             if i.dxop == 168:
-                if b.label not in dom[P] or P not in pdom[b.label]:
-                    raise Unsupported('a mesh shader\'s SetMeshOutputCounts on a path its query\'s exit is not on')
-                moves.append(i.index)
-    if not moves:
+                raise Unsupported('a mesh shader\'s SetMeshOutputCounts on a path its query\'s exit is not on')
+            # The arm of an if-then holding it: entered at E from B0, which
+            # branches to E or the join J; left through Y, J's other
+            # predecessor; every block of it dominated by E, and every path
+            # from E to J through this op's block.
+            cond = None
+            for e in fn.blocks:
+                E = e.label
+                if E not in dom[b.label] or len(preds[E]) != 1:
+                    continue
+                B0 = preds[E][0]
+                s0 = fn.block(B0).successors()
+                if len(s0) != 2 or E not in s0:
+                    continue
+                J = s0[1] if s0[0] == E else s0[0]
+                if J == E or len(preds[J]) != 2 or B0 not in preds[J]:
+                    continue
+                Y = preds[J][1] if preds[J][0] == B0 else preds[J][0]
+                arm = _reach(fn, E, J)
+                if (Y not in arm or any(E not in dom[l] for l in arm) or
+                        (b.label != E and J in _reach(fn, E, b.label)) or J not in dom[P] or P not in pdom[J]):
+                    continue
+                cond = (fn.block(Y), B0, J, arm)
+                break
+            if cond is None:
+                raise Unsupported('a mesh output before its query on a path its exit is not on (the next part '
+                                  'of plan step 6)')
+            plan.append((i.index, cond))
+    if not plan:
         return text
     lines = text.split('\n')
-    pb = fn.block(P)
-    at = pb.index + 1
-    for i in pb.instrs:
-        if i.is_phi:
-            at = max(at, i.index + 1)
-    moved = [lines[k] for k in moves]
-    for k in sorted(moves, reverse=True):
-        del lines[k]
-        if k < at:
-            at -= 1
-    lines[at:at] = moved
-    return '\n'.join(lines)
+    entry_label = False
+
+    def lab(l):
+        return l if l is not None else '%bb0'
+
+    def at_block(label):
+        blk = fn.block(label)
+        at = blk.index if blk.index >= 0 else fn.index
+        for i in blk.instrs:
+            if i.is_phi:
+                at = max(at, i.index)
+        return at
+    insert, delete, chain, k = {}, set(), [], 0
+    for idx, cond in sorted(plan, key=lambda x: x[0]):
+        line = lines[idx]
+        delete.add(idx)
+        if cond is None:
+            chain.append(line)
+            continue
+        y, B0, J, arm = cond
+        if B0 is None:
+            if fn.block('%bb0') is not None:
+                raise Unsupported('a mesh output before its query behind an entry block it cannot name')
+            entry_label = True
+        call = re.match(r'^(\s*call void @[\w.$]+\()(.*?)(\)(?:\s*;.*)?)$', line)
+        if not call:
+            raise Unsupported('a mesh output of a shape the move does not know')
+        defs = set(i.result for l in arm for i in fn.block(l).instrs if i.result)
+        phis = ['  %%sp.mf%d = phi i1 [ true, %s ], [ false, %s ]' % (k, lab(y.label), lab(B0))]
+        new = []
+        for j, arg in enumerate(split_args(call.group(2))):
+            ty, v = arg.rsplit(' ', 1)
+            if v in defs:
+                name = '%%sp.mv%d.%d' % (k, j)
+                phis.append('  %s = phi %s [ %s, %s ], [ undef, %s ]' % (name, ty, v, lab(y.label), lab(B0)))
+                new.append('%s %s' % (ty, name))
+            else:
+                new.append(arg)
+        insert.setdefault(at_block(J), []).extend(phis)
+        chain += ['  br i1 %%sp.mf%d, label %%sp.mr%d, label %%sp.mj%d' % (k, k, k), '', 'sp.mr%d:' % k,
+                  call.group(1) + ', '.join(new) + call.group(3), '  br label %%sp.mj%d' % k, '', 'sp.mj%d:' % k]
+        k += 1
+    insert.setdefault(at_block(P), []).extend(chain)
+    # P's successors now come from its last part.
+    renamed = set()
+    if k:
+        last = '%%sp.mj%d' % (k - 1)
+        for sname in fn.block(P).successors():
+            blk = fn.block(sname)
+            renamed.add(blk.index)
+            renamed.update(i.index for i in blk.instrs if i.is_phi)
+    out = []
+    for n, l in enumerate(lines):
+        if n not in delete:
+            if n in renamed:
+                if ';' in l and l.split(';', 1)[0].rstrip().endswith(':'):
+                    head, tail = l.split(';', 1)
+                    l = head + ';' + re.sub(re.escape(P) + r'(?![\w.])', last, tail)
+                else:
+                    l = re.sub(r', ' + re.escape(P) + r' \]', ', %s ]' % last, l)
+            out.append(l)
+        if n == fn.index and entry_label:
+            out.append('bb0:')
+        if n in insert:
+            out.extend(insert[n])
+    return '\n'.join(out)
 
 
 def _cs_as_ms(text, back):
@@ -1229,7 +1317,7 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         # compute shaders over the same groups, B the mesh shader again,
         # resuming from its thread's node as a compute shader's B does.
         cs, back = _ms_as_cs(text)
-        cs = _sink_mesh_counts(cs)
+        cs = _sink_mesh_ops(cs)
         a, q, b, info = split(cs, tightened, vsrows, gs, tess)
         for part in (a, q):
             for m in re.finditer(r'@dx\.op\.[\w.]+\(i32 (\d+)', part):

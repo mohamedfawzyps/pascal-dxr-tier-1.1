@@ -708,7 +708,7 @@ struct MeshBack { std::string sig, meshRef, ntRef, view; };
 bool MeshModule(const std::string& text);
 bool MsAsCs(const std::string& text, std::string* out, MeshBack* back, std::string* why);
 bool CsAsMs(const std::string& text, const MeshBack& back, std::string* out, std::string* why);
-bool SinkMeshCounts(const std::string& text, std::string* out, std::string* why);
+bool SinkMeshOps(const std::string& text, std::string* out, std::string* why);
 }  // namespace
 
 SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool tess) {
@@ -720,7 +720,7 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
     MeshBack back;
     if (!MsAsCs(text, &cs, &back, &r.error)) return r;
     std::string sunk;
-    if (!SinkMeshCounts(cs, &sunk, &r.error)) return r;
+    if (!SinkMeshOps(cs, &sunk, &r.error)) return r;
     r = SplitAtQueryImpl(sunk, false, vsRows, gsMode, tess);
     if (!r.ok) return r;
     static const std::regex kOp(R"RX(@dx\.op\.[\w.]+\(i32 (\d+))RX");
@@ -891,7 +891,9 @@ bool CsAsMs(const std::string& text0, const MeshBack& back, std::string* out, st
     return true;
 }
 
-bool SinkMeshCounts(const std::string& text, std::string* out, std::string* why) {
+// split.py's _sink_mesh_ops (0.104.0, 0.105.0): a mesh shader's ops before
+// its query's exit P moved to P, an if-then arm's under a flag.
+bool SinkMeshOps(const std::string& text, std::string* out, std::string* why) {
     *out = text;
     llm::Module m(text);
     if (m.functions.empty()) return true;
@@ -923,19 +925,55 @@ bool SinkMeshCounts(const std::string& text, std::string* out, std::string* why)
     if (!found) return true;   // the split refuses it by name
     const std::set<std::string> after = Reach(fn, P, nullptr);
     auto dom = fn.Dominators();
-    std::vector<int> moves;
+    auto preds = fn.Preds();
+    struct Cond { const llm::Block* y; std::string b0, j; std::set<std::string> arm; };
+    std::vector<std::pair<int, std::unique_ptr<Cond>>> plan;
     for (const auto& b : fn.blocks) {
         if (after.count(b.label)) continue;
-        for (const auto& i : b.instrs)
-            if (i.DxOp() == 168) {
-                if (!dom[P].count(b.label) || !pdom[b.label].count(P)) {
-                    *why = "a mesh shader's SetMeshOutputCounts on a path its query's exit is not on";
-                    return false;
-                }
-                moves.push_back(i.index);
+        for (const auto& i : b.instrs) {
+            const int op = i.DxOp();
+            if (op != 168 && op != 169 && op != 171 && op != 172) continue;
+            if (dom[P].count(b.label) && pdom[b.label].count(P)) {
+                plan.emplace_back(i.index, nullptr);
+                continue;
             }
+            if (op == 168) {
+                *why = "a mesh shader's SetMeshOutputCounts on a path its query's exit is not on";
+                return false;
+            }
+            // The arm of an if-then holding it (split.py's _sink_mesh_ops).
+            std::unique_ptr<Cond> cond;
+            for (const auto& e : fn.blocks) {
+                const std::string E = e.label;
+                if (!dom[b.label].count(E) || preds[E].size() != 1) continue;
+                const std::string B0 = preds[E][0];
+                const llm::Block* b0 = fn.FindBlock(B0);
+                if (!b0) continue;
+                const auto s0 = b0->Successors();
+                if (s0.size() != 2 || (s0[0] != E && s0[1] != E)) continue;
+                const std::string J = s0[0] == E ? s0[1] : s0[0];
+                const auto& pj = preds[J];
+                if (J == E || pj.size() != 2 || (pj[0] != B0 && pj[1] != B0)) continue;
+                const std::string Y = pj[0] == B0 ? pj[1] : pj[0];
+                const std::set<std::string> arm = Reach(fn, E, &J);
+                bool inArm = true;
+                for (const auto& l : arm) if (!dom[l].count(E)) inArm = false;
+                if (!arm.count(Y) || !inArm || (b.label != E && Reach(fn, E, &b.label).count(J)) ||
+                    !dom[P].count(J) || !pdom[J].count(P))
+                    continue;
+                cond.reset(new Cond{ fn.FindBlock(Y), B0, J, arm });
+                break;
+            }
+            if (!cond) {
+                *why = "a mesh output before its query on a path its exit is not on (the next part of plan step 6)";
+                return false;
+            }
+            plan.emplace_back(i.index, std::move(cond));
+        }
     }
-    if (moves.empty()) return true;
+    if (plan.empty()) return true;
+    std::sort(plan.begin(), plan.end(), [](const std::pair<int, std::unique_ptr<Cond>>& x,
+                                           const std::pair<int, std::unique_ptr<Cond>>& y) { return x.first < y.first; });
     std::vector<std::string> lines;
     for (size_t at = 0;;) {
         const size_t nl = text.find('\n', at);
@@ -943,25 +981,113 @@ bool SinkMeshCounts(const std::string& text, std::string* out, std::string* why)
         if (nl == std::string::npos) break;
         at = nl + 1;
     }
-    const llm::Block* pb = fn.FindBlock(P);
-    int at = pb->index + 1;
-    for (const auto& i : pb->instrs)
-        if (i.isPhi) at = (std::max)(at, i.index + 1);
-    std::vector<std::string> moved;
-    for (int k : moves) moved.push_back(lines[(size_t)k]);
-    std::vector<int> desc = moves;
-    std::sort(desc.rbegin(), desc.rend());
-    for (int k : desc) {
-        lines.erase(lines.begin() + k);
-        if (k < at) --at;
+    bool entryLabel = false;
+    auto lab = [](const std::string& l) { return l.empty() ? std::string("%bb0") : l; };
+    auto atBlock = [&](const std::string& label) {
+        const llm::Block* blk = fn.FindBlock(label);
+        int at = blk->index >= 0 ? blk->index : fn.index;
+        for (const auto& i : blk->instrs)
+            if (i.isPhi) at = (std::max)(at, i.index);
+        return at;
+    };
+    std::map<int, std::vector<std::string>> insert;
+    std::set<int> del;
+    std::vector<std::string> chain;
+    int k = 0;
+    static const std::regex kCall(R"RX(^(\s*call void @[\w.$]+\()(.*?)(\)(?:\s*;.*)?)$)RX");
+    for (const auto& e : plan) {
+        const std::string line = lines[(size_t)e.first];
+        del.insert(e.first);
+        if (!e.second) {
+            chain.push_back(line);
+            continue;
+        }
+        const Cond& c = *e.second;
+        if (c.b0.empty()) {
+            if (fn.FindBlock("%bb0")) {
+                *why = "a mesh output before its query behind an entry block it cannot name";
+                return false;
+            }
+            entryLabel = true;
+        }
+        std::smatch call;
+        if (!std::regex_match(line, call, kCall)) {
+            *why = "a mesh output of a shape the move does not know";
+            return false;
+        }
+        std::set<std::string> defs;
+        for (const auto& l : c.arm)
+            for (const auto& i : fn.FindBlock(l)->instrs) if (!i.result.empty()) defs.insert(i.result);
+        const std::string ks = std::to_string(k);
+        std::vector<std::string> phis = { "  %sp.mf" + ks + " = phi i1 [ true, " + lab(c.y->label) + " ], [ false, " +
+                                          lab(c.b0) + " ]" };
+        std::vector<std::string> nw;
+        const auto args = llm::SplitArgs(call[2].str());
+        for (size_t j = 0; j < args.size(); ++j) {
+            const size_t sp = args[j].rfind(' ');
+            const std::string ty = args[j].substr(0, sp), v = args[j].substr(sp + 1);
+            if (defs.count(v)) {
+                const std::string name = "%sp.mv" + ks + "." + std::to_string(j);
+                phis.push_back("  " + name + " = phi " + ty + " [ " + v + ", " + lab(c.y->label) + " ], [ undef, " +
+                               lab(c.b0) + " ]");
+                nw.push_back(ty + " " + name);
+            } else {
+                nw.push_back(args[j]);
+            }
+        }
+        auto& ins = insert[atBlock(c.j)];
+        ins.insert(ins.end(), phis.begin(), phis.end());
+        std::string joined;
+        for (size_t j = 0; j < nw.size(); ++j) joined += (j ? ", " : "") + nw[j];
+        for (const std::string& l : { "  br i1 %sp.mf" + ks + ", label %sp.mr" + ks + ", label %sp.mj" + ks,
+                                      std::string(), "sp.mr" + ks + ":", call[1].str() + joined + call[3].str(),
+                                      "  br label %sp.mj" + ks, std::string(), "sp.mj" + ks + ":" })
+            chain.push_back(l);
+        ++k;
     }
-    lines.insert(lines.begin() + at, moved.begin(), moved.end());
-    std::string o;
-    for (size_t i = 0; i < lines.size(); ++i) {
-        if (i) o += '\n';
-        o += lines[i];
+    auto& insP = insert[atBlock(P)];
+    insP.insert(insP.end(), chain.begin(), chain.end());
+    std::set<int> renamed;
+    std::string last;
+    if (k) {
+        last = "%sp.mj" + std::to_string(k - 1);
+        for (const auto& sname : fn.FindBlock(P)->Successors()) {
+            const llm::Block* blk = fn.FindBlock(sname);
+            renamed.insert(blk->index);
+            for (const auto& i : blk->instrs) if (i.isPhi) renamed.insert(i.index);
+        }
     }
-    *out = o;
+    std::string pe;
+    for (char ch : P) {
+        if (ch == '.') pe += "\\.";
+        else pe += ch;
+    }
+    const std::regex inPreds(pe + "(?![\\w.])"), inPhi(", " + pe + " \\]");
+    std::vector<std::string> o;
+    for (size_t n = 0; n < lines.size(); ++n) {
+        std::string l = lines[n];
+        if (!del.count((int)n)) {
+            if (renamed.count((int)n)) {
+                const size_t sc = l.find(';');
+                std::string head = sc == std::string::npos ? l : l.substr(0, sc);
+                while (!head.empty() && (head.back() == ' ' || head.back() == '\t')) head.pop_back();
+                if (sc != std::string::npos && !head.empty() && head.back() == ':')
+                    l = l.substr(0, sc) + ";" + std::regex_replace(l.substr(sc + 1), inPreds, last);
+                else
+                    l = std::regex_replace(l, inPhi, ", " + last + " ]");
+            }
+            o.push_back(l);
+        }
+        if ((int)n == fn.index && entryLabel) o.push_back("bb0:");
+        auto it = insert.find((int)n);
+        if (it != insert.end()) o.insert(o.end(), it->second.begin(), it->second.end());
+    }
+    std::string res;
+    for (size_t i = 0; i < o.size(); ++i) {
+        if (i) res += '\n';
+        res += o[i];
+    }
+    *out = res;
     return true;
 }
 

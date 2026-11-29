@@ -1,7 +1,7 @@
-// 0.104.0: a RayQuery mesh shader writing a vertex before its query, which
-// the split's compute part A cannot do: refused by name (the next part of
-// plan step 6 writes such outputs from part B, as 0.96.0 does for a pixel
-// shader).
+// 0.105.0: a RayQuery mesh shader writing its vertices' positions and its
+// indices before its query (the indices in an if-then), the colour after:
+// the outputs before the query move to its exit (_sink_mesh_ops), the
+// if-then's under a flag, since the part before the query runs in compute.
 RaytracingAccelerationStructure scene : register(t0);
 struct VO { float4 p : SV_Position; float4 v : TEXCOORD0; };
 [numthreads(4, 1, 1)]

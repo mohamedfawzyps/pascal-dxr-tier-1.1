@@ -416,6 +416,11 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   DXR_TIER11_ASTIER10 (environment only). Next, in order: a mesh output
   before the query, the query in a loop, an indirect DispatchMesh, a
   RayQuery pixel shader behind a mesh shader, an amplification shader.
+- d. Mesh outputs before the query DONE 0.105.0: moved to the query's exit,
+  as they are or under a flag from an if-then arm. Refused by name: an
+  if-else's or any other path's. Next: the query in a loop, an indirect
+  DispatchMesh, a RayQuery pixel shader behind a mesh shader, an
+  amplification shader.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

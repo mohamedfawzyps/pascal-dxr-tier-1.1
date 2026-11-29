@@ -818,10 +818,33 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     const rq::SplitResult s = rq::SplitAtQuery(folded);
     if (!s.ok) return fail(s.error);
     if (!s.mesh) return fail("the split did not take it for a mesh shader");
+    // DXR_TIER11_SPLITPOISON=29, for the suite (0.105.0): the flag of a mesh
+    // output moved from an if-then arm to the query's exit swapped, so it
+    // runs for exactly the threads that did not write it.
+    std::string ta = s.a, tq = s.q, tb = s.b;
+    {
+        char pv[8] = {};
+        if (GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) && std::atoi(pv) == 29)
+            for (std::string* t : { &ta, &tq, &tb }) {
+                std::string o;
+                for (const auto& l : llm::SplitLines(*t)) {
+                    std::string x = l;
+                    if (x.rfind("  %sp.mf", 0) == 0 && x.find(" = phi i1 [ ") != std::string::npos) {
+                        const size_t a1 = x.find("[ true, "), a2 = x.find("[ false, ");
+                        if (a1 != std::string::npos && a2 != std::string::npos) {
+                            x.replace(a2, 9, "[ true, ");
+                            x.replace(a1, 8, "[ false, ");
+                        }
+                    }
+                    o += x + "\n";
+                }
+                *t = o;
+            }
+    }
     std::vector<uint8_t> a, b, qb;
-    if (!AssembleParts(s.a, &a, &err)) return fail("the part before the query does not assemble: " + err);
-    if (!AssembleParts(s.b, &b, &err)) return fail("the part after the query does not assemble: " + err);
-    if (!AssembleParts(s.q, &qb, &err)) return fail("the query part does not assemble: " + err);
+    if (!AssembleParts(ta, &a, &err)) return fail("the part before the query does not assemble: " + err);
+    if (!AssembleParts(tb, &b, &err)) return fail("the part after the query does not assemble: " + err);
+    if (!AssembleParts(tq, &qb, &err)) return fail("the query part does not assemble: " + err);
 
     auto* self = new (std::nothrow) Dxr11DrawPso();
     if (!self) return fail("out of memory");

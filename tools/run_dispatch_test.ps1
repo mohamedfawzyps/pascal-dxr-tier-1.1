@@ -1506,7 +1506,11 @@ else {
         @{ f = 'ms_alpha';     x = @(); p = @('28'); d = 'an alpha-tested Proceed loop, SetMeshOutputCounts first' },
         @{ f = 'ms_base_sm66'; x = @(); p = @('28'); d = 'at Shader Model 6.6' },
         @{ f = 'ms_gs';        x = @('--query', 'stats'); p = @('23', '28'); d = 'pipeline statistics around DispatchMesh' },
-        @{ f = 'ms_base';      x = @('--query', 'occ'); p = @('28'); d = 'an occlusion query around DispatchMesh' })
+        @{ f = 'ms_base';      x = @('--query', 'occ'); p = @('28'); d = 'an occlusion query around DispatchMesh' },
+        # 0.105.0: outputs before the query, moved to its exit; =29 swaps the
+        # flag of one moved from an if-then arm.
+        @{ f = 'ms_outfirst';  x = @(); p = @('28', '29'); d = 'vertex positions and indices written before the query' },
+        @{ f = 'ms_outprim';   x = @(); p = @('28', '29'); d = 'a per-primitive SV_CullPrimitive before the query, in a branching arm' })
     $k = 0
     foreach ($c in $msCases) {
         $k++
