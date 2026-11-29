@@ -278,6 +278,105 @@ static std::string g_hsFile, g_dsFile;
 // writes what the RayQuery one reads (each pixel's winning fragment); the
 // compute shader runs the query for every drawn pixel of it, in place.
 static std::string g_replayIn, g_csFile;
+// --vs f.hlsl (plan step 6 c): the application's vertex shader, a RayQuery
+// one, drawn over the probe's grid (17 x 17 vertices after 3 unused, two
+// triangles a cell, indexed, a base vertex of 3); its pixel shader --ps, or
+// one writing the vertex shader's TEXCOORD0 (a float4).
+static std::string g_vsFile;
+static const char* kVsGridPS = R"(
+struct VO { float4 p : SV_Position; float4 v : TEXCOORD0; };
+float4 main(VO i) : SV_Target { return i.v; }
+)";
+
+// --vsprobe (plan step 6 c probe): RayQuery in a VERTEX shader. On WARP the
+// original; on the 1070 a hand split: pass 1 draws the same vertices as a
+// point list (no pixel shader, every vertex offscreen) with A writing a node
+// keyed by (SV_VertexID, SV_InstanceID) into hashed lists, Q runs the
+// queries, pass 2 is the real draw with B finding its node by key. An
+// indexed grid with shared vertices, a base vertex of 3 and two instances.
+// --nokeyvs: B ignores the instance (the poison).
+static bool g_vsProbe = false, g_noKeyVs = false;
+static const char* kVsCommon = R"(
+RaytracingAccelerationStructure scene : register(t0);
+RWByteAddressBuffer buf : register(u0);
+struct VO { float4 p : SV_Position; float4 v : TEXCOORD0; };
+RayDesc Ray(float4 p, uint vid, uint iid) {
+    RayDesc r;
+    r.Origin = float3(p.x * 1.6 + (vid % 3) * 0.05, p.y * 1.6 + iid * 0.3, 2.0);
+    r.Direction = float3(0, 0, -1); r.TMin = 0; r.TMax = 10;
+    return r;
+}
+float4 Moved(float4 p, uint iid) { p.x += iid * 0.1; p.z = 0.5 - 0.2 * iid; return p; }
+)";
+static const char* kVsOrig = R"(
+VO main(float4 p : POSITION, uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    VO o; o.p = Moved(p, iid);
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(scene, 0, 0xFF, Ray(p, vid, iid));
+    q.Proceed();
+    const bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    o.v = float4(hit ? q.CommittedRayT() : -1.0, hit ? q.CommittedTriangleBarycentrics().x : 0.0,
+                 hit ? q.CommittedTriangleBarycentrics().y : 0.0, iid);
+    return o;
+}
+)";
+static std::string VsA(bool nokey) { return std::string(R"(
+float4 main(float4 p : POSITION, uint vid : SV_VertexID, uint iid : SV_InstanceID) : SV_Position {
+    const RayDesc r = Ray(p, vid, iid);
+    uint n;
+    buf.InterlockedAdd(0, 1, n);
+    if (n < 65536) {
+        const uint b = 4 + 65536 * 4 + n * 32;
+        buf.Store2(b, uint2(vid, iid));
+        buf.Store2(b + 12, asuint(r.Origin.xy));
+        uint prev;
+        buf.InterlockedExchange(4 + ((vid * 31 + )") + (nokey ? "0" : "iid * 7") + R"() & 0xFFFF) * 4, n, prev);
+        buf.Store(b + 28, prev);
+    }
+    return float4(2, 2, 0, 1);   // outside the clip volume: nothing rasterized
+}
+)"; }
+static std::string VsB(bool nokey) {
+    return std::string(R"(
+VO main(float4 p : POSITION, uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    VO o; o.p = Moved(p, iid);
+    uint n = buf.Load(4 + ((vid * 31 + )") + (nokey ? "0" : "iid * 7") + R"() & 0xFFFF) * 4);
+    uint b = 0;
+    [loop] while (n != 0xFFFFFFFF) {
+        b = 4 + 65536 * 4 + n * 32;
+        if (buf.Load(b) == vid && )" + std::string(nokey ? "true" : "buf.Load(b + 4) == iid") + R"() break;
+        n = buf.Load(b + 28);
+    }
+    if (n == 0xFFFFFFFF) { o.v = float4(-7, -7, -7, -7); return o; }
+    const uint3 v = buf.Load3(b + 16);
+    o.v = float4(asfloat(v.x), asfloat(v.y), asfloat(v.z), iid);
+    return o;
+}
+)";
+}
+static const char* kVsQ = R"(
+RaytracingAccelerationStructure scene : register(t0);
+RWByteAddressBuffer buf : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 t : SV_DispatchThreadID) {
+    if (t.x >= buf.Load(0) || t.x >= 65536) return;
+    const uint b = 4 + 65536 * 4 + t.x * 32;
+    RayDesc r;
+    r.Origin = float3(asfloat(buf.Load2(b + 12)), 2.0);
+    r.Direction = float3(0, 0, -1); r.TMin = 0; r.TMax = 10;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(scene, 0, 0xFF, r);
+    q.Proceed();
+    const bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    buf.Store3(b + 16, uint3(asuint(hit ? q.CommittedRayT() : -1.0),
+                             asuint(hit ? q.CommittedTriangleBarycentrics().x : 0.0),
+                             asuint(hit ? q.CommittedTriangleBarycentrics().y : 0.0)));
+}
+)";
+static const char* kVsPS = R"(
+struct VO { float4 p : SV_Position; float4 v : TEXCOORD0; };
+float4 main(VO i) : SV_Target { return i.v; }
+)";
 
 static std::string ReadText(const std::string& path) {
     std::string s;
@@ -371,6 +470,28 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     };
     auto vb = Upload(g, draw, sizeof(draw));
     D3D12_VERTEX_BUFFER_VIEW vbv{ vb->GetGPUVirtualAddress(), sizeof(draw), 16 };
+    // --vs (plan step 6 c): the grid instead.
+    std::vector<float> gridV;
+    std::vector<uint16_t> gridI;
+    if (!g_vsFile.empty()) {
+        const int G = 16;
+        gridV.assign(4 * 3, 0.0f);
+        for (int y = 0; y <= G; ++y)
+            for (int x = 0; x <= G; ++x) {
+                gridV.push_back(-0.9f + 1.8f * x / G); gridV.push_back(-0.9f + 1.8f * y / G);
+                gridV.push_back(0.5f); gridV.push_back(1.0f);
+            }
+        for (int y = 0; y < G; ++y)
+            for (int x = 0; x < G; ++x) {
+                const uint16_t a0 = (uint16_t)(y * (G + 1) + x), b0 = (uint16_t)(a0 + 1),
+                               c0 = (uint16_t)(a0 + G + 1), d0 = (uint16_t)(c0 + 1);
+                for (uint16_t v : { a0, b0, c0, b0, d0, c0 }) gridI.push_back(v);
+            }
+        vb = Upload(g, gridV.data(), gridV.size() * 4);
+        vbv = { vb->GetGPUVirtualAddress(), (UINT)(gridV.size() * 4), 16 };
+        g_indexed = true;
+    }
+    const UINT gridN = (UINT)gridI.size();
 
     // --indirect (0.93.0): the draw as an ExecuteIndirect of three commands,
     // one triangle each, so every command's triangle is primitive 0; --count
@@ -391,7 +512,11 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         HR(g.dev->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&drawSig)), "CreateCommandSignature");
         std::vector<UINT> a;
         for (UINT i = 0; i < commands; ++i) {
-            if (g_indexed) { a.push_back(3); a.push_back(g_inst); a.push_back(3 * i); a.push_back(0); a.push_back(0); }
+            if (gridN) {
+                // The grid's indices, a share each command (a multiple of 3).
+                const UINT per = gridN / commands;
+                a.push_back(per); a.push_back(g_inst); a.push_back(per * i); a.push_back(3); a.push_back(0);
+            } else if (g_indexed) { a.push_back(3); a.push_back(g_inst); a.push_back(3 * i); a.push_back(0); a.push_back(0); }
             else { a.push_back(3); a.push_back(g_inst); a.push_back(3 * i); a.push_back(0); }
         }
         auto put = [&](const void* data, size_t n, D3D12_RESOURCE_STATES st) {
@@ -407,12 +532,16 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
             const UINT c[4] = { 0, 3, 0, 0 };   // the count at offset 4
             countBuf = put(c, sizeof(c), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         }
-        if (g_indexed) {
+        if (g_indexed && !gridN) {
             uint16_t idx[12];
             for (int i = 0; i < 12; ++i) idx[i] = (uint16_t)i;
             ib = put(idx, sizeof(idx), D3D12_RESOURCE_STATE_INDEX_BUFFER);
             ibv = { ib->GetGPUVirtualAddress(), sizeof(idx), DXGI_FORMAT_R16_UINT };
         }
+    }
+    if (gridN) {
+        ib = Upload(g, gridI.data(), gridI.size() * 2);
+        ibv = { ib->GetGPUVirtualAddress(), gridN * 2, DXGI_FORMAT_R16_UINT };
     }
 
     // Render target and depth.
@@ -451,6 +580,136 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     HR(g.dev->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs)), "rs");
 
     Dxc dxc; dxc.init();
+    if (g_vsProbe) {
+        // The grid: 17 x 17 vertices after 3 unused ones (the base vertex),
+        // two triangles a cell, indexed.
+        const int G = 16;
+        std::vector<float> vtx(4 * 3, 0.0f);
+        for (int y = 0; y <= G; ++y)
+            for (int x = 0; x <= G; ++x) {
+                vtx.push_back(-0.9f + 1.8f * x / G); vtx.push_back(-0.9f + 1.8f * y / G);
+                vtx.push_back(0.5f); vtx.push_back(1.0f);
+            }
+        std::vector<uint16_t> idx;
+        for (int y = 0; y < G; ++y)
+            for (int x = 0; x < G; ++x) {
+                const uint16_t a = (uint16_t)(y * (G + 1) + x), b = (uint16_t)(a + 1),
+                               c = (uint16_t)(a + G + 1), d = (uint16_t)(c + 1);
+                for (uint16_t v : { a, b, c, b, d, c }) idx.push_back(v);
+            }
+        auto vb2 = Upload(g, vtx.data(), vtx.size() * 4);
+        auto ib2 = Upload(g, idx.data(), idx.size() * 2);
+        D3D12_VERTEX_BUFFER_VIEW vv{ vb2->GetGPUVirtualAddress(), (UINT)(vtx.size() * 4), 16 };
+        D3D12_INDEX_BUFFER_VIEW iv{ ib2->GetGPUVirtualAddress(), (UINT)(idx.size() * 2), DXGI_FORMAT_R16_UINT };
+        D3D12_INPUT_ELEMENT_DESC ie2{ "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,
+                                      D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+        auto mk = [&](IDxcBlob* vsb, IDxcBlob* psb, bool points) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+            d.pRootSignature = rs.Get();
+            d.VS = { vsb->GetBufferPointer(), vsb->GetBufferSize() };
+            if (psb) d.PS = { psb->GetBufferPointer(), psb->GetBufferSize() };
+            d.BlendState.RenderTarget[0].RenderTargetWriteMask = psb ? D3D12_COLOR_WRITE_ENABLE_ALL : 0;
+            d.SampleMask = 0xFFFFFFFF;
+            d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            d.RasterizerState.DepthClipEnable = TRUE;
+            d.DepthStencilState.DepthEnable = psb ? TRUE : FALSE;
+            d.DepthStencilState.DepthWriteMask = psb ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+            d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+            d.InputLayout = { &ie2, 1 };
+            d.PrimitiveTopologyType = points ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            d.NumRenderTargets = 1;
+            d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            d.SampleDesc.Count = 1;
+            ComPtr<ID3D12PipelineState> p;
+            HR(g.dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p)), "CreateGraphicsPipelineState (vs probe)");
+            return p;
+        };
+        auto ps2 = dxc.compile(kVsPS, L"ps_6_5");
+        const UINT bufBytes2 = 4 + 65536 * 4 + 65536 * 32;
+        auto nodes2 = Buffer(g.dev.Get(), bufBytes2, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        std::vector<uint32_t> init2(1 + 65536, 0xFFFFFFFFu);
+        init2[0] = 0;
+        auto initB = Upload(g, init2.data(), init2.size() * 4);
+        g.list->CopyBufferRegion(nodes2.Get(), 0, initB.Get(), 0, init2.size() * 4);
+        Barrier(g.list.Get(), nodes2.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        auto rtv2 = rtvH->GetCPUDescriptorHandleForHeapStart();
+        auto dsv2 = dsvH->GetCPUDescriptorHandleForHeapStart();
+        g.list->ClearRenderTargetView(rtv2, clear, 0, nullptr);
+        g.list->ClearDepthStencilView(dsv2, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        D3D12_VIEWPORT vp2{ 0, 0, (float)kW, (float)kH, 0, 1 };
+        D3D12_RECT sc2{ 0, 0, (LONG)kW, (LONG)kH };
+        auto draw = [&](ID3D12PipelineState* p, bool points) {
+            g.list->SetPipelineState(p);
+            g.list->SetGraphicsRootSignature(rs.Get());
+            g.list->SetGraphicsRootShaderResourceView(0, tlas->GetGPUVirtualAddress());
+            g.list->SetGraphicsRootUnorderedAccessView(1, nodes2->GetGPUVirtualAddress());
+            const UINT wh3[2] = { kW, kH };
+            g.list->SetGraphicsRoot32BitConstants(2, 2, wh3, 0);
+            g.list->OMSetRenderTargets(1, &rtv2, FALSE, &dsv2);
+            g.list->RSSetViewports(1, &vp2);
+            g.list->RSSetScissorRects(1, &sc2);
+            g.list->IASetPrimitiveTopology(points ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            g.list->IASetVertexBuffers(0, 1, &vv);
+            g.list->IASetIndexBuffer(&iv);
+            g.list->DrawIndexedInstanced((UINT)idx.size(), 2, 0, 3, 0);
+        };
+        std::vector<ComPtr<ID3D12PipelineState>> live2;
+        if (!split) {
+            auto vs = dxc.compile(std::string(kVsCommon) + kVsOrig, L"vs_6_5");
+            auto p = mk(vs.Get(), ps2.Get(), false);
+            live2.push_back(p);
+            draw(p.Get(), false);
+        } else {
+            auto va = dxc.compile(std::string(kVsCommon) + VsA(g_noKeyVs), L"vs_6_5");
+            auto vbB = dxc.compile(std::string(kVsCommon) + VsB(g_noKeyVs), L"vs_6_5");
+            auto q = dxc.compile(kVsQ, L"cs_6_5");
+            auto p1 = mk(va.Get(), nullptr, true);
+            auto p2 = mk(vbB.Get(), ps2.Get(), false);
+            D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+            cd.pRootSignature = rs.Get();
+            cd.CS = { q->GetBufferPointer(), q->GetBufferSize() };
+            ComPtr<ID3D12PipelineState> pq;
+            HR(g.dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pq)), "CreateComputePipelineState (vs Q)");
+            live2.push_back(p1); live2.push_back(p2); live2.push_back(pq);
+            draw(p1.Get(), true);
+            UavBarrier(g.list.Get());
+            g.list->SetPipelineState(pq.Get());
+            g.list->SetComputeRootSignature(rs.Get());
+            g.list->SetComputeRootShaderResourceView(0, tlas->GetGPUVirtualAddress());
+            g.list->SetComputeRootUnorderedAccessView(1, nodes2->GetGPUVirtualAddress());
+            g.list->Dispatch(65536 / 64, 1, 1);
+            UavBarrier(g.list.Get());
+            draw(p2.Get(), false);
+        }
+        const UINT pitch2 = kW * 16;
+        auto rb2 = Buffer(g.dev.Get(), (UINT64)pitch2 * kH, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        auto nrb = Buffer(g.dev.Get(), 4, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        Barrier(g.list.Get(), rt.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(g.list.Get(), nodes2.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        g.list->CopyBufferRegion(nrb.Get(), 0, nodes2.Get(), 0, 4);
+        D3D12_TEXTURE_COPY_LOCATION dst2{}, src2{};
+        dst2.pResource = rb2.Get(); dst2.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst2.PlacedFootprint.Footprint = { DXGI_FORMAT_R32G32B32A32_FLOAT, kW, kH, 1, pitch2 };
+        src2.pResource = rt.Get(); src2.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        g.list->CopyTextureRegion(&dst2, 0, 0, 0, &src2, nullptr);
+        g.flush();
+        void* pm = nullptr;
+        HR(nrb->Map(0, nullptr, &pm), "map count");
+        std::printf("[%s] vertex nodes written: %u (indices %u x 2 instances)\n", warp ? "warp" : "hw",
+                    *static_cast<UINT*>(pm), (unsigned)idx.size());
+        nrb->Unmap(0, nullptr);
+        HR(rb2->Map(0, nullptr, &pm), "map readback");
+        FILE* fo = std::fopen(outPath, "wb");
+        if (!fo) throw std::runtime_error("cannot write the output");
+        std::fwrite(pm, 1, (size_t)pitch2 * kH, fo);
+        std::fclose(fo);
+        rb2->Unmap(0, nullptr);
+        std::printf("[%s] wrote %s\n", warp ? "warp" : "hw", outPath);
+        return 0;
+    }
     if (!g_replayIn.empty()) {
         std::vector<char> img(kW * kH * 16);
         FILE* fi = std::fopen(g_replayIn.c_str(), "rb");
@@ -490,7 +749,10 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
                     g_csFile.c_str(), outPath);
         return 0;
     }
-    auto vs = dxc.compile(g_inst > 1 ? kVSInst : kVS, L"vs_6_5");
+    const bool vsDxil = g_vsFile.size() > 5 && g_vsFile.substr(g_vsFile.size() - 5) == ".dxil";
+    auto vs = vsDxil ? dxc.load(ReadText(g_vsFile)) : !g_vsFile.empty() ? dxc.compile(ReadText(g_vsFile), g_vsFile.find("sm66") != std::string::npos
+                                                                     ? L"vs_6_6" : L"vs_6_5")
+                                : dxc.compile(g_inst > 1 ? kVSInst : kVS, L"vs_6_5");
     ComPtr<IDxcBlob> gs;
     if (!g_gsFile.empty()) gs = dxc.compile(ReadText(g_gsFile), L"gs_6_5");
     ComPtr<IDxcBlob> hs, dsh;
@@ -606,12 +868,17 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
             if (g_indexed) g.list->IASetIndexBuffer(&ibv);
             g.list->ExecuteIndirect(drawSig.Get(), commands, argBuf.Get(), 0, countBuf.Get(), countBuf ? 4 : 0);
         } else {
-            g.list->DrawInstanced(9, g_inst, 0, 0);
+            if (gridN) {
+                g.list->IASetIndexBuffer(&ibv);
+                g.list->DrawIndexedInstanced(gridN, g_inst, 0, 3, 0);
+            } else {
+                g.list->DrawInstanced(9, g_inst, 0, 0);
+            }
         }
     };
     std::vector<ComPtr<ID3D12PipelineState>> live;   // held until the list has run
     if (!split) {
-        std::string src = kPS;
+        std::string src = !g_vsFile.empty() ? std::string(kVsGridPS) : kPS;
         const wchar_t* model = L"ps_6_5";
         if (!g_psFile.empty()) {
             FILE* fi = std::fopen(g_psFile.c_str(), "rb");
@@ -710,6 +977,9 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--hs" && i + 1 < argc) g_hsFile = argv[++i];
             if (std::string(argv[i]) == "--ds" && i + 1 < argc) g_dsFile = argv[++i];
             if (std::string(argv[i]) == "--replay" && i + 1 < argc) g_replayIn = argv[++i];
+            if (std::string(argv[i]) == "--vsprobe") g_vsProbe = true;
+            if (std::string(argv[i]) == "--vs" && i + 1 < argc) g_vsFile = argv[++i];
+            if (std::string(argv[i]) == "--nokeyvs") g_noKeyVs = true;
             if (std::string(argv[i]) == "--cs" && i + 1 < argc) g_csFile = argv[++i];
             if (std::string(argv[i]) == "--inst" && i + 1 < argc) g_inst = (UINT)std::atoi(argv[++i]);
             if (std::string(argv[i]) == "--indirect") g_indirect = true;

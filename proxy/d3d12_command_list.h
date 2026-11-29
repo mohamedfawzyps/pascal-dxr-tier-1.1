@@ -139,7 +139,11 @@ struct Dxr11DrawPend {
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> sig;
     Microsoft::WRL::ComPtr<ID3D12Resource> argBuf, countBuf;
     UINT64 argOffset = 0, countOffset = 0;
-    UINT stride = 0, maxCount = 0, commands = 1;    ~Dxr11DrawPend() {
+    UINT stride = 0, maxCount = 0, commands = 1;
+    // A vertex shader's draw (plan step 6 c): pass 0's pipeline statistics,
+    // resolved into the readback at byte 64.
+    Microsoft::WRL::ComPtr<ID3D12QueryHeap> stats;
+    ~Dxr11DrawPend() {
         gfx.ReleaseAll();
         for (auto* h : heaps) if (h) h->Release();
     }

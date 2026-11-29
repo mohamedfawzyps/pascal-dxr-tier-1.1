@@ -376,8 +376,16 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   the domain shader writing its own, the application's geometry shader or a
   pass-through the shim adds writing the key; triangles, isolines and
   points. WARP draws isolines wrongly, so those are checked by replay (the
-  1070's own query-free image, the query run on WARP per pixel). Next:
-  mesh and amplification shaders (the 1070's `MeshShaderTier` is 0).
+  1070's own query-free image, the query run on WARP per pixel). Next, by
+  the order above: vertex (written "mesh and amplification" in 0.99.0, which
+  skipped it).
+- c. Vertex DONE 0.100.0: the pixel split's nodes keyed by vertex, instance
+  and draw; passes before the query draw part A alone as points; pass 0's
+  count is the draw's `IAVertices` (the 1070 ran 1216 invocations for 578
+  vertices, so a count of invocations bounds nothing). Refused by name: a
+  RayQuery vertex shader beside a RayQuery pixel shader, and one with stream
+  output (designed, untested). Next: those two, then mesh and amplification
+  (the 1070's `MeshShaderTier` is 0; tested on WARP through a knob).
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

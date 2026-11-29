@@ -307,6 +307,52 @@ def _pixel(text):
     return re.search(r'^!\d+ = !\{!"ps", i32 \d+, i32 \d+\}', text, re.M) is not None
 
 
+def _vertex(text):
+    return re.search(r'^!\d+ = !\{!"vs", i32 \d+, i32 \d+\}', text, re.M) is not None
+
+
+def _vs_prepare(text):
+    """A vertex shader's key inputs (plan step 6 c): SV_VertexID and
+    SV_InstanceID, added past its inputs when it does not read them (system
+    values, which nothing before it has to supply). (text, their elements.)
+    Its view-id state, which maps inputs to outputs, goes: stale, and
+    optional."""
+    md, ep, entry = _md(text)
+    if entry[2] == 'null':
+        raise Unsupported('a vertex shader with no signature')
+    sig = split_args(md[int(entry[2][1:])])
+    ins = split_args(md[int(sig[0][1:])]) if sig[0] != 'null' else []
+    vid = iid = None
+    for e in ins:
+        f = split_args(md[int(e[1:])])
+        if f[3] == 'i8 1':
+            vid = int(f[0].split()[1])
+        if f[3] == 'i8 2':
+            iid = int(f[0].split()[1])
+    if vid is None or iid is None:
+        nxt = max(md) + 1
+        add = ['!%d = !{i32 0}' % nxt, '!%d = !{i32 3, i32 1}' % (nxt + 1)]
+        row, ins2, k = _sig_rows(md, ins), list(ins), nxt + 2
+        for kind, name in ((1, 'SV_VertexID'), (2, 'SV_InstanceID')):
+            if (vid if kind == 1 else iid) is not None:
+                continue
+            eid = len(ins2)
+            add.append('!%d = !{i32 %d, !"%s", i8 5, i8 %d, !%d, i8 0, i32 1, i8 1, i32 %d, i8 0, !%d}'
+                       % (k, eid, name, kind, nxt, row, nxt + 1))
+            ins2.append('!%d' % k)
+            k += 1
+            row += 1
+            if kind == 1:
+                vid = eid
+            else:
+                iid = eid
+        add += ['!%d = !{%s}' % (k, ', '.join(ins2)), '!%d = !{%s}' % (k + 1, ', '.join(['!%d' % k] + sig[1:]))]
+        text = _set_node(text, ep, ', '.join(entry[:2] + ['!%d' % (k + 1)] + entry[3:]))
+        text = text.rstrip('\n') + '\n' + '\n'.join(add) + '\n'
+    text = '\n'.join(l for l in text.split('\n') if not l.startswith('!dx.viewIdState = '))
+    return text, vid, iid
+
+
 def _readnone(text):
     """The dx.op functions the module declares readnone."""
     groups = dict((a, b) for a, b in re.findall(r'^attributes (#\d+) = \{ (.*) \}', text, re.M))
@@ -928,7 +974,7 @@ def _ps_entry(text, outputs, cs_props=None):
             text = _set_node(text, props, 'i32 0, i64 %s, i32 4, !%d' % (flags, nxt))
         else:
             add.append('!%d = !{i32 0, i64 %s, i32 4, !%d}' % (props, flags, nxt))
-        text = re.sub(r'^(!\d+ = !\{!)"ps"(, i32 \d+, i32 \d+\})', r'\1"cs"\2', text, flags=re.M)
+        text = re.sub(r'^(!\d+ = !\{!)"(?:ps|vs)"(, i32 \d+, i32 \d+\})', r'\1"cs"\2', text, flags=re.M)
         # The entry node itself, in place: a node left naming the function
         # would name one the lowering renames.
         text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['null', entry[3], '!%d' % props]))
@@ -955,6 +1001,11 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
     elif _pixel(text):
         text, pos_id, prim_id, inst_id, per_sample, inst_row = _ps_prepare(text, vsrows)
         ps_inputs = (pos_id, prim_id, inst_id, None)
+    elif _vertex(text):
+        # A vertex shader (plan step 6 c): its key is its vertex, instance and
+        # draw.
+        text, vs_vid, vs_iid = _vs_prepare(text)
+        ps_inputs, per_sample, inst_row = None, False, 0
     else:
         ps_inputs, per_sample = None, False
     m = Module(text)
@@ -963,12 +1014,18 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
     fn = m.functions[0]
     types = _type_names(text)
     ps = _pixel(text)
+    vs = _vertex(text)
+    # A draw's stage (pixel 0.91.0, vertex plan step 6 c): the same split over
+    # nodes, keyed by invocation.
+    draw = ps or vs
+    kind = 'pixel' if ps else 'vertex'
     # The node's key dwords: behind tessellation (0.99.0) six more, the
     # triangle's domain points.
     pskey = _PS_KEY + (6 if keyab else 0)
-    sm66 = _is_sm66(text) or (ps and re.search(r'^!\d+ = !\{!"ps", i32 6, i32 ([6-9])\}', text, re.M) is not None)
-    # A pixel shader's query part runs in compute, 64 nodes a group.
-    nt = (64, 1, 1) if ps else _numthreads(text)
+    sm66 = _is_sm66(text) or (draw and re.search(r'^!\d+ = !\{!"(?:ps|vs)", i32 6, i32 ([6-9])\}', text,
+                                                 re.M) is not None)
+    # A draw's query part runs in compute, 64 nodes a group.
+    nt = (64, 1, 1) if draw else _numthreads(text)
     NT = nt[0] * nt[1] * nt[2]
 
     # The region: from the first query op to P, the nearest block that
@@ -1075,9 +1132,9 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         for k, i in enumerate(b.instrs):
             if where[id(i)] != 'Q':
                 continue
-            if ps and i.dxop in _PS_ONLY:
-                raise Unsupported('a pixel shader op inside the query region, which runs in compute '
-                                  '(dx.op %d)' % i.dxop)
+            if draw and i.dxop in _PS_ONLY:
+                raise Unsupported('a %s shader op inside the query region, which runs in compute '
+                                  '(dx.op %d)' % (kind, i.dxop))
             bad = None
             if i.dxop == _BARRIER or (i.callee and re.search(r'dx\.op\.(wave|quad)', i.callee)):
                 bad = 'a barrier or wave op inside the query region'
@@ -1096,7 +1153,7 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
     loads = {'Q': [], 'B': []}
     carry = {'Q': [], 'B': []}   # local arrays, by their alloca
 
-    pure_calls = _readnone(text) if ps else set()
+    pure_calls = _readnone(text) if draw else set()
     memo_b = {}
 
     def rebuildable_b(d):
@@ -1116,7 +1173,7 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         """Made again in a later part rather than stored: a handle, a cbuffer
         read, a thread or group id, an address in groupshared memory or in a
         local array."""
-        if ps and Y == 'B':
+        if draw and Y == 'B':
             return rebuildable_b(d)
         return d.dxop in _REBUILD_OPS or (d.body.startswith('extractvalue ') and
                                           defs.get(_operands(d, types)[0], d).dxop in _REBUILD_OPS) or \
@@ -1311,8 +1368,8 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
     # with the query in a loop part F does.
     outw, outs = {}, []
     w_done = w_disc = None
-    a_out = ps and any(where[id(i)] == 'A' and i.dxop == 5 for b in fn.blocks for i in b.instrs)
-    if ps and (loop_h or a_out):
+    a_out = draw and any(where[id(i)] == 'A' and i.dxop == 5 for b in fn.blocks for i in b.instrs)
+    if draw and (loop_h or a_out):
         if helpers and loop_h:
             raise Unsupported('a pixel shader with its query in a loop taking a derivative after it of a value '
                               'carried across it')
@@ -1325,8 +1382,8 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
                     continue
                 m = re.search(r'@dx\.op\.storeOutput\.(\w+)\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) ', i.body)
                 if not m:
-                    raise Unsupported('a pixel shader writing an output at a row computed at run time, with its '
-                                      'query in a loop')
+                    raise Unsupported('a %s shader writing an output at a row computed at run time, with its '
+                                      'query in a loop' % kind)
                 key = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
                 if key not in outw:
                     outw[key] = K
@@ -1470,11 +1527,22 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
             # With helper nodes (0.94.0) an invocation writes 4.
             atomic(o, '%sp.c0', 0, '0', '4' if helpers else '1')
             o += ['  ret void', '', 'sp.anode:']
-        pos, prim, inst, gkey = ps_inputs
         li = '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)'
-        o.append('  %%sp.px = call float @dx.op.loadInput.f32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  %s' % (pos, li))
-        o.append('  %%sp.py = call float @dx.op.loadInput.f32(i32 4, i32 %d, i32 0, i8 1, i32 undef)  %s' % (pos, li))
-        if gkey is None:
+        if vs:
+            # A vertex shader's (plan step 6 c): its vertex and instance.
+            o.append('  %%sp.kx = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  %s'
+                     % (vs_vid, li))
+            o.append('  %%sp.ki = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  %s'
+                     % (vs_iid, li))
+            o += ['  %sp.ky = add i32 0, 0', '  %sp.kp = add i32 0, 0', '  %sp.kq = add i32 0, 0']
+            gkey = prim = inst = None
+        else:
+            pos, prim, inst, gkey = ps_inputs
+            o.append('  %%sp.px = call float @dx.op.loadInput.f32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  %s' % (pos, li))
+            o.append('  %%sp.py = call float @dx.op.loadInput.f32(i32 4, i32 %d, i32 0, i8 1, i32 undef)  %s' % (pos, li))
+        if vs:
+            pass
+        elif gkey is None:
             o.append('  %%sp.kp = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  %s' % (prim, li))
             o.append('  %%sp.ki = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 undef)  %s' % (inst, li))
             o.append('  %sp.kq = add i32 0, 0')
@@ -1505,8 +1573,9 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         o.append('  %%sp.cr = call %%dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %s %%sp.cb, i32 0)  '
                  '; CBufferLoadLegacy(handle,regIndex)' % HANDLE_TYPE)
         o.append('  %sp.kd = extractvalue %dx.types.CBufRet.i32 %sp.cr, 0')
-        o += ['  %sp.kx = fptoui float %sp.px to i32', '  %sp.ky = fptoui float %sp.py to i32',
-              '  %sp.k1 = mul i32 %sp.kx, 73856093', '  %sp.k2 = mul i32 %sp.ky, 19349663',
+        if not vs:
+            o += ['  %sp.kx = fptoui float %sp.px to i32', '  %sp.ky = fptoui float %sp.py to i32']
+        o += ['  %sp.k1 = mul i32 %sp.kx, 73856093', '  %sp.k2 = mul i32 %sp.ky, 19349663',
               '  %sp.k3 = xor i32 %sp.k1, %sp.k2', '  %sp.k4 = xor i32 %sp.k3, %sp.kp',
               '  %sp.k6 = mul i32 %sp.ki, 83492791', '  %sp.k7 = xor i32 %sp.k4, %sp.k6',
               '  %sp.k8 = mul i32 %sp.kd, 50331653', '  %sp.k9 = xor i32 %sp.k7, %sp.k8',
@@ -1592,7 +1661,7 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
               '  %%%s = add i32 %%%s, %d' % (n('tb'), n('s4'), 4 * pskey)]
 
     def prologue(o, which='A'):
-        if ps:
+        if draw:
             handle_only(o)
             ps_prologue(o, which)
             return
@@ -1912,7 +1981,7 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         prologue(o)
         o += [defs[u].line for u in hoist]
         # A pixel shader's round is at 24 (0.95.0): 12 is its count mode.
-        raw_load(o, '24' if ps else '12', '%sp.rd')
+        raw_load(o, '24' if draw else '12', '%sp.rd')
         o += ['  %sp.rc = icmp eq i32 %sp.rd, 0', '  br i1 %sp.rc, label %sp.afirst, label %sp.aresume', '',
               'sp.afirst:']
         raw_store(o, '%sp.tb', '0')
@@ -2009,8 +2078,8 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         A = loop_a()
     else:
         A = []
-        if ps:
-            # A pixel shader's prologue branches (pass 0 counts), so it has an
+        if draw:
+            # A draw's prologue branches (pass 0 counts), so it has an
             # entry of its own before the shader's.
             entry = fn.blocks[0]
             A.append('sp.aentry:')
@@ -2024,9 +2093,9 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
                 continue
             if b.header_line:
                 A.append(b.header_line)
-            elif bi == 0 and ps:
+            elif bi == 0 and draw:
                 A.append('sp.a0:')
-            if bi == 0 and not ps:
+            if bi == 0 and not draw:
                 prologue(A)
                 raw_store(A, '%sp.tb', '0')
             if b is S:
@@ -2114,6 +2183,8 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         # A pixel shader's invocation with no node, or one that did not reach
         # the query: discarded in A, so discarded here, its values zeros (a
         # helper lane goes on with them, for its neighbours' derivatives).
+        # A vertex shader's has nothing to discard: pass 1 runs every vertex
+        # of the draw, so none is without a node.
         ['  call void @dx.op.discard(i32 82, i1 true)  ; Discard(condition)', '  br label %sp.bgo']
         if ps and not loop_h else ['  br label %sp.bjoin' if loop_h else '  ret void']) + ['', 'sp.bgo:']
     load_all(Bt, 'B')
@@ -2147,7 +2218,7 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         for l in lines:
             if label in resume:
                 l = re.sub(r'label %s(?![\w.$-])' % re.escape(loop_h), 'label %%sp.bres%d' % resume.index(label), l)
-            if ps:
+            if draw:
                 # A pixel shader (0.95.0): its outputs and its discard wait in
                 # the node for part F; finishing says so.
                 m = re.search(r'@dx\.op\.storeOutput\.\w+\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) ([^)]+)\)',
@@ -2162,7 +2233,7 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
                     atomic(out, fresh('d'), 2, addr(out, w_disc), w)
                     continue
             if l.strip() == 'ret void':
-                if ps:
+                if draw:
                     raw_store(out, addr(out, w_done), '1')
                 raw_store(out, '%sp.tb', '0')
                 l = '  br label %sp.bjoin'
@@ -2206,9 +2277,11 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
 
     info = {'K': K, 'G': G, 'numthreads': nt, 'stored': len(store['A']) + len(store['Q']),
             'saved': [g for g, _t, _n, _e, _o in saved], 'loop': bool(loop_h)}
-    if ps:
+    if draw:
         info['pixel'] = True
         info['inst_row'] = inst_row
+        if vs:
+            info['vertex'] = True
         if loop_h:
             # Part F (0.95.0): the draw as the application made it, each
             # invocation writing what B left in its node, or discarding.
@@ -2218,8 +2291,8 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
             raw_load(F, addr(F, w_disc), '%sp.fx')
             F += ['  %sp.fd1 = icmp ne i32 %sp.fd, 0', '  %sp.fx1 = icmp eq i32 %sp.fx, 0',
                   '  %sp.fok = and i1 %sp.fd1, %sp.fx1', '  br i1 %sp.fok, label %sp.fout, label %sp.fdis', '',
-                  'sp.fdis:', '  call void @dx.op.discard(i32 82, i1 true)  ; Discard(condition)', '  ret void', '',
-                  'sp.fout:']
+                  'sp.fdis:'] + (['  call void @dx.op.discard(i32 82, i1 true)  ; Discard(condition)'] if ps else []) + [
+                  '  ret void', '', 'sp.fout:']
             for sid, row, col, ov, ty in outs:
                 w = fresh('w')
                 raw_load(F, addr(F, outw[(sid, row, col)]), w)

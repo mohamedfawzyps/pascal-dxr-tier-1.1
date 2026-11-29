@@ -538,6 +538,10 @@ void BindDrawPass(ID3D12GraphicsCommandList4* cl, const Dxr11GfxState& g, Dxr11D
     cl->SetGraphicsRootUnorderedAccessView(dp->param, scratch->GetGPUVirtualAddress());
     cl->SetGraphicsRoot32BitConstant(dp->drawParam, 0, 0);   // command 0 (0.94.0)
     cl->SetPipelineState(pso);
+    // A vertex shader's passes before the query (plan step 6 c): the same
+    // vertices as a point list, every one of them run.
+    if (dp->vertex && (pso == dp->pass1 || pso == dp->passB))
+        cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
 }
 
 // Passes 1 and 2. An indirect draw runs its commands one by one, each with
@@ -664,6 +668,20 @@ void Dxr11CommandList::DrawSplitCommon(std::shared_ptr<Dxr11DrawPend> pend) {
     const UINT hdr[9] = { 0, 0, 0, 1, 0, 0, 0, 0, 0 };
     SplitHeader(m_real, pend->counter.Get(), 9, hdr);
     BindDrawPass(m_real, pend->gfx, dp, pend->counter.Get(), dp->pass1);
+    // A vertex shader (plan step 6 c): how many times pass 1 runs it is the
+    // hardware's (the 1070 ran 1216 invocations for 578 vertices), so the pool
+    // is sized from the vertices the draw reads, its pipeline statistics'
+    // IAVertices, which bounds them.
+    if (dp->vertex) {
+        D3D12_QUERY_HEAP_DESC qd{};
+        qd.Type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+        qd.Count = 1;
+        if (FAILED(dev->CreateQueryHeap(&qd, IID_PPV_ARGS(&pend->stats)))) {
+            m_gfx.Replay(m_real);
+            return RefuseDraw("its pipeline statistics query could not be created");
+        }
+        m_real->BeginQuery(pend->stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+    }
     // =11 ignores the count buffer here too, or the pool would have no room
     // for the commands it held back, and their nodes would draw nothing.
     const bool noCount = SplitPoison() == 11;
@@ -672,6 +690,10 @@ void Dxr11CommandList::DrawSplitCommon(std::shared_ptr<Dxr11DrawPend> pend) {
                                 noCount ? nullptr : pend->countBuf.Get(), noCount ? 0 : pend->countOffset);
     else
         IssueDraw(m_real, *pend, pend->counter.Get());
+    if (dp->vertex) {
+        m_real->EndQuery(pend->stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+        m_real->ResolveQueryData(pend->stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, readback.Get(), 64);
+    }
     SplitUavBarrier(m_real);
     if (pend->countBuf) {
         std::string why;
@@ -2166,9 +2188,16 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                     // A draw of a RayQuery pixel shader (0.91.0): pass 0's count
                     // of its invocations, so a node each, 64 a group of the query.
                     void* mp = nullptr;
-                    D3D12_RANGE rr{ 0, 36 };
+                    D3D12_RANGE rr{ 0, 72 };
                     if (SUCCEEDED(pend.readback->Map(0, &rr, &mp)) && mp) {
                         std::memcpy(&drawCount, mp, 4);
+                        // A vertex shader (plan step 6 c): the vertices the
+                        // draw read, at most one invocation each.
+                        if (pend.rqDraw->dp->vertex) {
+                            UINT64 ia = 0;
+                            std::memcpy(&ia, static_cast<const char*>(mp) + 64, 8);
+                            drawCount = ia > 0x7FFFFFFFull ? 0x7FFFFFFFu : (UINT)ia;
+                        }
                         // An indirect draw (0.93.0): the commands a count
                         // buffer let run, dword 8.
                         Dxr11DrawPend& dd = *pend.rqDraw;

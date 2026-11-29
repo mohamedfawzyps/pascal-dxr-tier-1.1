@@ -427,23 +427,31 @@ HRESULT STDMETHODCALLTYPE Dxr11Device::CreateGraphicsPipelineState(const D3D12_G
                 Dxr11ContainerUsesRayQuery(st[k]->pShaderBytecode, (SIZE_T)st[k]->BytecodeLength)) {
                 NoteRayQuery(m_tier11, "CreateGraphicsPipelineState", st[k]->pShaderBytecode,
                              (SIZE_T)st[k]->BytecodeLength);
-                if (k != 4)
-                    ProxyLog("[dxr-tier-11-proxy-log] RayQuery %s NOT lowered: RayQuery in a %s is the next "
-                             "part of plan step 6; forwarding unchanged, the driver will reject it\n",
-                             names[k], k == 0 ? "vertex shader" : "geometry or tessellation stage");
+                if (k != 4 && k != 0)
+                    ProxyLog("[dxr-tier-11-proxy-log] RayQuery %s NOT lowered: RayQuery in a geometry or "
+                             "tessellation stage is the next part of plan step 6; forwarding unchanged, the "
+                             "driver will reject it\n", names[k]);
             }
     }
-    if (!m_tier11 && pDesc && pDesc->PS.pShaderBytecode &&
-        Dxr11ContainerUsesRayQuery(pDesc->PS.pShaderBytecode, (SIZE_T)pDesc->PS.BytecodeLength) &&
-        ppPipelineState && riid == __uuidof(ID3D12PipelineState)) {
+    // A RayQuery pixel shader (0.91.0) or vertex shader (plan step 6 c), split
+    // across its draw.
+    const D3D12_SHADER_BYTECODE* split = nullptr;
+    if (pDesc && pDesc->VS.pShaderBytecode &&
+        Dxr11ContainerUsesRayQuery(pDesc->VS.pShaderBytecode, (SIZE_T)pDesc->VS.BytecodeLength))
+        split = &pDesc->VS;
+    else if (pDesc && pDesc->PS.pShaderBytecode &&
+             Dxr11ContainerUsesRayQuery(pDesc->PS.pShaderBytecode, (SIZE_T)pDesc->PS.BytecodeLength))
+        split = &pDesc->PS;
+    if (!m_tier11 && split && ppPipelineState && riid == __uuidof(ID3D12PipelineState)) {
         std::string why;
         if (ID3D12PipelineState* pso = Dxr11DrawPso::TryCreate(m_real, pDesc, &why)) {
             *ppPipelineState = pso;
             return S_OK;
         }
-        ProxyLog("[dxr-tier-11-proxy-log] RayQuery pixel shader NOT lowered: %s\n"
-                 "[dxr-tier-11-proxy-log]   forwarding unchanged; the driver will reject it\n", why.c_str());
-        shdump::Refused(pDesc->PS.pShaderBytecode, (size_t)pDesc->PS.BytecodeLength, why.c_str());
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery %s shader NOT lowered: %s\n"
+                 "[dxr-tier-11-proxy-log]   forwarding unchanged; the driver will reject it\n",
+                 split == &pDesc->VS ? "vertex" : "pixel", why.c_str());
+        shdump::Refused(split->pShaderBytecode, (size_t)split->BytecodeLength, why.c_str());
     }
     FWD(CreateGraphicsPipelineState(pDesc, riid, ppPipelineState));
 }
@@ -791,7 +799,11 @@ HRESULT STDMETHODCALLTYPE Dxr11Device::CreatePipelineState(const D3D12_PIPELINE_
 
     // A RayQuery pixel shader in the stream form (0.97.0), split across its
     // draw as the struct form is: every pass from a copy of this stream.
-    const D3D12_SHADER_BYTECODE pixel = ps.Shader("pixel");
+    // A RayQuery vertex shader too (plan step 6 c).
+    D3D12_SHADER_BYTECODE pixel = ps.Shader("vertex");
+    const bool vertexSplit = pixel.pShaderBytecode &&
+                             Dxr11ContainerUsesRayQuery(pixel.pShaderBytecode, (SIZE_T)pixel.BytecodeLength);
+    if (!vertexSplit) pixel = ps.Shader("pixel");
     if (!m_tier11 && ps.complete && pixel.pShaderBytecode &&
         Dxr11ContainerUsesRayQuery(pixel.pShaderBytecode, (SIZE_T)pixel.BytecodeLength) &&
         ppPipelineState && riid == __uuidof(ID3D12PipelineState)) {
@@ -800,8 +812,9 @@ HRESULT STDMETHODCALLTYPE Dxr11Device::CreatePipelineState(const D3D12_PIPELINE_
             *ppPipelineState = pso;
             return S_OK;
         }
-        ProxyLog("[dxr-tier-11-proxy-log] RayQuery pixel shader NOT lowered: %s\n"
-                 "[dxr-tier-11-proxy-log]   forwarding unchanged; the driver will reject it\n", why.c_str());
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery %s shader NOT lowered: %s\n"
+                 "[dxr-tier-11-proxy-log]   forwarding unchanged; the driver will reject it\n",
+                 vertexSplit ? "vertex" : "pixel", why.c_str());
         shdump::Refused(pixel.pShaderBytecode, (size_t)pixel.BytecodeLength, why.c_str());
     }
 

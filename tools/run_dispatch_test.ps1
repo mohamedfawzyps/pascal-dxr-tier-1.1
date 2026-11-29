@@ -1162,6 +1162,8 @@ else {
     $noPatch = 'its domain points tell its patches apart at every pixel'
     $tessTri = @('--hs', 'phase6\cases\tess\hs_tri.hlsl', '--ds', 'phase6\cases\tess\ds_fold.hlsl')
     $tessLine = @('--hs', 'phase6\cases\tess\hs_line.hlsl', '--ds', 'phase6\cases\tess\ds_line.hlsl')
+    $noDrawVs = 'its ray is the same for a vertex in every command that draws it'
+    $ctlPs = 'phase6\cases\tess\ps_gs_ctl.hlsl'
     $replayGs = @('phase6\cases\tess\ps_gs_ctl.hlsl', 'phase6\cases\tess\ps_gs_replay.hlsl')
     $psCases = @(
         @{ n = 'ps_base';        x = @(); p = @('7', '8'); m = @{}; d = 'the ray from the pixel and SV_PrimitiveID' },
@@ -1265,7 +1267,37 @@ else {
            p = @('14', '15', '16'); m = @{}; d = 'behind tessellation and a geometry shader, the stream form' },
         @{ n = 'ps_gs';          x = $tessTri + @('--gs', 'phase6\cases\gs\gs_dup.hlsl', '--indirect', '--inst', '3');
            r = $replayGs; p = @('7', '9', '10', '15', '16'); m = @{};
-           d = 'behind tessellation and a geometry shader, an indirect draw of instanced commands' })
+           d = 'behind tessellation and a geometry shader, an indirect draw of instanced commands' },
+        # Plan step 6 c: a RayQuery VERTEX shader (v), drawn over pstest's
+        # indexed grid (shared vertices, a base vertex of 3), keyed by its
+        # vertex, instance and draw; =17 leaves the vertex out of the key. Not
+        # =14 here: a pass before the query keeping the application's depth
+        # test, with no position, cannot be created.
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; x = @('--inst', '2'); p = @('7', '9', '17');
+           m = @{}; d = 'a RayQuery vertex shader, instanced' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; x = @('--inst', '2', '--indirect');
+           p = @('7', '9', '17'); m = @{ '10' = $noDrawVs }; d = 'an indirect draw of instanced commands' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; x = @('--inst', '2', '--count');
+           p = @('7', '11', '17'); m = @{ '10' = $noDrawVs }; d = 'four commands, a count buffer of 3' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; x = @('--inst', '2', '--stream');
+           p = @('9', '17'); m = @{}; d = 'the stream form' },
+        @{ n = 'vsq_base_sm66';  v = 'phase6\cases\vsq\vsq_base_sm66.hlsl'; x = @('--inst', '2', '--indirect');
+           p = @('7', '9', '17'); m = @{ '10' = $noDrawVs }; d = 'at Shader Model 6.6, indirect and instanced' },
+        @{ n = 'vsq_plain';      v = 'phase6\cases\vsq\vsq_plain.hlsl'; x = @('--ps', $ctlPs); p = @('7', '17'); m = @{};
+           d = 'SV_VertexID and SV_InstanceID added for the key, an alpha-tested Proceed loop' },
+        @{ n = 'vsq_loop';       v = 'phase6\cases\vsq\vsq_loop.hlsl'; x = @('--inst', '2'); p = @('6', '7', '9', '17');
+           m = @{}; d = 'the query in a loop of a trip count by vertex' },
+        @{ n = 'vsq_loop';       v = 'phase6\cases\vsq\vsq_loop.hlsl'; x = @('--inst', '2', '--count', '--stream');
+           p = @('6', '11', '17'); m = @{}; d = 'rounds, a count buffer, the stream form' },
+        @{ n = 'vsq_plain';      v = 'phase6\cases\vsq\vsq_plain.hlsl';
+           x = @('--ps', $ctlPs, '--hs', 'phase6\cases\tess\hs_tri.hlsl', '--ds', 'phase6\cases\tess\ds_pass.hlsl');
+           p = @('7', '17'); m = @{}; d = 'before tessellation' },
+        @{ n = 'vsq_plain';      v = 'phase6\cases\vsq\vsq_plain.hlsl'; x = @('--ps', $ctlPs, '--gs', 'phase6\cases\gs\gs_grid.hlsl');
+           p = @('7', '17'); m = @{}; d = 'before a geometry shader' },
+        @{ n = 'hand\vsq_out';   v = 'phase6\cases\hand\vsq_out.dxil'; x = @('--inst', '2'); p = @('7', '17'); m = @{};
+           d = 'by hand: the position and a component written before the query, one before and after it' },
+        @{ n = 'hand\vsq_out_tex'; v = 'phase6\cases\hand\vsq_out_tex.dxil'; x = @('--inst', '2'); p = @('7', '13', '17');
+           m = @{}; d = 'by hand: components before the query only' })
     # 0.96.0: modules made by hand (phase6\cases\hand), DXIL DXC does not emit,
     # assembled and signed here; pstest takes the container on both sides.
     foreach ($h in Get-ChildItem phase6\cases\hand\*.ll) {
@@ -1277,7 +1309,7 @@ else {
         $k++
         $a = "ps_${k}_a.bin"; $b = "ps_${k}_b.bin"
         $file = if ($c.f) { $c.f } else { "phase6\cases\$($c.n).hlsl" }
-        $args6 = @('--ps', $file) + $c.x
+        $args6 = if ($c.v) { @('--vs', $c.v) + $c.x } else { @('--ps', $file) + $c.x }
         if ($c.r) {
             & .\pstest.exe hw "ps_${k}_c.bin" --ps $c.r[0] @($c.x) | Out-Null
             & .\pstest.exe warp $a --replay "ps_${k}_c.bin" --cs $c.r[1] | Out-Null

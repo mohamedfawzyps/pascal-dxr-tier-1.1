@@ -389,6 +389,11 @@ public:
     // then part F, the draw as made, writing what B left in each node.
     bool loops = false;
     ID3D12PipelineState* passB = nullptr;
+    // A RayQuery VERTEX shader (plan step 6 c): passes 0 and 1 (and B's rounds)
+    // draw the same vertices as a point list, part A alone; pass 2 is the
+    // application's pipeline with B as its vertex shader. Pass 0's count is
+    // the draw's IAVertices, from a pipeline statistics query.
+    bool vertex = false;
     ID3D12PipelineState* qCarrier = nullptr;
     Dxr11RayQueryPso* q = nullptr;          // owned by qCarrier
     ID3D12RootSignature* rs = nullptr;      // the application's, extended

@@ -24,6 +24,54 @@ not.
 
 ---
 
+## 0.100.0
+
+**Plan step 6 c: a RayQuery VERTEX shader is drawn.** Until now one was
+forwarded to the Tier 1.0 driver unchanged and failed, logged as the next
+part of step 6.
+
+- **Probed by hand first** (`pstest --vsprobe`): pass 1 draws the draw's
+  vertices as a point list with part A writing a node each, keyed by
+  (`SV_VertexID`, `SV_InstanceID`), Q runs the queries, pass 2 is the real
+  draw with part B finding its node. An indexed grid with shared vertices, a
+  base vertex of 3 and two instances: 14152 pixels, 0 differ; leaving the
+  instance out of the key, 1555. **Measured: the 1070 ran the vertex shader
+  1216 times for 578 vertices** (WARP 646), so how often pass 1 runs it is
+  the hardware's, and repeats are legal: every repeat writes the same node.
+  A vertex shader with no outputs runs in such a pass, with no pixel shader,
+  on both.
+- **The split's vertex mode** (`split.py`, `split.cpp`, byte-identical) is
+  the pixel mode's nodes and parts, keyed by the vertex in the key's x, the
+  instance and the draw (`_vs_prepare` / `VsPrepare` add `SV_VertexID` and
+  `SV_InstanceID` to its inputs when it does not read them). The query in a
+  loop (rounds, part F) and outputs written before the query come with it.
+- **Passes** (`Dxr11DrawMaker::TryCreateVertexDraw`): passes 0 and 1, and B's
+  rounds, draw part A (or B) alone as points, no other stage, no stream
+  output, no strip cut, writes and tests off (kind 4, both forms); pass 2 is
+  the application's pipeline with B (or F) as its vertex shader. **Pass 0's
+  count is the draw's `IAVertices`**, from a pipeline statistics query
+  resolved into its readback: the vertices a point-list draw reads, at most
+  one invocation each, where a count of invocations would not bound pass 1's.
+- **Refused by name:** a RayQuery vertex shader beside a RayQuery pixel
+  shader, and one with stream output (designed: only pass 2 has it; refused
+  until a test shows it), the next parts of step 6.
+- **Tests.** `pstest --vs` (its pixel shader `--ps`, or one writing its
+  `TEXCOORD0`) draws over the probe's grid; new `vsq_base` (and at 6.6),
+  `vsq_plain` (reads neither id, an alpha-tested Proceed loop), `vsq_loop`,
+  `hand\vsq_out` and `hand\vsq_out_tex` (outputs before the query, which DXC
+  never emits), `gs_grid` and `ds_pass`. Instanced, indirect, with a count
+  buffer, the stream form, at 6.6, the query in a loop, before tessellation
+  and before a geometry shader: all match WARP. `DXR_TIER11_SPLITPOISON=17`
+  (the vertex out of the key) diverges in every case. Measured on the way,
+  each against a query-free control: `gs_dup` on the grid ties in depth
+  (103 pixels apart with no query), so `gs_grid` gives each primitive its
+  own depth; `ds_fold` drops the vertex shader's coordinate, so `ds_pass`
+  carries it. Poison 14 cannot run here (a pass before the query keeping a
+  depth test with no position is not created), and poison 13 on
+  `hand\vsq_out` leaves B without `SV_Position`, which is invalid, hence
+  `vsq_out_tex`. Rewriter checks 162 of 162, dispatch suite 248 of 248, Escher
+  845 of 845 byte-identical.
+
 ## 0.99.0
 
 **Plan step 6 b, eighth part: a RayQuery pixel shader behind tessellation
@@ -4088,7 +4136,7 @@ Both fixed in both implementations, byte-identical.
 ### The test
 
 `rayquery_phi.hlsl` has real control flow in the loop body, with `[branch]` to
-stop DXC flattening it into a `select` â€” which would produce no phi and test
+stop DXC flattening it into a `select` Ã¢â‚¬â€ which would produce no phi and test
 nothing. That one shader carries both bugs: the phi and the `distinct` node
 beside it. 10618 hits, bit-exact against WARP.
 
@@ -4175,7 +4223,7 @@ undefined; no other `dx.op`, the same rule the opcode whitelist follows.
 reaching the loop body through ordinary arithmetic, `fcmp float %bary,
 %thresh`, was invisible to it. So the isolation check never saw those values,
 the generated hit shader referenced ones it never defined, and the ASSEMBLER
-reported it as "use of undefined value" â€” loud, but nowhere near the cause.
+reported it as "use of undefined value" Ã¢â‚¬â€ loud, but nowhere near the cause.
 
 That is almost certainly what the 6 assembler failures in Unreal's log were.
 

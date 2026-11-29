@@ -1007,6 +1007,17 @@ def main():
     else:
         print('  FAILED   %-34s input missing (build_phase5.bat)' % 'tess')
         ok.append(False)
+    # Plan step 6 c: a RayQuery vertex shader, split across its draw (its key
+    # inputs added when it does not read them, a query in a loop, outputs
+    # before the query by hand).
+    for f in ('vsq/vsq_base', 'vsq/vsq_base_sm66', 'vsq/vsq_plain', 'vsq/vsq_loop', 'hand/vsq_out',
+              'hand/vsq_out_tex'):
+        path = os.path.join('phase6', 'cases', f + '.ll')
+        if not os.path.isfile(path):
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
+            continue
+        ok.append(split_checks(f, path))
     # ps_deriv was refused from 0.91.0 to 0.93.0; helper nodes (0.94.0) take it.
     # An output before the query was refused from 0.91.0 to 0.95.0; 0.96.0
     # takes it (hand/ps_out, hand/ps_loop_out above).

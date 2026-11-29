@@ -217,7 +217,9 @@ bool Dxr11DrawPso::RecordCommandCount(ID3D12GraphicsCommandList4* cl, ID3D12Devi
 // make one of its passes (0.97.0: the struct form and the stream form).
 // Kind 0: nothing written but the nodes, nothing tested; 1: the application's
 // state; 2: the application's own pipeline without its pixel shader (the
-// carrier: its root signature and vertex shader as they were).
+// carrier: its root signature and vertex shader as they were); 4 (a vertex
+// shader, plan step 6 c): kind 0 with the vertex shader alone, drawing points,
+// no stream output.
 struct DrawStages {
     D3D12_SHADER_BYTECODE vs{}, hs{}, ds{}, gs{}, ps{};
 };
@@ -234,12 +236,106 @@ using DrawMake = std::function<HRESULT(int kind, ID3D12RootSignature* rs, const 
                                        ID3D12PipelineState** out)>;
 
 struct Dxr11DrawMaker {
+// A RayQuery VERTEX shader (plan step 6 c), split across its draw as a pixel
+// shader is, on the same nodes: keyed by SV_VertexID, SV_InstanceID and the
+// draw. Passes 0 and 1 draw part A alone over the same vertices as a point
+// list (a vertex shader may run more than once per vertex anyway, so a repeat
+// is legal), the query runs over the nodes, and pass 2 is the application's
+// pipeline with part B as its vertex shader: the only pass with its later
+// stages.
+static ID3D12PipelineState* TryCreateVertexDraw(ID3D12Device5* dev, const DrawIn& in, const DrawMake& make,
+                                                std::string* why) {
+    auto fail = [&](const std::string& w) -> ID3D12PipelineState* {
+        *why = "a RayQuery vertex shader, split across its draw: " + w;
+        return nullptr;
+    };
+    if (in.otherStage) return fail("in a mesh pipeline");
+    // Pass 2 alone would write it (the passes before it have none): designed,
+    // and refused until a test shows it.
+    if (in.soEntries) return fail("with stream output (the next part of plan step 6)");
+    if (in.ps.pShaderBytecode && Dxr11ContainerUsesRayQuery(in.ps.pShaderBytecode, (SIZE_T)in.ps.BytecodeLength))
+        return fail("beside a RayQuery pixel shader (the next part of plan step 6)");
+    std::string text, folded, err;
+    if (!dxch::Disassemble(in.vs.pShaderBytecode, (size_t)in.vs.BytecodeLength, &text, &err))
+        return fail("it could not be disassembled: " + err);
+    if (!rq::FoldNvapi(llm::Normalize(text), &folded, &err)) return fail(err);
+    const rq::SplitResult s = rq::SplitAtQuery(folded);
+    if (!s.ok) return fail(s.error);
+    if (!s.vertex) return fail("the split did not take it for a vertex shader");
+    std::vector<uint8_t> a, b, qb, fpart;
+    if (!AssembleParts(s.a, &a, &err)) return fail("the part before the query does not assemble: " + err);
+    if (!AssembleParts(s.b, &b, &err)) return fail("the part after the query does not assemble: " + err);
+    if (s.loops && !AssembleParts(s.f, &fpart, &err))
+        return fail("the part writing the outputs does not assemble: " + err);
+    if (!AssembleParts(s.q, &qb, &err)) return fail("the query part does not assemble: " + err);
+
+    auto* self = new (std::nothrow) Dxr11DrawPso();
+    if (!self) return fail("out of memory");
+    auto bail = [&](const std::string& w) { self->Release(); return fail(w); };
+    if (!ExtendForSplit(dev, in.rs, &self->rs, &self->param, &err, &self->drawParam)) return bail(err);
+    self->K = s.K;
+    self->key = s.nodeKey;
+    self->vertex = true;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+    cd.pRootSignature = self->rs;
+    cd.CS.pShaderBytecode = qb.data();
+    cd.CS.BytecodeLength = qb.size();
+    cd.NodeMask = in.nodeMask;
+    std::string qwhy;
+    self->qCarrier = Dxr11RayQueryPso::TryCreate(dev, &cd, &qwhy);
+    self->q = Dxr11RayQueryPso::From(self->qCarrier);
+    if (!self->qCarrier || !self->q) return bail("the query part was not lowered: " + qwhy);
+    auto hrText = [](const char* what, HRESULT hr) {
+        char bf[112];
+        std::snprintf(bf, sizeof(bf), "the driver did not create %s (hr=0x%08X)", what, (unsigned)hr);
+        return std::string(bf);
+    };
+    DrawStages pts;
+    pts.vs = D3D12_SHADER_BYTECODE{ a.data(), a.size() };
+    HRESULT hr = make(4, self->rs, pts, &self->pass1);
+    if (FAILED(hr)) return bail(hrText("its first pass", hr));
+    self->loops = s.loops;
+    if (s.loops) {
+        // The query in a loop (0.95.0): B every round, as points, writing
+        // nothing but the nodes.
+        pts.vs = D3D12_SHADER_BYTECODE{ b.data(), b.size() };
+        hr = make(4, self->rs, pts, &self->passB);
+        if (FAILED(hr)) return bail(hrText("its rounds' second pass", hr));
+    }
+    DrawStages app;
+    app.vs = s.loops ? D3D12_SHADER_BYTECODE{ fpart.data(), fpart.size() } : D3D12_SHADER_BYTECODE{ b.data(), b.size() };
+    app.hs = in.hs;
+    app.ds = in.ds;
+    app.gs = in.gs;
+    app.ps = in.ps;
+    hr = make(1, self->rs, app, &self->pass2);
+    if (FAILED(hr)) return bail(hrText("its second pass", hr));
+    // What the application holds, never drawn with: its own pipeline cannot be
+    // made (its vertex shader is the Tier 1.1 one), so pass 2's, again.
+    ID3D12PipelineState* carrier = nullptr;
+    hr = make(1, self->rs, app, &carrier);
+    if (FAILED(hr) || !carrier) return bail(hrText("the carrier pipeline state", hr));
+    {
+        std::lock_guard<std::mutex> g(g_drawLock);
+        g_draws[carrier] = self;
+    }
+    carrier->SetPrivateDataInterface(IID_Dxr11DrawPso, self);
+    self->Release();
+    ProxyLog("[dxr-tier-11-proxy-log] RayQuery vertex shader SPLIT across its draw: %u dwords a node "
+             "(%u values carried past the query)%s\n", s.K, s.stored,
+             s.loops ? ", the query in a loop: drawn in rounds, its outputs written by a last pass" : "");
+    return carrier;
+}
+
 static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, const DrawMake& make,
                                           std::string* why) {
     auto fail = [&](const std::string& w) -> ID3D12PipelineState* {
         *why = "a RayQuery pixel shader, split across its draw: " + w;
         return nullptr;
     };
+    if (dev && in.vs.pShaderBytecode &&
+        Dxr11ContainerUsesRayQuery(in.vs.pShaderBytecode, (SIZE_T)in.vs.BytecodeLength))
+        return TryCreateVertexDraw(dev, in, make, why);
     if (!dev || !in.ps.pShaderBytecode) return fail("no pixel shader");
     if (in.otherStage)
         return fail("in a mesh pipeline (the next part of plan step 6)");
@@ -416,6 +512,13 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
         d.GS = s.gs;
         d.PS = s.ps;
         d.CachedPSO = {};
+        if (kind == 4) {
+            // A vertex shader's passes before the query (plan step 6 c).
+            d.StreamOutput = {};
+            d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+            d.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            kind = 0;
+        }
         if (kind == 0) {
             d.BlendState.AlphaToCoverageEnable = FALSE;
             for (auto& rt : d.BlendState.RenderTarget) rt.RenderTargetWriteMask = 0;
@@ -474,6 +577,27 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateStream(ID3D12Device5* dev, const D3D
         if (f) *f = ps;
         if (auto* c = static_cast<D3D12_CACHED_PIPELINE_STATE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)))
             *c = {};
+        if (kind == 4) {
+            // A vertex shader's passes before the query (plan step 6 c): the
+            // vertex shader alone (the other stages emptied above), points, no
+            // stream output, no strip cut.
+            if (auto* so = static_cast<D3D12_STREAM_OUTPUT_DESC*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT)))
+                *so = {};
+            if (auto* ib = static_cast<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE*>(
+                    st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE)))
+                *ib = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            if (auto* t = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE*>(
+                    st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY))) {
+                *t = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+            } else {
+                const D3D12_PRIMITIVE_TOPOLOGY_TYPE pt = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+                st.Append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &pt);
+                // The append moved the bytes: what was found is found again.
+                f = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS));
+                g = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS));
+            }
+            kind = 0;
+        }
         bool blend = false, depth = false;
         // DXR_TIER11_SPLITPOISON=14, for the suite: the stream's passes that
         // should test nothing keep the application's blend and depth state.

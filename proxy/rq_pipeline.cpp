@@ -6,6 +6,7 @@
 #include "lrs_limit.h"
 
 #include "config.h"
+#include "dxil_scan.h"
 
 #include <dxgi1_4.h>
 #include "proxy_log.h"

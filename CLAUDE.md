@@ -165,6 +165,17 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.100.0: PLAN STEP 6 c, A RAYQUERY VERTEX SHADER.** The pixel split's nodes,
+keyed by vertex, instance and draw; the passes before the query draw part A
+alone as points, pass 2 is the application's pipeline with part B. **The
+1070 ran the vertex shader 1216 times for 578 vertices**, so pass 0's count
+is the draw's `IAVertices` (a pipeline statistics query), which bounds pass
+1 where a count of invocations does not. Instanced, indirect, count buffer,
+stream form, 6.6, a query in a loop, outputs before the query, before
+tessellation and a geometry shader: all match WARP; poison 17 diverges.
+Refused by name: beside a RayQuery pixel shader, and with stream output.
+NEXT: those two, then mesh and amplification.
+
 **0.99.0: PLAN STEP 6 b, A RAYQUERY PIXEL SHADER BEHIND TESSELLATION.** A
 patch's triangles share its `SV_PrimitiveID`, so the key adds the
 primitive's domain points: the domain shader writes its own, and the
@@ -174,7 +185,8 @@ wrongly** (only each patch's horizontal line), so those are checked by
 replay: the 1070's own query-free image, the query run on WARP for each
 pixel's fragment. **Helper nodes hashed a neighbour wrongly behind
 tessellation, in both rewriters alike**, found by `ps_deriv` (789 pixels).
-Poison 16 diverges. NEXT: step 6 b, mesh and amplification shaders.
+Poison 16 diverges. NEXT (corrected in 0.100.0: the plan's order puts the
+vertex shader first): step 6 c, a RayQuery vertex shader.
 
 **0.98.0: PLAN STEP 6 b, A RAYQUERY PIXEL SHADER BEHIND A GEOMETRY SHADER.**
 The shim rewrites the geometry shader to write the key before every emit
