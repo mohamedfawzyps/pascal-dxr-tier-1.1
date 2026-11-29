@@ -160,6 +160,12 @@ Parsed Walk(const D3D12_PIPELINE_STATE_STREAM_DESC* d) {
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:
                 std::memcpy(&out.flags, body, sizeof(out.flags));
                 break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: {
+                D3D12_STREAM_OUTPUT_DESC so{};
+                std::memcpy(&so, body, sizeof(so));
+                out.soEntries = so.NumEntries;
+                break;
+            }
             default:
                 if (const char* kind = ShaderKind(type)) {
                     D3D12_SHADER_BYTECODE bc{};
@@ -180,6 +186,42 @@ Parsed Walk(const D3D12_PIPELINE_STATE_STREAM_DESC* d) {
 
     out.complete = true;
     return out;
+}
+
+// The same walk, over a copy (0.97.0). A vector's storage is aligned at least
+// to a pointer, and each subobject keeps its offset, so the layout holds.
+bool Copy(const D3D12_PIPELINE_STATE_STREAM_DESC* d, Stream* out) {
+    out->bytes.clear();
+    if (!Walk(d).complete) return false;
+    const BYTE* p = static_cast<const BYTE*>(d->pPipelineStateSubobjectStream);
+    out->bytes.assign(p, p + d->SizeInBytes);
+    return true;
+}
+
+void* Stream::Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE want) {
+    const SIZE_T tag = sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE);
+    SIZE_T off = 0;
+    while (off + kAlign <= bytes.size()) {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        std::memcpy(&type, bytes.data() + off, tag);
+        const Layout lay = PayloadLayout(type);
+        if (lay.size == 0) return nullptr;
+        const SIZE_T at = AlignUp(tag, lay.align);
+        if (type == want) return bytes.data() + off + at;
+        off += AlignUp(at + lay.size, kAlign);
+    }
+    return nullptr;
+}
+
+void Stream::Append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type, const void* payload) {
+    const Layout lay = PayloadLayout(type);
+    if (lay.size == 0) return;
+    const SIZE_T tag = sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE);
+    const SIZE_T at = AlignUp(tag, lay.align);
+    const SIZE_T base = bytes.size();
+    bytes.resize(base + AlignUp(at + lay.size, kAlign), 0);
+    std::memcpy(bytes.data() + base, &type, tag);
+    std::memcpy(bytes.data() + base + at, payload, lay.size);
 }
 
 }  // namespace psostream

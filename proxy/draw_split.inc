@@ -3,6 +3,8 @@
 // assembly and root signature extension).
 
 #include "draw_count_cs.h"
+#include "pso_stream.h"
+#include <functional>
 
 const GUID IID_Dxr11DrawPso =
     { 0x3d9a6f21, 0x7c4b, 0x4e85, { 0xb1, 0xd0, 0x5a, 0x2e, 0x8c, 0x47, 0xf9, 0x13 } };
@@ -211,26 +213,42 @@ bool Dxr11DrawPso::RecordCommandCount(ID3D12GraphicsCommandList4* cl, ID3D12Devi
     return true;
 }
 
-ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
-                                             std::string* why) {
+// What the split needs of a pipeline, whichever way it was made, and how to
+// make one of its passes (0.97.0: the struct form and the stream form).
+// Kind 0: nothing written but the nodes, nothing tested; 1: the application's
+// state; 2: the application's own pipeline without its pixel shader (the
+// carrier: its root signature and vertex shader as they were).
+struct DrawIn {
+    ID3D12RootSignature* rs = nullptr;
+    D3D12_SHADER_BYTECODE vs{}, ps{};
+    bool otherStage = false;
+    UINT soEntries = 0;
+    UINT nodeMask = 0;
+};
+using DrawMake = std::function<HRESULT(int kind, ID3D12RootSignature* rs, const D3D12_SHADER_BYTECODE& vs,
+                                       const D3D12_SHADER_BYTECODE& ps, ID3D12PipelineState** out)>;
+
+struct Dxr11DrawMaker {
+static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, const DrawMake& make,
+                                          std::string* why) {
     auto fail = [&](const std::string& w) -> ID3D12PipelineState* {
         *why = "a RayQuery pixel shader, split across its draw: " + w;
         return nullptr;
     };
-    if (!dev || !desc || !desc->PS.pShaderBytecode) return fail("no pixel shader");
-    if (desc->GS.pShaderBytecode || desc->HS.pShaderBytecode || desc->DS.pShaderBytecode)
+    if (!dev || !in.ps.pShaderBytecode) return fail("no pixel shader");
+    if (in.otherStage)
         return fail("behind a geometry or tessellation stage, whose SV_PrimitiveID is not the draw's");
-    if (desc->StreamOutput.NumEntries) return fail("with stream output, which would be written three times");
+    if (in.soEntries) return fail("with stream output, which would be written three times");
     std::string text, folded, err;
-    if (!dxch::Disassemble(desc->PS.pShaderBytecode, (size_t)desc->PS.BytecodeLength, &text, &err))
+    if (!dxch::Disassemble(in.ps.pShaderBytecode, (size_t)in.ps.BytecodeLength, &text, &err))
         return fail("it could not be disassembled: " + err);
     if (!rq::FoldNvapi(llm::Normalize(text), &folded, &err)) return fail(err);
     // The vertex shader passes the instance on (0.92.0): SV_PrimitiveID
     // starts again each instance, so the key needs it, and nothing in a pixel
     // shader gives it. Its row is past the vertex shader's outputs.
-    if (!desc->VS.pShaderBytecode) return fail("no vertex shader");
+    if (!in.vs.pShaderBytecode) return fail("no vertex shader");
     std::string vsText;
-    if (!dxch::Disassemble(desc->VS.pShaderBytecode, (size_t)desc->VS.BytecodeLength, &vsText, &err))
+    if (!dxch::Disassemble(in.vs.pShaderBytecode, (size_t)in.vs.BytecodeLength, &vsText, &err))
         return fail("its vertex shader could not be disassembled: " + err);
     vsText = llm::Normalize(vsText);
     const rq::SplitResult s = rq::SplitAtQuery(folded, rq::VsOutputRows(vsText));
@@ -249,7 +267,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     auto* self = new (std::nothrow) Dxr11DrawPso();
     if (!self) return fail("out of memory");
     auto bail = [&](const std::string& w) { self->Release(); return fail(w); };
-    if (!ExtendForSplit(dev, desc->pRootSignature, &self->rs, &self->param, &err, &self->drawParam)) return bail(err);
+    if (!ExtendForSplit(dev, in.rs, &self->rs, &self->param, &err, &self->drawParam)) return bail(err);
     self->K = s.K;
     self->key = s.nodeKey;
 
@@ -258,7 +276,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     cd.pRootSignature = self->rs;
     cd.CS.pShaderBytecode = qb.data();
     cd.CS.BytecodeLength = qb.size();
-    cd.NodeMask = desc->NodeMask;
+    cd.NodeMask = in.nodeMask;
     std::string qwhy;
     self->qCarrier = Dxr11RayQueryPso::TryCreate(dev, &cd, &qwhy);
     self->q = Dxr11RayQueryPso::From(self->qCarrier);
@@ -269,49 +287,26 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
         std::snprintf(bf, sizeof(bf), "the driver did not create %s (hr=0x%08X)", what, (unsigned)hr);
         return std::string(bf);
     };
+    const D3D12_SHADER_BYTECODE vsb{ vs.data(), vs.size() }, ab{ a.data(), a.size() }, bb{ b.data(), b.size() },
+        fb{ fpart.data(), fpart.size() };
     // Pass 1 (and 0): part A, nothing written but the nodes, nothing tested.
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC d1 = *desc;
-    d1.pRootSignature = self->rs;
-    d1.VS.pShaderBytecode = vs.data();
-    d1.VS.BytecodeLength = vs.size();
-    d1.PS.pShaderBytecode = a.data();
-    d1.PS.BytecodeLength = a.size();
-    d1.CachedPSO = {};
-    d1.BlendState.AlphaToCoverageEnable = FALSE;
-    for (auto& rt : d1.BlendState.RenderTarget) rt.RenderTargetWriteMask = 0;
-    d1.DepthStencilState.DepthEnable = FALSE;
-    d1.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-    d1.DepthStencilState.StencilEnable = FALSE;
-    HRESULT hr = dev->CreateGraphicsPipelineState(&d1, IID_PPV_ARGS(&self->pass1));
+    HRESULT hr = make(0, self->rs, vsb, ab, &self->pass1);
     if (FAILED(hr)) return bail(hrText("its first pass", hr));
     self->loops = s.loops;
     if (s.loops) {
         // The query in a loop (0.95.0): B every round as A runs, nothing
         // written but the nodes, nothing tested.
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC db = d1;
-        db.PS.pShaderBytecode = b.data();
-        db.PS.BytecodeLength = b.size();
-        hr = dev->CreateGraphicsPipelineState(&db, IID_PPV_ARGS(&self->passB));
+        hr = make(0, self->rs, vsb, bb, &self->passB);
         if (FAILED(hr)) return bail(hrText("its rounds' second pass", hr));
     }
     // Pass 2: the draw as the application made it, part B; with the query in
     // a loop, part F.
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC d2 = *desc;
-    d2.pRootSignature = self->rs;
-    d2.VS.pShaderBytecode = vs.data();
-    d2.VS.BytecodeLength = vs.size();
-    d2.PS.pShaderBytecode = s.loops ? fpart.data() : b.data();
-    d2.PS.BytecodeLength = s.loops ? fpart.size() : b.size();
-    d2.CachedPSO = {};
-    hr = dev->CreateGraphicsPipelineState(&d2, IID_PPV_ARGS(&self->pass2));
+    hr = make(1, self->rs, vsb, s.loops ? fb : bb, &self->pass2);
     if (FAILED(hr)) return bail(hrText("its second pass", hr));
     // What the application holds: its own pipeline without the pixel shader.
     // Never drawn with.
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC dc = *desc;
-    dc.PS = {};
-    dc.CachedPSO = {};
     ID3D12PipelineState* carrier = nullptr;
-    hr = dev->CreateGraphicsPipelineState(&dc, IID_PPV_ARGS(&carrier));
+    hr = make(2, in.rs, in.vs, D3D12_SHADER_BYTECODE{}, &carrier);
     if (FAILED(hr) || !carrier) return bail(hrText("the carrier pipeline state", hr));
     {
         std::lock_guard<std::mutex> g(g_drawLock);
@@ -323,4 +318,132 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
              "(%u values carried past the query)%s\n", s.K, s.stored,
              s.loops ? ", the query in a loop: drawn in rounds, its outputs written by a last pass" : "");
     return carrier;
+}
+};
+
+ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+                                             std::string* why) {
+    if (!desc) { *why = "a RayQuery pixel shader, split across its draw: no description"; return nullptr; }
+    DrawIn in;
+    in.rs = desc->pRootSignature;
+    in.vs = desc->VS;
+    in.ps = desc->PS;
+    in.otherStage = desc->GS.pShaderBytecode || desc->HS.pShaderBytecode || desc->DS.pShaderBytecode;
+    in.soEntries = desc->StreamOutput.NumEntries;
+    in.nodeMask = desc->NodeMask;
+    return Dxr11DrawMaker::TryCreateDraw(dev, in, [&](int kind, ID3D12RootSignature* rs, const D3D12_SHADER_BYTECODE& vs,
+                                      const D3D12_SHADER_BYTECODE& ps, ID3D12PipelineState** out) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = *desc;
+        d.pRootSignature = rs;
+        d.VS = vs;
+        d.PS = ps;
+        d.CachedPSO = {};
+        if (kind == 0) {
+            d.BlendState.AlphaToCoverageEnable = FALSE;
+            for (auto& rt : d.BlendState.RenderTarget) rt.RenderTargetWriteMask = 0;
+            d.DepthStencilState.DepthEnable = FALSE;
+            d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            d.DepthStencilState.StencilEnable = FALSE;
+        }
+        return dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(out));
+    }, why);
+}
+
+// The stream form (0.97.0): each pass made from a copy of the application's
+// own stream, its root signature, shaders and cached blob replaced and, for a
+// pass that tests nothing, its blend and depth-stencil state too, appended
+// where the stream leaves them at their defaults (which write and test).
+ID3D12PipelineState* Dxr11DrawPso::TryCreateStream(ID3D12Device5* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
+                                                   std::string* why) {
+    const psostream::Parsed p = psostream::Walk(desc);
+    if (!p.complete) {
+        *why = "a RayQuery pixel shader, split across its draw: its pipeline stream could not be read";
+        return nullptr;
+    }
+    Microsoft::WRL::ComPtr<ID3D12Device2> dev2;
+    if (!dev || FAILED(dev->QueryInterface(IID_PPV_ARGS(&dev2)))) {
+        *why = "a RayQuery pixel shader, split across its draw: no ID3D12Device2";
+        return nullptr;
+    }
+    DrawIn in;
+    in.rs = p.rootSignature;
+    in.vs = p.Shader("vertex");
+    in.ps = p.Shader("pixel");
+    in.otherStage = p.Shader("geometry").pShaderBytecode || p.Shader("hull").pShaderBytecode ||
+                    p.Shader("domain").pShaderBytecode || p.Shader("mesh").pShaderBytecode ||
+                    p.Shader("amplification").pShaderBytecode;
+    in.soEntries = p.soEntries;
+    in.nodeMask = p.nodeMask;
+    return Dxr11DrawMaker::TryCreateDraw(dev, in, [&](int kind, ID3D12RootSignature* rs, const D3D12_SHADER_BYTECODE& vs,
+                                      const D3D12_SHADER_BYTECODE& ps, ID3D12PipelineState** out) -> HRESULT {
+        psostream::Stream st;
+        if (!psostream::Copy(desc, &st)) return E_INVALIDARG;
+        // Changed in place first: an append moves the bytes.
+        if (auto* r = static_cast<ID3D12RootSignature**>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)))
+            *r = rs;
+        else
+            return E_INVALIDARG;   // a root signature only in the shaders: not seen created
+        if (auto* v = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS))) *v = vs;
+        auto* f = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS));
+        if (f) *f = ps;
+        if (auto* c = static_cast<D3D12_CACHED_PIPELINE_STATE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)))
+            *c = {};
+        bool blend = false, depth = false;
+        // DXR_TIER11_SPLITPOISON=14, for the suite: the stream's passes that
+        // should test nothing keep the application's blend and depth state.
+        char pv[8] = {};
+        if (GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) && std::atoi(pv) == 14) kind = 3;
+        if (kind == 0) {
+            if (auto* b = static_cast<D3D12_BLEND_DESC*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND))) {
+                b->AlphaToCoverageEnable = FALSE;
+                for (auto& rt : b->RenderTarget) rt.RenderTargetWriteMask = 0;
+                blend = true;
+            }
+            if (auto* d = static_cast<D3D12_DEPTH_STENCIL_DESC*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL))) {
+                d->DepthEnable = FALSE; d->DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; d->StencilEnable = FALSE;
+                depth = true;
+            }
+            if (auto* d = static_cast<D3D12_DEPTH_STENCIL_DESC1*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1))) {
+                d->DepthEnable = FALSE; d->DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; d->StencilEnable = FALSE;
+                d->DepthBoundsTestEnable = FALSE;
+                depth = true;
+            }
+#ifdef __ID3D12Device10_INTERFACE_DEFINED__
+            if (auto* d = static_cast<D3D12_DEPTH_STENCIL_DESC2*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2))) {
+                d->DepthEnable = FALSE; d->DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; d->StencilEnable = FALSE;
+                d->DepthBoundsTestEnable = FALSE;
+                depth = true;
+            }
+#endif
+        }
+        if (!f && ps.pShaderBytecode) st.Append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &ps);
+        if (kind == 0 && !blend) {
+            // The default blend state writes every channel.
+            D3D12_BLEND_DESC b{};
+            for (auto& rt : b.RenderTarget) {
+                rt.SrcBlend = rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+                rt.DestBlend = rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+                rt.BlendOp = rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+                rt.RenderTargetWriteMask = 0;
+            }
+            st.Append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &b);
+        }
+        if (kind == 0 && !depth) {
+            // The default depth-stencil state tests and writes depth.
+            D3D12_DEPTH_STENCIL_DESC d{};
+            d.DepthEnable = FALSE;
+            d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            d.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+            d.StencilEnable = FALSE;
+            d.StencilReadMask = d.StencilWriteMask = 0xFF;
+            for (auto* f2 : { &d.FrontFace, &d.BackFace }) {
+                f2->StencilFailOp = f2->StencilDepthFailOp = f2->StencilPassOp = D3D12_STENCIL_OP_KEEP;
+                f2->StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            }
+            st.Append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, &d);
+        }
+        D3D12_PIPELINE_STATE_STREAM_DESC sd = st.Desc();
+        return dev2->CreatePipelineState(&sd, IID_PPV_ARGS(out));
+    }, why);
 }

@@ -361,6 +361,11 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   writing them first thing (F in a loop). DXC never emits the shape (it
   merges returns into one exit after the query), so the cases are DXIL made
   by hand. Next: the stream form `CreatePipelineState`.
+- b. The stream form DONE 0.97.0: every pass from a copy of the
+  application's stream, shaders and root signature replaced, blend and
+  depth state off for the passes that test nothing (appended where the
+  stream leaves them at their defaults). Next: geometry and tessellation
+  stages.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

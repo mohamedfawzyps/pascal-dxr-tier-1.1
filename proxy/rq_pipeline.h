@@ -372,6 +372,10 @@ class Dxr11DrawPso : public IUnknown {
 public:
     static ID3D12PipelineState* TryCreate(ID3D12Device5* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
                                           std::string* why);
+    // The stream form, CreatePipelineState (0.97.0): every pass made from a
+    // copy of the application's stream.
+    static ID3D12PipelineState* TryCreateStream(ID3D12Device5* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
+                                                std::string* why);
     static Dxr11DrawPso* From(ID3D12PipelineState* p);
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override;
@@ -420,6 +424,7 @@ public:
     // (zeros) from: at least `bytes`, kept until this object dies.
     ID3D12Resource* Fill(ID3D12Device* dev, UINT64 bytes, bool ones);
 private:
+    friend struct Dxr11DrawMaker;   // the core both forms share (0.97.0)
     Dxr11DrawPso() = default;
     ~Dxr11DrawPso();
     std::mutex m_lock;

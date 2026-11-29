@@ -165,6 +165,14 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.97.0: PLAN STEP 6 b, THE STREAM FORM `CreatePipelineState` FOR A
+RAYQUERY PIXEL SHADER.** Each pass is made from a copy of the application's
+own stream, its root signature and shaders replaced, blend and depth state
+turned off for the passes that test nothing, appended where the stream
+leaves them at their defaults. Matches WARP for the base, loop, helper and
+output-before cases; poison 14 diverges. NEXT: step 6 b, geometry and
+tessellation stages.
+
 **0.96.0: PLAN STEP 6 b, AN OUTPUT BEFORE A PIXEL SHADER'S QUERY.** Part A's
 `storeOutput`s go to node words; part B writes them first thing (its own
 after), part F in a loop. **DXC never emits this shape**: it merges every

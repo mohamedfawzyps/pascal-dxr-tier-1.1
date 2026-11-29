@@ -81,6 +81,7 @@ VO main(float4 p : POSITION, uint iid : SV_InstanceID) {
 )";
 static UINT g_inst = 1;
 static bool g_indirect = false, g_count = false, g_indexed = false;   // 0.93.0
+static bool g_stream = false;   // 0.97.0: the pipeline through CreatePipelineState
 
 // The ray of an invocation: through its pixel, offset by its primitive.
 #define RAY_CODE \
@@ -451,6 +452,51 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         d.SampleDesc.Count = 1;
         ComPtr<ID3D12PipelineState> p;
+        if (g_stream) {
+            // --stream (0.97.0): the same pipeline through CreatePipelineState,
+            // as an engine with a unified cache makes it: DEPTH_STENCIL1, and
+            // no BLEND subobject when the default (every channel) is meant.
+            std::vector<BYTE> sb;
+            auto add = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t, const void* v, size_t size, size_t align) {
+                const size_t at = (sizeof(UINT) + align - 1) & ~(align - 1);
+                const size_t step = (at + size + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+                const size_t base = sb.size();
+                sb.resize(base + step, 0);
+                std::memcpy(&sb[base], &t, sizeof(UINT));
+                std::memcpy(&sb[base + at], v, size);
+            };
+#define ADD(T, v) add(T, &(v), sizeof(v), alignof(decltype(v)))
+            ID3D12RootSignature* r = d.pRootSignature;
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, r);
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d.VS);
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS);
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, d.InputLayout);
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, d.PrimitiveTopologyType);
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, d.RasterizerState);
+            D3D12_DEPTH_STENCIL_DESC1 ds{};
+            ds.DepthEnable = d.DepthStencilState.DepthEnable;
+            ds.DepthWriteMask = d.DepthStencilState.DepthWriteMask;
+            ds.DepthFunc = d.DepthStencilState.DepthFunc;
+            ds.StencilReadMask = ds.StencilWriteMask = 0xFF;
+            for (auto* f : { &ds.FrontFace, &ds.BackFace }) {
+                f->StencilFailOp = f->StencilDepthFailOp = f->StencilPassOp = D3D12_STENCIL_OP_KEEP;
+                f->StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            }
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, ds);
+            if (!colour) ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, d.BlendState);
+            D3D12_RT_FORMAT_ARRAY rtf{};
+            rtf.NumRenderTargets = 1; rtf.RTFormats[0] = d.RTVFormats[0];
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, rtf);
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat);
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc);
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, d.SampleMask);
+#undef ADD
+            ComPtr<ID3D12Device2> d2;
+            HR(g.dev.As(&d2), "ID3D12Device2");
+            D3D12_PIPELINE_STATE_STREAM_DESC sd{ sb.size(), sb.data() };
+            HR(d2->CreatePipelineState(&sd, IID_PPV_ARGS(&p)), "CreatePipelineState");
+            return p;
+        }
         HR(g.dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p)), "CreateGraphicsPipelineState");
         return p;
     };
@@ -589,6 +635,7 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--ps" && i + 1 < argc) g_psFile = argv[++i];
             if (std::string(argv[i]) == "--inst" && i + 1 < argc) g_inst = (UINT)std::atoi(argv[++i]);
             if (std::string(argv[i]) == "--indirect") g_indirect = true;
+            if (std::string(argv[i]) == "--stream") g_stream = true;
             if (std::string(argv[i]) == "--count") g_indirect = g_count = true;
             if (std::string(argv[i]) == "--indexed") g_indirect = g_indexed = true;
         }

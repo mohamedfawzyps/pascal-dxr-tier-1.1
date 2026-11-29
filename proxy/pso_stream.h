@@ -27,6 +27,9 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <cstring>
+#include <vector>
+
 namespace psostream {
 
 struct Parsed {
@@ -45,6 +48,14 @@ struct Parsed {
     // Any graphics or mesh stage at all. A stream carrying one is not a compute
     // pipeline whatever else it holds, and must never be substituted.
     bool hasGraphicsStage = false;
+    UINT soEntries = 0;   // stream output (0.97.0)
+
+    // The shader of a kind ("vertex", "pixel", ...), or an empty one.
+    D3D12_SHADER_BYTECODE Shader(const char* kind) const {
+        for (int i = 0; i < shaderCount; ++i)
+            if (shaderKinds[i] && std::strcmp(shaderKinds[i], kind) == 0) return shaders[i];
+        return D3D12_SHADER_BYTECODE{};
+    }
 
     // Every shader the stream carried, so RayQuery detection can report a
     // vertex or pixel shader too. Those have no lowering and the log is the
@@ -59,6 +70,19 @@ struct Parsed {
 };
 
 Parsed Walk(const D3D12_PIPELINE_STATE_STREAM_DESC* d);
+
+// A stream rebuilt (0.97.0, a RayQuery pixel shader's split): a copy of the
+// application's, whose subobjects can be found and changed in place, and to
+// which a subobject the stream leaves at its default can be appended. Each
+// subobject at the layout Walk reads. Empty when the stream is not complete.
+struct Stream {
+    std::vector<BYTE> bytes;
+    // The payload of the first subobject of `type`, or null.
+    void* Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type);
+    void Append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type, const void* payload);
+    D3D12_PIPELINE_STATE_STREAM_DESC Desc() { return { bytes.size(), bytes.data() }; }
+};
+bool Copy(const D3D12_PIPELINE_STATE_STREAM_DESC* d, Stream* out);
 
 // A human name for a subobject type, for the log. Never null.
 const char* TypeName(UINT type);

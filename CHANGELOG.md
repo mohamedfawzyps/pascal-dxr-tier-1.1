@@ -24,6 +24,34 @@ not.
 
 ---
 
+## 0.97.0
+
+**Plan step 6 b, sixth part: a RayQuery pixel shader in a pipeline made by
+the stream form, `CreatePipelineState`, is drawn.** Until now the stream
+form split only compute pipelines; a graphics stream with a RayQuery pixel
+shader went to the Tier 1.0 driver unchanged and failed. Unreal makes all
+its pipelines this way.
+
+- **Every pass is made from a copy of the application's own stream**
+  (`psostream::Copy`, with `Find` and `Append`): its root signature,
+  vertex and pixel shaders replaced and its cached blob dropped, and for
+  the passes that test nothing its blend state (write masks off, no alpha
+  to coverage) and depth-stencil state (`DEPTH_STENCIL`, `DEPTH_STENCIL1`
+  or `DEPTH_STENCIL2`: no depth or stencil test, no depth bounds),
+  appended where the stream leaves either at its default, which writes and
+  tests. Everything else the stream carries goes through as it was, which
+  converting to the struct form would have lost (view instancing, a newer
+  rasterizer or depth subobject). The split itself is shared with the
+  struct form (`Dxr11DrawMaker::TryCreateDraw`, a pass maker per form).
+- **Tests.** `pstest --stream` makes the application's pipeline through
+  `CreatePipelineState`, with `DEPTH_STENCIL1` and no `BLEND` (so the split
+  appends one). `ps_base`, `ps_loop` (rounds and part F), `ps_deriv_sm66`
+  (helper nodes, an indirect draw of instanced commands) and `hand/ps_out`
+  (outputs before the query) match WARP that way.
+  `DXR_TIER11_SPLITPOISON=14` (the stream's own blend and depth state left
+  on the passes that should test nothing) diverges at every pixel, and
+  cannot reach the struct form.
+
 ## 0.96.0
 
 **Plan step 6 b, fifth part: a RayQuery pixel shader writing an output

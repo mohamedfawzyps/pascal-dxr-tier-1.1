@@ -1207,7 +1207,16 @@ else {
         @{ n = 'hand\ps_out';    f = 'phase6\cases\hand\ps_out.dxil'; x = @('--indirect', '--inst', '3');
            p = @('7', '13'); m = @{}; d = 'the same, an indirect draw of instanced commands' },
         @{ n = 'hand\ps_loop_out'; f = 'phase6\cases\hand\ps_loop_out.dxil'; x = @(); p = @('6', '7'); m = @{};
-           d = 'by hand: an output before a query in a loop, part F writing it' })
+           d = 'by hand: an output before a query in a loop, part F writing it' },
+        # 0.97.0: the pipeline through CreatePipelineState, a stream with
+        # DEPTH_STENCIL1 and no BLEND; =14 leaves the stream's blend and depth
+        # state on the passes that should test nothing.
+        @{ n = 'ps_base';        x = @('--stream'); p = @('7', '8', '14'); m = @{}; d = 'the stream form' },
+        @{ n = 'ps_loop';        x = @('--stream'); p = @('6', '7', '14'); m = @{}; d = 'the stream form, rounds and part F' },
+        @{ n = 'ps_deriv_sm66';  x = @('--stream', '--indirect', '--inst', '3'); p = @('7', '12', '14'); m = @{};
+           d = 'the stream form, helper nodes, an indirect draw of instanced commands' },
+        @{ n = 'hand\ps_out';    f = 'phase6\cases\hand\ps_out.dxil'; x = @('--stream'); p = @('13', '14'); m = @{};
+           d = 'the stream form, outputs before the query' })
     # 0.96.0: modules made by hand (phase6\cases\hand), DXIL DXC does not emit,
     # assembled and signed here; pstest takes the container on both sides.
     foreach ($h in Get-ChildItem phase6\cases\hand\*.ll) {

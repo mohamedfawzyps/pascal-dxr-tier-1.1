@@ -789,6 +789,22 @@ HRESULT STDMETHODCALLTYPE Dxr11Device::SetResidencyPriority(UINT NumObjects, ID3
 HRESULT STDMETHODCALLTYPE Dxr11Device::CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc, REFIID riid, void** ppPipelineState) {
     const psostream::Parsed ps = NoteRayQueryInStream(m_tier11, pDesc);
 
+    // A RayQuery pixel shader in the stream form (0.97.0), split across its
+    // draw as the struct form is: every pass from a copy of this stream.
+    const D3D12_SHADER_BYTECODE pixel = ps.Shader("pixel");
+    if (!m_tier11 && ps.complete && pixel.pShaderBytecode &&
+        Dxr11ContainerUsesRayQuery(pixel.pShaderBytecode, (SIZE_T)pixel.BytecodeLength) &&
+        ppPipelineState && riid == __uuidof(ID3D12PipelineState)) {
+        std::string why;
+        if (ID3D12PipelineState* pso = Dxr11DrawPso::TryCreateStream(m_real, pDesc, &why)) {
+            *ppPipelineState = pso;
+            return S_OK;
+        }
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery pixel shader NOT lowered: %s\n"
+                 "[dxr-tier-11-proxy-log]   forwarding unchanged; the driver will reject it\n", why.c_str());
+        shdump::Refused(pixel.pShaderBytecode, (size_t)pixel.BytecodeLength, why.c_str());
+    }
+
     // Compute only, never a stream that also carries a graphics or mesh stage.
     // RayQuery in a pixel shader has no lowering, and substituting a stand-in
     // for a graphics pipeline would be far worse than forwarding it.
