@@ -24,6 +24,58 @@ not.
 
 ---
 
+## 0.104.0
+
+**Plan step 6 d: a RayQuery MESH shader is drawn.** It was refused by name,
+and before 0.91.0 it was forwarded unexamined.
+
+- **Split as the compute shader it is.** A mesh shader's inputs are its
+  group and thread ids, which a compute shader has too. So the step 5 split
+  (0.84.0) runs over its compute view (`_ms_as_cs` / `MsAsCs`: shader model
+  `cs`, no signature, the mesh state's numthreads as tag 4, no view id
+  state).
+  - A and the query part are compute shaders over the same groups.
+  - B is the mesh shader again (`_cs_as_ms` / `CsAsMs`), resuming from its
+    thread's place in the scratch buffer.
+  - Groupshared memory and barriers carry across the query as in a compute
+    split.
+  - Both rewriters, byte-identical.
+- **`SetMeshOutputCounts` inside the query region is moved to its exit**
+  (`_sink_mesh_counts` / `SinkMeshCounts`). DXC put `ms_base`'s between
+  `Proceed()` and the committed reads, where the compute part would have run
+  it. The call reads nothing from the query, and its block dominates the
+  exit, which post-dominates it, so the move keeps it on exactly the same
+  paths.
+- **In the proxy** (`Dxr11DrawPso::TryCreateMesh`, `DispatchMeshSplit`):
+  - The stream form makes A a compute pipeline, lowers the query part as
+    any, and makes B the application's mesh pipeline with its mesh shader
+    and root signature replaced.
+  - At `DispatchMesh`, A and the query part run on the application's
+    graphics bindings as compute ones, outside its open queries (0.103.0),
+    then the application's `DispatchMesh` with B, inside them.
+- **Tested on WARP:** no Tier 1.0 card here has mesh shaders (the 1070's
+  `MeshShaderTier` is 0).
+  - `DXR_TIER11_ASTIER10=1` (environment only, never the ini) makes the shim
+    treat a Tier 1.1 device as Tier 1.0. WARP's native run is the oracle.
+  - A compute case through the shim on WARP matches too.
+  - `pstest --ms` builds a mesh pipeline through the stream form.
+- **Still refused by name**, the next parts of step 6:
+  - an amplification shader (its payload);
+  - a RayQuery pixel shader behind a mesh shader;
+  - a mesh output written before the query (`ms_outfirst`);
+  - the query in a loop;
+  - an indirect `DispatchMesh`.
+- **Tests:**
+  - `ms_base`, `ms_gs` (groupshared saved across the query), `ms_alpha` (a
+    generated any-hit, `SetMeshOutputCounts` first), `ms_base_sm66`, and
+    pipeline statistics and occlusion around `DispatchMesh`.
+  - All match WARP's native run and the base runs log the split. Poisons:
+    - 2: no part A.
+    - 28: no query part.
+    - 23: part A's 1024 compute invocations counted.
+  - The debug layer is silent.
+  - Rewriter checks 185 of 185. Dispatch suite dispatch suite green (118 draw cases, 6 of them mesh on WARP through the shim, 308 poison checks), Escher 845 of 845 byte-identical.
+
 ## 0.103.0
 
 **Plan step 6: an application query open across a split, and an

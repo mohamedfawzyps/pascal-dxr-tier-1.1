@@ -409,6 +409,13 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   resolved; a geometry or hull shader's UAV writes left out of the passes
   before the last. Named, not measured: a lowered compute dispatch's CS
   invocations in a pipeline statistics query. Next: mesh and amplification.
+- d. Mesh, first version DONE 0.104.0: split as a compute shader (A and Q
+  compute over the same groups, B the mesh shader again), run at
+  DispatchMesh before the application's own with B; SetMeshOutputCounts in
+  the query region moved to its exit. Tested on WARP through
+  DXR_TIER11_ASTIER10 (environment only). Next, in order: a mesh output
+  before the query, the query in a loop, an indirect DispatchMesh, a
+  RayQuery pixel shader behind a mesh shader, an amplification shader.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

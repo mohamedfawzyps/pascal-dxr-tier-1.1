@@ -511,6 +511,80 @@ void Dxr11CommandList::DispatchSplit(UINT x, UINT y, UINT z) {
     RestoreComputeAfterCapture();
 }
 
+// A RayQuery mesh shader (0.104.0): its split recorded where the application
+// recorded its DispatchMesh. A, a compute dispatch over the same groups, and
+// the query part run on the application's graphics bindings as compute ones,
+// outside its open queries; then the application's DispatchMesh with part B,
+// inside them. DXR_TIER11_SPLITPOISON=2, for the suite: no A; =28: no query
+// part.
+void Dxr11CommandList::DispatchMeshSplit(UINT x, UINT y, UINT z) {
+    Dxr11DrawPso* dp = m_drawPso;
+    ID3D12Device5* dev = RealDevice();
+    if (!x || !y || !z || !m_real6) return;
+    const UINT64 bytes = 32 + (UINT64)x * y * z * ((UINT64)dp->NT * dp->K + dp->G) * 4;
+    ID3D12Resource* scratch = (dev && bytes <= 0xFFFFFFF0ull) ? dp->Scratch(dev, bytes, this) : nullptr;
+    if (!scratch) {
+        dstats::Add(dstats::kRefusedSplit);
+        static LONG once = 0;
+        if (InterlockedCompareExchange(&once, 1, 0) == 0)
+            ProxyLog("[dxr-tier-11-proxy-log] split RayQuery mesh dispatch REFUSED: its scratch buffer could not "
+                     "be created (%llu bytes). Nothing is drawn for it.\n", (unsigned long long)bytes);
+        return;
+    }
+    // The graphics bindings as compute ones, on the extended signature.
+    Dxr11Bindings ext;
+    ext.rootSig = dp->rs;
+    ext.heaps = m_bindings.heaps;
+    for (UINT i = 0; i < Dxr11Bindings::kMaxRootParams && i < Dxr11GfxState::kMaxRootParams; ++i)
+        ext.roots[i] = m_gfx.roots[i];
+    Dxr11RootParam u;
+    u.kind = Dxr11RootParam::UAV;
+    u.address = scratch->GetGPUVirtualAddress();
+    ext.roots[dp->param] = u;
+    SuspendQueries(m_real);
+    const Dxr11Bindings app = m_bindings;
+    Dxr11RayQueryPso* const appRq = m_rqPso;
+    m_bindings = ext;
+    const UINT counts[5] = { x, y, z, 0, 0 };
+    SplitHeader(m_real, scratch, 5, counts);
+    ext.Replay(m_real);
+    m_real->SetPipelineState(dp->pass1);
+    if (SplitPoison() != 2) m_real->Dispatch(x, y, z);
+    SplitUavBarrier(m_real);
+    m_rqPso = dp->q;
+    if (SplitPoison() != 28) DispatchLowered(x, y, z);
+    m_rqPso = appRq;
+    m_bindings = app;
+    RestoreComputeAfterCapture();
+    ResumeQueries(m_real);
+    WorkBarrier();   // a query part deferred to submit: B in the segment after it
+    SplitUavBarrier(m_real);
+    m_real->SetGraphicsRootSignature(dp->rs);
+    for (UINT i = 0; i < Dxr11GfxState::kMaxRootParams; ++i) {
+        const Dxr11RootParam& r = m_gfx.roots[i];
+        switch (r.kind) {
+        case Dxr11RootParam::Table: m_real->SetGraphicsRootDescriptorTable(i, r.table); break;
+        case Dxr11RootParam::CBV:   m_real->SetGraphicsRootConstantBufferView(i, r.address); break;
+        case Dxr11RootParam::SRV:   m_real->SetGraphicsRootShaderResourceView(i, r.address); break;
+        case Dxr11RootParam::UAV:   m_real->SetGraphicsRootUnorderedAccessView(i, r.address); break;
+        case Dxr11RootParam::Constants:
+            if (!r.constants.empty())
+                m_real->SetGraphicsRoot32BitConstants(i, (UINT)r.constants.size(), r.constants.data(), 0);
+            break;
+        default: break;
+        }
+    }
+    m_real->SetGraphicsRootUnorderedAccessView(dp->param, scratch->GetGPUVirtualAddress());
+    m_real->SetPipelineState(dp->pass2);
+    m_real6->DispatchMesh(x, y, z);
+    SplitUavBarrier(m_real);
+    gpuhold::Use(scratch, this);
+    dstats::Add(dstats::kSplit);
+    // The application's graphics state back: its signature, arguments and
+    // pipeline (the carrier).
+    m_gfx.Replay(m_real);
+}
+
 // A draw of a RayQuery pixel shader (0.91.0, plan step 6), Dxr11DrawPso in
 // rq_pipeline.h. Pass 0 now, into the segment: part A in its count mode over
 // a 64-byte counter, read back. Pass 1, the query and pass 2 at submit, once
@@ -620,6 +694,7 @@ void RefuseDraw(const char* why) {
 }  // namespace
 
 void Dxr11CommandList::DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e) {
+    if (m_drawPso->mesh) return;   // a draw call on a mesh pipeline: the runtime's error, nothing to draw
     if (!a || !b) return;
     // An instanced draw needs nothing more (0.92.0): the vertex shader of
     // every pass writes its instance into the key.
@@ -634,6 +709,8 @@ void Dxr11CommandList::DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UI
 // command's nodes at once, would need the values each command sets.
 void Dxr11CommandList::DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args,
                                          UINT64 argOffset, ID3D12Resource* countBuf, UINT64 countOffset) {
+    if (m_drawPso->mesh)
+        return RefuseDraw("an indirect DispatchMesh of a RayQuery mesh shader (the next part of plan step 6)");
     UINT stride = 0;
     bool rootArgs = false;
     if (!Dxr11DrawPso::DrawSignature(sig, &stride, &rootArgs))
@@ -2079,6 +2156,7 @@ void STDMETHODCALLTYPE Dxr11CommandList::RSSetShadingRateImage(ID3D12Resource* i
     if (m_real5) m_real5->RSSetShadingRateImage(img);
 }
 void STDMETHODCALLTYPE Dxr11CommandList::DispatchMesh(UINT x, UINT y, UINT z) { WorkBarrier();
+    if (m_drawPso && m_drawPso->mesh) return DispatchMeshSplit(x, y, z);   // 0.104.0
     if (m_real6) m_real6->DispatchMesh(x, y, z);
 }
 

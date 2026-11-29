@@ -177,6 +177,17 @@ Dxr11Device::Dxr11Device(ID3D12Device5* real)
         D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
         if (SUCCEEDED(m_real->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5))))
             m_tier11 = (o5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1);
+        // DXR_TIER11_ASTIER10=1, for tests only and read from the environment
+        // alone, never the ini (0.104.0): a Tier 1.1 device treated as Tier
+        // 1.0, so WARP runs the shim's own path and can be held against its
+        // native one. Mesh and amplification shaders need it: no Tier 1.0
+        // card here has them (the 1070's MeshShaderTier is 0).
+        char at[4] = {};
+        if (m_tier11 && GetEnvironmentVariableA("DXR_TIER11_ASTIER10", at, sizeof(at)) && at[0] == '1') {
+            m_tier11 = false;
+            ProxyLog("[dxr-tier-11-proxy-log] DXR_TIER11_ASTIER10: a Tier 1.1 device treated as Tier 1.0 (tests "
+                     "only)\n");
+        }
     }
     // Optional: a device that stops at Device5 is still wrappable, we just
     // decline the higher IIDs in QueryInterface.
@@ -796,6 +807,25 @@ HRESULT STDMETHODCALLTYPE Dxr11Device::SetResidencyPriority(UINT NumObjects, ID3
 // detection-only was not a gap in coverage but the whole of it.
 HRESULT STDMETHODCALLTYPE Dxr11Device::CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc, REFIID riid, void** ppPipelineState) {
     const psostream::Parsed ps = NoteRayQueryInStream(m_tier11, pDesc);
+
+    // A RayQuery mesh or amplification shader (0.104.0), split at its query.
+    const D3D12_SHADER_BYTECODE meshS = ps.Shader("mesh"), ampS = ps.Shader("amplification");
+    const bool meshQ = meshS.pShaderBytecode && Dxr11ContainerUsesRayQuery(meshS.pShaderBytecode, (SIZE_T)meshS.BytecodeLength);
+    const bool ampQ = ampS.pShaderBytecode && Dxr11ContainerUsesRayQuery(ampS.pShaderBytecode, (SIZE_T)ampS.BytecodeLength);
+    if (!m_tier11 && ps.complete && (meshQ || ampQ) && ppPipelineState && riid == __uuidof(ID3D12PipelineState)) {
+        std::string why;
+        if (ampQ) {
+            why = "a RayQuery amplification shader (the next part of plan step 6)";
+        } else if (ID3D12PipelineState* pso = Dxr11DrawPso::TryCreateMesh(m_real, pDesc, &why)) {
+            *ppPipelineState = pso;
+            return S_OK;
+        }
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery %s shader NOT lowered: %s\n"
+                 "[dxr-tier-11-proxy-log]   forwarding unchanged; the driver will reject it\n",
+                 ampQ ? "amplification" : "mesh", why.c_str());
+        const D3D12_SHADER_BYTECODE& sh = ampQ ? ampS : meshS;
+        shdump::Refused(sh.pShaderBytecode, (size_t)sh.BytecodeLength, why.c_str());
+    }
 
     // A RayQuery pixel shader in the stream form (0.97.0), split across its
     // draw as the struct form is: every pass from a copy of this stream.

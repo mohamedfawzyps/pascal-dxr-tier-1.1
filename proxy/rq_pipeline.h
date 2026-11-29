@@ -376,6 +376,12 @@ public:
     // copy of the application's stream.
     static ID3D12PipelineState* TryCreateStream(ID3D12Device5* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
                                                 std::string* why);
+    // A RayQuery MESH shader (0.104.0), split at its query as a compute shader
+    // is: part A a compute pipeline (pass1), the query part lowered (q), part
+    // B the application's mesh pipeline with B as its mesh shader (pass2),
+    // all on its root signature with the scratch buffer appended (param).
+    static ID3D12PipelineState* TryCreateMesh(ID3D12Device5* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
+                                              std::string* why);
     static Dxr11DrawPso* From(ID3D12PipelineState* p);
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override;
@@ -401,6 +407,10 @@ public:
     // (0.99.0): a pipeline statistics query must not see its invocations
     // (0.103.0).
     bool addedGs = false;
+    // A mesh shader's split (0.104.0): a group's dwords (groupshared saved) and
+    // its threads, for the scratch buffer.
+    bool mesh = false;
+    UINT G = 0, NT = 0;
     // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): this
     // object is the pixel stage, its vertex shader the vertex stage's part B
     // (or F), and `vsStage` the vertex stage (passes 0 and 1, Q, B's rounds;

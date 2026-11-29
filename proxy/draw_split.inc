@@ -785,3 +785,95 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateStream(ID3D12Device5* dev, const D3D
         return dev2->CreatePipelineState(&sd, IID_PPV_ARGS(out));
     }, why);
 }
+
+// A RayQuery mesh shader (0.104.0, plan step 6): its inputs are its group and
+// thread ids (and an amplification shader's payload, the next part), which a
+// compute shader has too, so it is split at its query as one is (0.84.0): A
+// a compute shader over the same groups, the query part lowered, B the mesh
+// shader resuming from its thread's place in the scratch buffer. A draws
+// nothing and B is the application's DispatchMesh, so a mesh shader's work is
+// done once, where it was. The shim's knob DXR_TIER11_ASTIER10 tests it on
+// WARP: no Tier 1.0 card here has mesh shaders.
+ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
+                                                 std::string* why) {
+    auto fail = [&](const std::string& w) -> ID3D12PipelineState* {
+        *why = "a RayQuery mesh shader, split at its query: " + w;
+        return nullptr;
+    };
+    const psostream::Parsed p = psostream::Walk(desc);
+    if (!p.complete) return fail("its pipeline stream could not be read");
+    Microsoft::WRL::ComPtr<ID3D12Device2> dev2;
+    if (!dev || FAILED(dev->QueryInterface(IID_PPV_ARGS(&dev2)))) return fail("no ID3D12Device2");
+    const D3D12_SHADER_BYTECODE ms = p.Shader("mesh"), as = p.Shader("amplification"), px = p.Shader("pixel");
+    if (as.pShaderBytecode) return fail("behind an amplification shader (the next part of plan step 6)");
+    if (!ms.pShaderBytecode || !Dxr11ContainerUsesRayQuery(ms.pShaderBytecode, (SIZE_T)ms.BytecodeLength))
+        return fail("its mesh shader uses no RayQuery");
+    if (px.pShaderBytecode && Dxr11ContainerUsesRayQuery(px.pShaderBytecode, (SIZE_T)px.BytecodeLength))
+        return fail("beside a RayQuery pixel shader (the next part of plan step 6)");
+    if (!p.rootSignature) return fail("its root signature is only in its shaders, not seen created");
+    std::string text, folded, err;
+    if (!dxch::Disassemble(ms.pShaderBytecode, (size_t)ms.BytecodeLength, &text, &err))
+        return fail("it could not be disassembled: " + err);
+    if (!rq::FoldNvapi(llm::Normalize(text), &folded, &err)) return fail(err);
+    const rq::SplitResult s = rq::SplitAtQuery(folded);
+    if (!s.ok) return fail(s.error);
+    if (!s.mesh) return fail("the split did not take it for a mesh shader");
+    std::vector<uint8_t> a, b, qb;
+    if (!AssembleParts(s.a, &a, &err)) return fail("the part before the query does not assemble: " + err);
+    if (!AssembleParts(s.b, &b, &err)) return fail("the part after the query does not assemble: " + err);
+    if (!AssembleParts(s.q, &qb, &err)) return fail("the query part does not assemble: " + err);
+
+    auto* self = new (std::nothrow) Dxr11DrawPso();
+    if (!self) return fail("out of memory");
+    auto bail = [&](const std::string& w) { self->Release(); return fail(w); };
+    if (!ExtendForSplit(dev, p.rootSignature, &self->rs, &self->param, &err)) return bail(err);
+    self->mesh = true;
+    self->K = s.K;
+    self->G = s.G;
+    self->NT = s.threads[0] * s.threads[1] * s.threads[2];
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+    cd.pRootSignature = self->rs;
+    cd.CS.pShaderBytecode = qb.data();
+    cd.CS.BytecodeLength = qb.size();
+    cd.NodeMask = p.nodeMask;
+    std::string qwhy;
+    self->qCarrier = Dxr11RayQueryPso::TryCreate(dev, &cd, &qwhy);
+    self->q = Dxr11RayQueryPso::From(self->qCarrier);
+    if (!self->qCarrier || !self->q) return bail("the query part was not lowered: " + qwhy);
+    cd.CS.pShaderBytecode = a.data();
+    cd.CS.BytecodeLength = a.size();
+    HRESULT hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&self->pass1));
+    if (FAILED(hr)) return bail("the driver did not create its part before the query");
+    // Part B: the application's stream, its mesh shader and root signature
+    // replaced, its cached blob dropped.
+    auto makeB = [&](ID3D12PipelineState** out) -> HRESULT {
+        psostream::Stream st;
+        if (!psostream::Copy(desc, &st)) return E_INVALIDARG;
+        auto* r = static_cast<ID3D12RootSignature**>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE));
+        auto* m = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS));
+        if (!r || !m) return E_INVALIDARG;
+        *r = self->rs;
+        *m = D3D12_SHADER_BYTECODE{ b.data(), b.size() };
+        if (auto* c = static_cast<D3D12_CACHED_PIPELINE_STATE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)))
+            *c = {};
+        D3D12_PIPELINE_STATE_STREAM_DESC sd = st.Desc();
+        return dev2->CreatePipelineState(&sd, IID_PPV_ARGS(out));
+    };
+    hr = makeB(&self->pass2);
+    if (FAILED(hr)) return bail("the driver did not create its part after the query");
+    // What the application holds: part B's pipeline again, never drawn with.
+    ID3D12PipelineState* carrier = nullptr;
+    hr = makeB(&carrier);
+    if (FAILED(hr) || !carrier) return bail("the driver did not create the carrier pipeline state");
+    {
+        std::lock_guard<std::mutex> g(g_drawLock);
+        g_draws[carrier] = self;
+    }
+    carrier->SetPrivateDataInterface(IID_Dxr11DrawPso, self);
+    self->Release();
+    ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh shader SPLIT at its query: %u dwords a thread (%u values "
+             "stored), %u a group%s, numthreads(%u,%u,%u)\n", s.K, s.stored, s.G,
+             s.saved.empty() ? "" : " (groupshared saved across the query)", s.threads[0], s.threads[1],
+             s.threads[2]);
+    return carrier;
+}

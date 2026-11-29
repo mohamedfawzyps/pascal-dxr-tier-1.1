@@ -105,6 +105,19 @@ for %%f in ("%~dp0phase6\cases\vsq\*sm66.hlsl") do (
     "%DXC%" -T vs_6_6 -E main -Fc "%~dp0phase6\cases\vsq\%%~nf.ll" "%%f" >nul 2>&1
     if exist "%~dp0phase6\cases\vsq\%%~nf.ll" (echo   ok  case phase6\vsq\%%~nf ^(vs_6_6^))
 )
+rem RayQuery mesh shaders (0.104.0), and amplification shaders before them.
+for %%f in ("%~dp0phase6\cases\ms\ms_*.hlsl") do (
+    "%DXC%" -T ms_6_5 -E main -Fc "%~dp0phase6\cases\ms\%%~nf.ll" "%%f" >nul 2>&1
+    if exist "%~dp0phase6\cases\ms\%%~nf.ll" (echo   ok  case phase6\ms\%%~nf ^(ms_6_5^))
+)
+for %%f in ("%~dp0phase6\cases\ms\ms_*sm66.hlsl") do (
+    "%DXC%" -T ms_6_6 -E main -Fc "%~dp0phase6\cases\ms\%%~nf.ll" "%%f" >nul 2>&1
+    if exist "%~dp0phase6\cases\ms\%%~nf.ll" (echo   ok  case phase6\ms\%%~nf ^(ms_6_6^))
+)
+for %%f in ("%~dp0phase6\cases\ms\as_*.hlsl") do (
+    "%DXC%" -T as_6_5 -E main -Fc "%~dp0phase6\cases\ms\%%~nf.ll" "%%f" >nul 2>&1
+    if exist "%~dp0phase6\cases\ms\%%~nf.ll" (echo   ok  case phase6\ms\%%~nf ^(as_6_5^))
+)
 rem The vertex shaders the split rewrites to pass the instance on (0.92.0).
 for %%f in ("%~dp0phase6\cases\vs\*.hlsl") do (
     "%DXC%" -T vs_6_5 -E main -Fc "%~dp0phase6\cases\vs\%%~nf.ll" "%%f" >nul 2>&1

@@ -113,6 +113,10 @@ static bool g_queryOuter = false;
 // <out>.u and compared exactly: what the application's own stages wrote
 // there (gs/gs_count.hlsl counts its invocations).
 static bool g_uavOut = false;
+// --ms f.hlsl [--as f.hlsl] (0.104.0): a mesh pipeline (the stream form),
+// drawn with DispatchMesh(16, 16, 1) (an amplification shader dispatches its
+// own), its pixel shader the grid's. A name holding "sm66" compiles at 6.6.
+static std::string g_msFile, g_asFile;
 static const UINT64 kSoBytes = 1u << 20;
 
 // The ray of an invocation: through its pixel, offset by its primitive.
@@ -964,7 +968,81 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         if (g_queryOuter) issue();
     };
     std::vector<ComPtr<ID3D12PipelineState>> live;   // held until the list has run
-    if (!split) {
+    if (!g_msFile.empty()) {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS7 m7{};
+        g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &m7, sizeof(m7));
+        if (m7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+            throw std::runtime_error("this device has no mesh shaders");
+        const wchar_t* msModel = g_msFile.find("sm66") != std::string::npos ? L"ms_6_6" : L"ms_6_5";
+        auto msb = dxc.compile(ReadText(g_msFile), msModel);
+        ComPtr<IDxcBlob> asb;
+        if (!g_asFile.empty())
+            asb = dxc.compile(ReadText(g_asFile), g_asFile.find("sm66") != std::string::npos ? L"as_6_6" : L"as_6_5");
+        auto psb = dxc.compile(kVsGridPS, L"ps_6_5");
+        std::vector<BYTE> sb;
+        auto add = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t, const void* v, size_t size, size_t align) {
+            const size_t at = (sizeof(UINT) + align - 1) & ~(align - 1);
+            const size_t step = (at + size + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+            const size_t base = sb.size();
+            sb.resize(base + step, 0);
+            std::memcpy(&sb[base], &t, sizeof(UINT));
+            std::memcpy(&sb[base + at], v, size);
+        };
+#define ADD(T, v) add(T, &(v), sizeof(v), alignof(decltype(v)))
+        ID3D12RootSignature* r = rs.Get();
+        ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, r);
+        D3D12_SHADER_BYTECODE ms{ msb->GetBufferPointer(), msb->GetBufferSize() };
+        ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms);
+        if (asb) {
+            D3D12_SHADER_BYTECODE as{ asb->GetBufferPointer(), asb->GetBufferSize() };
+            ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, as);
+        }
+        D3D12_SHADER_BYTECODE psc{ psb->GetBufferPointer(), psb->GetBufferSize() };
+        ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, psc);
+        D3D12_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D12_FILL_MODE_SOLID; rd.CullMode = D3D12_CULL_MODE_NONE; rd.DepthClipEnable = TRUE;
+        ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rd);
+        D3D12_DEPTH_STENCIL_DESC1 dsd{};
+        dsd.DepthEnable = TRUE; dsd.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL; dsd.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        dsd.StencilReadMask = dsd.StencilWriteMask = 0xFF;
+        for (auto* f : { &dsd.FrontFace, &dsd.BackFace }) {
+            f->StencilFailOp = f->StencilDepthFailOp = f->StencilPassOp = D3D12_STENCIL_OP_KEEP;
+            f->StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        }
+        ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, dsd);
+        D3D12_RT_FORMAT_ARRAY rtf{};
+        rtf.NumRenderTargets = 1; rtf.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, rtf);
+        DXGI_FORMAT dfmt = DXGI_FORMAT_D32_FLOAT;
+        ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, dfmt);
+        DXGI_SAMPLE_DESC sdc{ 1, 0 };
+        ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, sdc);
+        UINT smask = 0xFFFFFFFF;
+        ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, smask);
+#undef ADD
+        ComPtr<ID3D12Device2> d2;
+        HR(g.dev.As(&d2), "ID3D12Device2");
+        D3D12_PIPELINE_STATE_STREAM_DESC sdd{ sb.size(), sb.data() };
+        ComPtr<ID3D12PipelineState> mp;
+        HR(d2->CreatePipelineState(&sdd, IID_PPV_ARGS(&mp)), "CreatePipelineState (mesh)");
+        live.push_back(mp);
+        ComPtr<ID3D12GraphicsCommandList6> l6;
+        HR(g.list.As(&l6), "ID3D12GraphicsCommandList6");
+        g.list->SetPipelineState(mp.Get());
+        g.list->SetGraphicsRootSignature(rs.Get());
+        g.list->SetGraphicsRootShaderResourceView(0, tlas->GetGPUVirtualAddress());
+        g.list->SetGraphicsRootUnorderedAccessView(1, nodes->GetGPUVirtualAddress());
+        g.list->SetGraphicsRoot32BitConstants(2, 2, wh, 0);
+        g.list->OMSetRenderTargets(1, &rtvh, FALSE, &dsvh);
+        g.list->RSSetViewports(1, &vp);
+        g.list->RSSetScissorRects(1, &sc);
+        if (g_query) g.list->BeginQuery(qHeap.Get(), qType, 0);
+        l6->DispatchMesh(asb ? 4 : 16, asb ? 4 : 16, 1);
+        if (g_query) {
+            g.list->EndQuery(qHeap.Get(), qType, 0);
+            g.list->ResolveQueryData(qHeap.Get(), qType, 0, 1, qRb.Get(), 0);
+        }
+    } else if (!split) {
         std::string src = !g_vsFile.empty() ? std::string(kVsGridPS) : kPS;
         const wchar_t* model = L"ps_6_5";
         if (!g_psFile.empty()) {
@@ -1190,6 +1268,8 @@ int main(int argc, char** argv) {
             }
             if (std::string(argv[i]) == "--queryctl") g_queryOuter = true;
             if (std::string(argv[i]) == "--uavout") g_uavOut = true;
+            if (std::string(argv[i]) == "--ms" && i + 1 < argc) g_msFile = argv[++i];
+            if (std::string(argv[i]) == "--as" && i + 1 < argc) g_asFile = argv[++i];
             if (std::string(argv[i]) == "--count") g_indirect = g_count = true;
             if (std::string(argv[i]) == "--indexed") g_indirect = g_indexed = true;
         }

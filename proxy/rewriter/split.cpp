@@ -701,8 +701,52 @@ std::string EndRegion(const std::string& text) {
 
 SplitResult SplitAtQueryImpl(const std::string& text, bool tightened, int vsRows, bool gsMode, bool tess);
 
+namespace {
+// split.py's _mesh, _ms_as_cs and _cs_as_ms (0.104.0): a mesh shader split as
+// the compute shader it is, part B a mesh shader again.
+struct MeshBack { std::string sig, meshRef, ntRef, view; };
+bool MeshModule(const std::string& text);
+bool MsAsCs(const std::string& text, std::string* out, MeshBack* back, std::string* why);
+bool CsAsMs(const std::string& text, const MeshBack& back, std::string* out, std::string* why);
+bool SinkMeshCounts(const std::string& text, std::string* out, std::string* why);
+}  // namespace
+
 SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool tess) {
-    return SplitAtQueryImpl(text, false, vsRows, gsMode, tess);
+    if (!MeshModule(text)) return SplitAtQueryImpl(text, false, vsRows, gsMode, tess);
+    // A mesh shader (0.104.0): split as the compute shader it is, A and Q
+    // compute shaders over the same groups, B the mesh shader again.
+    SplitResult r;
+    std::string cs;
+    MeshBack back;
+    if (!MsAsCs(text, &cs, &back, &r.error)) return r;
+    std::string sunk;
+    if (!SinkMeshCounts(cs, &sunk, &r.error)) return r;
+    r = SplitAtQueryImpl(sunk, false, vsRows, gsMode, tess);
+    if (!r.ok) return r;
+    static const std::regex kOp(R"RX(@dx\.op\.[\w.]+\(i32 (\d+))RX");
+    for (const std::string* part : { &r.a, &r.q })
+        for (std::sregex_iterator it(part->begin(), part->end(), kOp), e; it != e; ++it) {
+            const int op = std::stoi((*it)[1].str());
+            if (op >= 168 && op <= 172) {
+                SplitResult f;
+                f.error = "a mesh shader op before its query (dx.op " + (*it)[1].str() +
+                          "): the next part of plan step 6";
+                return f;
+            }
+        }
+    if (r.loops) {
+        SplitResult f;
+        f.error = "a mesh shader with its query in a loop: the next part of plan step 6";
+        return f;
+    }
+    std::string b;
+    if (!CsAsMs(r.b, back, &b, &r.error)) {
+        r.ok = false;
+        return r;
+    }
+    r.b = b;
+    r.mesh = true;
+    return r;
 }
 
 namespace {
@@ -762,6 +806,163 @@ std::string SetNode(const std::string& text, int nid, const std::string& body) {
     for (auto& l : lines)
         if (StartsWith(l, pre)) l = pre + "!{" + body + "}";
     return Join(lines);
+}
+
+bool MeshModule(const std::string& text) {
+    static const std::regex k(R"RX(^!\d+ = !\{!"ms", i32 \d+, i32 \d+\})RX");
+    for (const auto& l : llm::SplitLines(text))
+        if (std::regex_search(l, k)) return true;
+    return false;
+}
+
+std::string JoinComma(const std::vector<std::string>& v) {
+    std::string o;
+    for (size_t i = 0; i < v.size(); ++i) o += (i ? ", " : "") + v[i];
+    return o;
+}
+
+bool MsAsCs(const std::string& text0, std::string* out, MeshBack* back, std::string* why) {
+    std::string text = text0;
+    auto md = Md(text);
+    const int ep = EntryId(text);
+    const auto entry = llm::SplitArgs(md[ep]);
+    if (entry.size() < 5 || entry[4] == "null") { *why = "a mesh shader with no properties"; return false; }
+    const int pid = std::stoi(entry[4].substr(1));
+    const auto props = llm::SplitArgs(md[pid]);
+    size_t k = props.size();
+    for (size_t j = 0; j + 1 < props.size(); j += 2)
+        if (props[j] == "i32 9") { k = j; break; }
+    if (k == props.size()) { *why = "a mesh shader with no mesh state"; return false; }
+    back->meshRef = props[k + 1];
+    back->ntRef = llm::SplitArgs(md[std::stoi(back->meshRef.substr(1))])[0];
+    std::vector<std::string> p2(props.begin(), props.begin() + k);
+    p2.push_back("i32 4");
+    p2.push_back(back->ntRef);
+    p2.insert(p2.end(), props.begin() + k + 2, props.end());
+    text = SetNode(text, pid, JoinComma(p2));
+    std::vector<std::string> e2(entry.begin(), entry.begin() + 2);
+    e2.push_back("null");
+    e2.insert(e2.end(), entry.begin() + 3, entry.end());
+    text = SetNode(text, ep, JoinComma(e2));
+    back->sig = entry[2];
+    std::vector<std::string> keep;
+    for (const auto& l : llm::SplitLines(text)) {
+        if (StartsWith(l, "!dx.viewIdState = ")) {
+            if (back->view.empty()) back->view = l;
+            continue;
+        }
+        keep.push_back(l);
+    }
+    text = Join(keep);
+    static const std::regex kSm(R"RX(^(!\d+ = !\{!)"ms"(, i32 \d+, i32 \d+\}))RX");
+    std::vector<std::string> o;
+    for (const auto& l : llm::SplitLines(text)) o.push_back(std::regex_replace(l, kSm, "$1\"cs\"$2"));
+    *out = Join(o);
+    return true;
+}
+
+bool CsAsMs(const std::string& text0, const MeshBack& back, std::string* out, std::string* why) {
+    std::string text = text0;
+    auto md = Md(text);
+    const int ep = EntryId(text);
+    const auto entry = llm::SplitArgs(md[ep]);
+    const int pid = std::stoi(entry[4].substr(1));
+    const auto props = llm::SplitArgs(md[pid]);
+    size_t k = props.size();
+    for (size_t j = 0; j + 1 < props.size(); j += 2)
+        if (props[j] == "i32 4" && props[j + 1] == back.ntRef) { k = j; break; }
+    if (k == props.size()) { *why = "the mesh shader's part after its query lost its numthreads"; return false; }
+    std::vector<std::string> p2(props.begin(), props.begin() + k);
+    p2.push_back("i32 9");
+    p2.push_back(back.meshRef);
+    p2.insert(p2.end(), props.begin() + k + 2, props.end());
+    text = SetNode(text, pid, JoinComma(p2));
+    std::vector<std::string> e2(entry.begin(), entry.begin() + 2);
+    e2.push_back(back.sig);
+    e2.insert(e2.end(), entry.begin() + 3, entry.end());
+    text = SetNode(text, ep, JoinComma(e2));
+    static const std::regex kSm(R"RX(^(!\d+ = !\{!)"cs"(, i32 \d+, i32 \d+\}))RX");
+    std::vector<std::string> o;
+    for (const auto& l : llm::SplitLines(text)) {
+        if (!back.view.empty() && StartsWith(l, "!dx.entryPoints = ")) o.push_back(back.view);
+        o.push_back(std::regex_replace(l, kSm, "$1\"ms\"$2"));
+    }
+    *out = Join(o);
+    return true;
+}
+
+bool SinkMeshCounts(const std::string& text, std::string* out, std::string* why) {
+    *out = text;
+    llm::Module m(text);
+    if (m.functions.empty()) return true;
+    const llm::Function& fn = m.functions[0];
+    std::vector<std::string> qblocks;
+    const llm::Block* S = nullptr;
+    for (const auto& b : fn.blocks)
+        for (const auto& i : b.instrs)
+            if (QueryOp(i.DxOp())) {
+                if (!S) S = &b;
+                if (std::find(qblocks.begin(), qblocks.end(), b.label) == qblocks.end()) qblocks.push_back(b.label);
+            }
+    if (!S) return true;
+    auto pdom = PostDominators(fn);
+    std::set<std::string> cands = pdom[qblocks[0]];
+    for (const auto& l : qblocks) {
+        std::set<std::string> x;
+        for (const auto& c : cands) if (pdom[l].count(c)) x.insert(c);
+        cands = x;
+    }
+    for (const auto& l : qblocks) cands.erase(l);
+    std::string P;
+    bool found = false;
+    for (const auto& c : cands) {
+        bool all = true;
+        for (const auto& o : cands) if (!(o == c || pdom[c].count(o))) all = false;
+        if (all) { P = c; found = true; }
+    }
+    if (!found) return true;   // the split refuses it by name
+    const std::set<std::string> after = Reach(fn, P, nullptr);
+    auto dom = fn.Dominators();
+    std::vector<int> moves;
+    for (const auto& b : fn.blocks) {
+        if (after.count(b.label)) continue;
+        for (const auto& i : b.instrs)
+            if (i.DxOp() == 168) {
+                if (!dom[P].count(b.label) || !pdom[b.label].count(P)) {
+                    *why = "a mesh shader's SetMeshOutputCounts on a path its query's exit is not on";
+                    return false;
+                }
+                moves.push_back(i.index);
+            }
+    }
+    if (moves.empty()) return true;
+    std::vector<std::string> lines;
+    for (size_t at = 0;;) {
+        const size_t nl = text.find('\n', at);
+        lines.push_back(text.substr(at, nl == std::string::npos ? std::string::npos : nl - at));
+        if (nl == std::string::npos) break;
+        at = nl + 1;
+    }
+    const llm::Block* pb = fn.FindBlock(P);
+    int at = pb->index + 1;
+    for (const auto& i : pb->instrs)
+        if (i.isPhi) at = (std::max)(at, i.index + 1);
+    std::vector<std::string> moved;
+    for (int k : moves) moved.push_back(lines[(size_t)k]);
+    std::vector<int> desc = moves;
+    std::sort(desc.rbegin(), desc.rend());
+    for (int k : desc) {
+        lines.erase(lines.begin() + k);
+        if (k < at) --at;
+    }
+    lines.insert(lines.begin() + at, moved.begin(), moved.end());
+    std::string o;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i) o += '\n';
+        o += lines[i];
+    }
+    *out = o;
+    return true;
 }
 
 const char* const kInstanceSemantic = "DXR_TIER11_INSTANCE";

@@ -1494,6 +1494,50 @@ else {
         }
         Remove-Item $a, "$a.so", "$a.q", "$a.u", $b, "$b.so", "$b.q", "$b.u" -ErrorAction SilentlyContinue
     }
+    # 0.104.0: RayQuery MESH shaders (pstest --ms, DispatchMesh). No Tier 1.0
+    # card here has mesh shaders (the 1070's MeshShaderTier is 0), so the shim
+    # treats WARP as Tier 1.0 (DXR_TIER11_ASTIER10, environment only) and is
+    # held against WARP's native run. A shim that forwarded the pipeline would
+    # match too, so the base run must also log the split. =2 runs no part A,
+    # =28 no query part, =23 leaves the application's query open across it.
+    $msCases = @(
+        @{ f = 'ms_base';      x = @(); p = @('2', '28'); d = 'a RayQuery mesh shader, DispatchMesh(16, 16, 1)' },
+        @{ f = 'ms_gs';        x = @(); p = @('28'); d = 'groupshared memory and barriers on both sides of the query' },
+        @{ f = 'ms_alpha';     x = @(); p = @('28'); d = 'an alpha-tested Proceed loop, SetMeshOutputCounts first' },
+        @{ f = 'ms_base_sm66'; x = @(); p = @('28'); d = 'at Shader Model 6.6' },
+        @{ f = 'ms_gs';        x = @('--query', 'stats'); p = @('23', '28'); d = 'pipeline statistics around DispatchMesh' },
+        @{ f = 'ms_base';      x = @('--query', 'occ'); p = @('28'); d = 'an occlusion query around DispatchMesh' })
+    $k = 0
+    foreach ($c in $msCases) {
+        $k++
+        $a = "ms_${k}_a.bin"; $b = "ms_${k}_b.bin"; $mlog = "ms_${k}.log"
+        Remove-Item $a, "$a.q", $b, "$b.q", $mlog -ErrorAction SilentlyContinue
+        $args6 = @('--ms', "phase6\cases\ms\$($c.f).hlsl") + $c.x
+        & .\pstest.exe warp $a @args6 | Out-Null
+        $env:DXR_TIER11_ASTIER10 = '1'
+        $env:DXR_TIER11_LOG = $mlog
+        & .\pstest.exe warp $b @args6 | Out-Null
+        Remove-Item env:DXR_TIER11_LOG
+        $diff = & .\pstest.exe diff $a $b 2>&1
+        $split = (Test-Path $mlog) -and (Select-String -Path $mlog -Pattern 'RayQuery mesh shader SPLIT' -Quiet)
+        $line = ($diff | Select-String 'pixels drawn').Line
+        if ($diff -match 'query ') { $line += '; ' + ($diff | Select-String 'query ').Line }
+        $name = (@($c.f) + $c.x) -join ' '
+        if ($diff -match 'RESULT: MATCH' -and $split) { Write-Host "  $name (WARP through the shim) : PASS ($($c.d)): $line" }
+        elseif (-not $split) { Write-Host "  $name (WARP through the shim) : FAIL, the shim did not split it"; $failed++ }
+        else { Write-Host "  $name (WARP through the shim) : FAIL ($($c.d)): $line"; $failed++ }
+        foreach ($p in $c.p) {
+            $env:DXR_TIER11_SPLITPOISON = $p
+            Remove-Item $b, "$b.q" -ErrorAction SilentlyContinue
+            & .\pstest.exe warp $b @args6 | Out-Null
+            Remove-Item env:DXR_TIER11_SPLITPOISON
+            $diff = & .\pstest.exe diff $a $b 2>&1
+            if ($diff -match 'RESULT: DIVERGE') { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: diverges" }
+            else { Write-Host "  POISON NOT SEEN: $name, DXR_TIER11_SPLITPOISON=$p"; $failed++ }
+        }
+        Remove-Item env:DXR_TIER11_ASTIER10
+        Remove-Item $a, "$a.q", $b, "$b.q", $mlog -ErrorAction SilentlyContinue
+    }
     $env:DXR_TIER11 = ''
 }
 

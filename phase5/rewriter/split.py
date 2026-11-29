@@ -1113,7 +1113,133 @@ def _hoist_inputs(text, names):
     return '\n'.join(rest)
 
 
+# Mesh shader ops (0.104.0): setMeshOutputCounts, emitIndices, getMeshPayload,
+# storeVertexOutput, storePrimitiveOutput.
+_MESH_OPS = (168, 169, 170, 171, 172)
+
+
+def _mesh(text):
+    return re.search(r'^!\d+ = !\{!"ms", i32 \d+, i32 \d+\}', text, re.M) is not None
+
+
+def _ms_as_cs(text):
+    """A mesh shader as the compute shader it is to the split (0.104.0): the
+    shader model cs, no signature, its mesh state's numthreads as tag 4, no
+    view id state. With what part B needs to be a mesh shader again."""
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = int(re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M).group(1))
+    entry = split_args(md[ep])
+    if entry[4] == 'null':
+        raise Unsupported('a mesh shader with no properties')
+    pid = int(entry[4][1:])
+    props = split_args(md[pid])
+    k = next((k for k in range(0, len(props) - 1, 2) if props[k] == 'i32 9'), None)
+    if k is None:
+        raise Unsupported('a mesh shader with no mesh state')
+    mesh_ref = props[k + 1]
+    nt_ref = split_args(md[int(mesh_ref[1:])])[0]
+    text = _set_node(text, pid, ', '.join(props[:k] + ['i32 4', nt_ref] + props[k + 2:]))
+    text = _set_node(text, ep, ', '.join(entry[:2] + ['null'] + entry[3:]))
+    lines = text.split('\n')
+    view = [l for l in lines if l.startswith('!dx.viewIdState = ')]
+    text = '\n'.join(l for l in lines if not l.startswith('!dx.viewIdState = '))
+    text = re.sub(r'^(!\d+ = !\{!)"ms"(, i32 \d+, i32 \d+\})', r'\1"cs"\2', text, flags=re.M)
+    return text, (entry[2], mesh_ref, nt_ref, view[0] if view else None)
+
+
+def _sink_mesh_counts(text):
+    """A mesh shader's SetMeshOutputCounts moved from before its query's
+    exit P to P's start (0.104.0): DXC put ms_base's between Proceed() and the
+    committed reads, inside the region that runs in compute. It reads nothing
+    of the query; where its block dominates P and P post-dominates it, P is on
+    exactly the paths it was, so the move changes nothing but the part it is
+    in. Elsewhere refused by name."""
+    m = Module(text)
+    fn = m.functions[0]
+    qblocks, S = [], None
+    for b in fn.blocks:
+        for i in b.instrs:
+            if i.dxop in _QUERY_OPS:
+                S = S or b
+                if b.label not in qblocks:
+                    qblocks.append(b.label)
+    if S is None:
+        return text
+    pdom = _postdominators(fn)
+    cands = set.intersection(*[pdom[l] for l in qblocks]) - set(qblocks)
+    P = None
+    for c in cands:
+        if all(o == c or o in pdom[c] for o in cands):
+            P = c
+    if P is None:
+        return text   # the split refuses it by name
+    after = _reach(fn, P)
+    dom = fn.dominators()
+    moves = []
+    for b in fn.blocks:
+        if b.label in after:
+            continue
+        for i in b.instrs:
+            if i.dxop == 168:
+                if b.label not in dom[P] or P not in pdom[b.label]:
+                    raise Unsupported('a mesh shader\'s SetMeshOutputCounts on a path its query\'s exit is not on')
+                moves.append(i.index)
+    if not moves:
+        return text
+    lines = text.split('\n')
+    pb = fn.block(P)
+    at = pb.index + 1
+    for i in pb.instrs:
+        if i.is_phi:
+            at = max(at, i.index + 1)
+    moved = [lines[k] for k in moves]
+    for k in sorted(moves, reverse=True):
+        del lines[k]
+        if k < at:
+            at -= 1
+    lines[at:at] = moved
+    return '\n'.join(lines)
+
+
+def _cs_as_ms(text, back):
+    """Part B of a mesh shader's split a mesh shader again (0.104.0)."""
+    sig, mesh_ref, nt_ref, view = back
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = int(re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M).group(1))
+    entry = split_args(md[ep])
+    pid = int(entry[4][1:])
+    props = split_args(md[pid])
+    k = next((k for k in range(0, len(props) - 1, 2) if props[k] == 'i32 4' and props[k + 1] == nt_ref), None)
+    if k is None:
+        raise Unsupported('the mesh shader\'s part after its query lost its numthreads')
+    text = _set_node(text, pid, ', '.join(props[:k] + ['i32 9', mesh_ref] + props[k + 2:]))
+    text = _set_node(text, ep, ', '.join(entry[:2] + [sig] + entry[3:]))
+    text = re.sub(r'^(!\d+ = !\{!)"cs"(, i32 \d+, i32 \d+\})', r'\1"ms"\2', text, flags=re.M)
+    if view:
+        lines = text.split('\n')
+        at = next(i for i, l in enumerate(lines) if l.startswith('!dx.entryPoints = '))
+        lines.insert(at, view)
+        text = '\n'.join(lines)
+    return text
+
+
 def split(text, tightened=False, vsrows=0, gs=False, tess=False):
+    if _mesh(text):
+        # A mesh shader (0.104.0): split as the compute shader it is, A and Q
+        # compute shaders over the same groups, B the mesh shader again,
+        # resuming from its thread's node as a compute shader's B does.
+        cs, back = _ms_as_cs(text)
+        cs = _sink_mesh_counts(cs)
+        a, q, b, info = split(cs, tightened, vsrows, gs, tess)
+        for part in (a, q):
+            for m in re.finditer(r'@dx\.op\.[\w.]+\(i32 (\d+)', part):
+                if int(m.group(1)) in _MESH_OPS:
+                    raise Unsupported('a mesh shader op before its query (dx.op %s): the next part of plan step 6'
+                                      % m.group(1))
+        if info.get('loop'):
+            raise Unsupported('a mesh shader with its query in a loop: the next part of plan step 6')
+        info['mesh'] = True
+        return a, q, _cs_as_ms(b, back), info
     text0 = text
     keyab = None
     if _pixel(text) and (gs or tess):

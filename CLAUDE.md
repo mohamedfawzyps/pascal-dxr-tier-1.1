@@ -165,6 +165,18 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.104.0: PLAN STEP 6 d, A RAYQUERY MESH SHADER IS DRAWN.** Split as the
+compute shader it is (its inputs are group and thread ids): A and the query
+part compute shaders over the same groups, B the mesh shader again
+(`_ms_as_cs` / `_cs_as_ms`), run at `DispatchMesh` before the
+application's own with B. DXC put `SetMeshOutputCounts` inside the query
+region: moved to its exit, which keeps it on the same paths. **Tested on
+WARP through `DXR_TIER11_ASTIER10=1`** (environment only: a Tier 1.1 device
+treated as Tier 1.0), WARP's native run the oracle; the 1070 has no mesh
+shaders. Refused by name, next: an amplification shader, a RayQuery pixel
+shader behind a mesh shader, a mesh output before the query, the query in a
+loop, an indirect DispatchMesh.
+
 **0.103.0: PLAN STEP 6, A QUERY OPEN ACROSS A SPLIT, AND A GEOMETRY OR
 HULL SHADER'S UAV WRITES BEHIND A SPLIT PIXEL SHADER.** Both measured real.
 **A query open across a split made the segment's `Close` fail** ("queries

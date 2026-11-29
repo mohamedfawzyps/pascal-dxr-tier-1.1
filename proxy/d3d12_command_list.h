@@ -471,6 +471,9 @@ private:
     // A lowered RayQuery compute dispatch, and one split at its query (0.84.0).
     void DispatchLowered(UINT x, UINT y, UINT z);
     void DispatchSplit(UINT x, UINT y, UINT z);
+    // A RayQuery mesh shader's split (0.104.0): A and the query part, then
+    // the application's DispatchMesh with part B.
+    void DispatchMeshSplit(UINT x, UINT y, UINT z);
     // A draw with a RayQuery pixel shader's pipeline bound (0.91.0).
     void DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e);
     // The same for an ExecuteIndirect of draws (0.93.0).
