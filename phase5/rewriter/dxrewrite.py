@@ -181,6 +181,22 @@ def cmd_gskey(src, dst, row_in, row_out, tess=False):
     return 0
 
 
+def cmd_scratchreg(src, dst, reg):
+    """A split part's node pool moved to u`reg` (0.101.0): see
+    split.scratch_reg."""
+    import split
+    text = io.open(src, encoding='utf-8').read()
+    try:
+        out = split.scratch_reg(text, reg)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('scratchreg %s -> %s, the scratch buffer at u%d' % (src, dst, reg))
+    return 0
+
+
 def cmd_split(src, a, q, b, vsrows=0, gs=False, tess=False):
     """A RayQuery compute shader beside groupshared memory, barriers or wave
     ops, split at its query (0.84.0): see split.py. `vsrows`: the rows the
@@ -239,6 +255,8 @@ def main(argv):
     if len(argv) >= 6 and argv[1] == 'split':
         return cmd_split(argv[2], argv[3], argv[4], argv[5], int(argv[6]) if len(argv) >= 7 else 0,
                          len(argv) >= 8 and argv[7] == 'gs', len(argv) >= 8 and argv[7] == 'tess')
+    if len(argv) >= 5 and argv[1] == 'scratchreg':
+        return cmd_scratchreg(argv[2], argv[3], int(argv[4]))
     if len(argv) >= 6 and argv[1] == 'gskey':
         return cmd_gskey(argv[2], argv[3], int(argv[4]), int(argv[5]), len(argv) >= 7 and argv[6] == 'tess')
     if len(argv) >= 6 and argv[1] in ('hsinst', 'dstess'):

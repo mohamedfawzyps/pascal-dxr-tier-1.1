@@ -182,6 +182,19 @@ int main(int argc, char** argv) {
                     s.pixel ? (", the instance at row " + std::to_string(s.instRow)).c_str() : "");
         return 0;
     }
+    if (argc >= 5 && std::string(argv[1]) == "scratchreg") {
+        // A split part's node pool at u<reg> (0.101.0): <in.ll> <out.ll> <reg>.
+        std::string raw;
+        if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
+        std::string out, why;
+        if (!rq::ScratchRegister(raw, std::atoi(argv[4]), &out, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        if (!WriteAll(argv[3], out)) { std::printf("cannot write %s\n", argv[3]); return 1; }
+        std::printf("scratchreg %s -> %s, the scratch buffer at u%d\n", argv[2], argv[3], std::atoi(argv[4]));
+        return 0;
+    }
     if (argc >= 6 && std::string(argv[1]) == "gskey") {
         // The geometry shader before a split pixel shader, writing the key
         // (0.98.0): <in.ll> <out.ll> <rowIn> <rowOut>.

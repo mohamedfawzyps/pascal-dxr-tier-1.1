@@ -165,6 +165,19 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.101.0: PLAN STEP 6 c, A RAYQUERY VERTEX SHADER BESIDE A RAYQUERY PIXEL
+SHADER.** Two stages on one root signature: the vertex stage's split (its
+pool moved to u1), then the pixel split of the draw with the vertex
+shader's part B. At submit the vertex stage's last list draws the pixel
+stage's pass 0, which runs an indirect draw's commands one by one (as one
+`ExecuteIndirect`, part B saw draw index 0 and the count came out short).
+DXC at 6.6 loads a pixel input inside the query region: moved to the
+function's start. **The suite compared a poison run that removed the device
+against the previous image, as a MATCH**; each poison run now starts without
+one. Every case matches WARP, poison 18 (vertex lists emptied) diverges.
+NEXT: a RayQuery vertex shader with stream output, then mesh and
+amplification.
+
 **0.100.0: PLAN STEP 6 c, A RAYQUERY VERTEX SHADER.** The pixel split's nodes,
 keyed by vertex, instance and draw; the passes before the query draw part A
 alone as points, pass 2 is the application's pipeline with part B. **The

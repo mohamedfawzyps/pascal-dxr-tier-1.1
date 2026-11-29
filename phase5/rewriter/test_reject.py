@@ -341,6 +341,73 @@ def split_checks(f, path, vsrows=None, gs=False):
     return good
 
 
+def scratch_reg_checks(f, path):
+    """A RayQuery vertex shader's split parts with their node pool moved to u1
+    (0.101.0, beside a RayQuery pixel shader): both rewriters' moves
+    compared, every moved part valid, the moved query part lowered by both
+    and valid; and a module with no scratch buffer refused alike."""
+    import subprocess
+    import tempfile
+    import rghost
+    d = tempfile.mkdtemp()
+    parts = [os.path.join(d, 's_%s.ll' % p) for p in 'aqb']
+    r = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'split', path] + parts,
+                       capture_output=True, text=True)
+    name = 'scratch at u1 (%s)' % f
+    if r.returncode:
+        print('  FAILED   %-34s %s' % (name, r.stderr.strip()[:60]))
+        return False
+    if os.path.isfile(parts[2] + '.f'):
+        parts.append(parts[2] + '.f')
+    same, valid = True, True
+
+    def check(p):
+        text = io.open(p, encoding='utf-8').read()
+        for attempt in range(2):
+            with io.open(p, 'w', encoding='utf-8', newline='\n') as h:
+                h.write(text)
+            r = subprocess.run([os.path.join('phase5out', 'dxilrt.exe'), 'asm', p, p + '.dxil'],
+                               capture_output=True, text=True)
+            said = r.stdout + r.stderr
+            if 'validated and signed ok' in said:
+                return True
+            text = rghost.fix_flags(text, said)
+            if text is None:
+                return False
+        return False
+    moved = []
+    for p in parts:
+        py, cc = p + '.py.ll', p + '.cc.ll'
+        r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'scratchreg', p, py,
+                             '1'], capture_output=True, text=True)
+        r2 = subprocess.run([DXRW, 'scratchreg', p, cc, '1'], capture_output=True, text=True)
+        if r1.returncode or r2.returncode:
+            print('  FAILED   %-34s %s %s' % (name, r1.stderr.strip()[:60], r2.stderr.strip()[:60]))
+            return False
+        same = same and io.open(py, encoding='utf-8').read() == io.open(cc, encoding='utf-8').read()
+        moved.append(py)
+    valid = all(check(p) for p in moved)
+    ql = [os.path.join(d, 'p_ql.ll'), os.path.join(d, 'c_ql.ll')]
+    l1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'lower', moved[1], ql[0]],
+                        capture_output=True, text=True)
+    l2 = subprocess.run([DXRW, 'lower', moved[1], ql[1]], capture_output=True, text=True)
+    lowered = not l1.returncode and not l2.returncode and \
+        io.open(ql[0], encoding='utf-8').read() == io.open(ql[1], encoding='utf-8').read() and check(ql[0])
+    at_u1 = all(', i32 2147418112, i32 1, i32 1, i32 11, ' in io.open(p, encoding='utf-8').read() for p in moved)
+    # A module with no scratch buffer: the original shader.
+    r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'scratchreg', path,
+                         os.path.join(d, 'x1.ll'), '1'], capture_output=True, text=True)
+    r2 = subprocess.run([DXRW, 'scratchreg', path, os.path.join(d, 'x2.ll'), '1'], capture_output=True, text=True)
+    refused = r1.returncode == 2 and r2.returncode == 2 and r1.stderr.strip() == r2.stderr.strip()
+    good = same and valid and lowered and at_u1 and refused
+    print('  %s %-34s %s' % ('ok      ' if good else 'FAILED  ', name,
+                             'identical, %d parts valid at u1, the query part lowered and valid, no pool refused'
+                             % len(moved) if good else
+                             'identical=%s valid=%s lowered=%s u1=%s refused=%s' % (same, valid, lowered, at_u1,
+                                                                                    refused)))
+    return good
+
+
 def split_refuses(name, text, must_mention):
     """Both rewriters refuse a split, with the same message."""
     import subprocess
@@ -1018,6 +1085,24 @@ def main():
             ok.append(False)
             continue
         ok.append(split_checks(f, path))
+    # 0.101.0: the pixel shaders behind a RayQuery vertex shader (vsq_base's
+    # outputs, two rows); at 6.6 inputs loaded inside the query region, moved
+    # to the start of the function.
+    for f in ('ps_vsq', 'ps_vsq_sm66', 'ps_vsq_loop', 'ps_vsq_uv'):
+        path = os.path.join('phase6', 'cases', f + '.ll')
+        if os.path.isfile(path):
+            ok.append(split_checks(f, path, 2))
+        else:
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
+    # 0.101.0: beside a RayQuery pixel shader, the vertex stage's pool at u1.
+    for f in ('vsq/vsq_base', 'vsq/vsq_base_sm66', 'vsq/vsq_loop', 'hand/vsq_out'):
+        path = os.path.join('phase6', 'cases', f + '.ll')
+        if os.path.isfile(path):
+            ok.append(scratch_reg_checks(f, path))
+        else:
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
     # ps_deriv was refused from 0.91.0 to 0.93.0; helper nodes (0.94.0) take it.
     # An output before the query was refused from 0.91.0 to 0.95.0; 0.96.0
     # takes it (hand/ps_out, hand/ps_loop_out above).

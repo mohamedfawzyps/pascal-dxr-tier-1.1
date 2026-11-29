@@ -24,6 +24,54 @@ not.
 
 ---
 
+## 0.101.0
+
+**Plan step 6 c: a RayQuery vertex shader BESIDE a RayQuery pixel shader is
+drawn.** Refused by name in 0.100.0.
+
+- **Two stages, one root signature.** The vertex stage is 0.100.0's split
+  (passes 0 and 1 as points, its query, its rounds), with no pass 2 of its
+  own; the pixel stage is the pixel split (0.91.0 to 0.99.0) of the draw as
+  made with the vertex shader's part B (or F) as its vertex shader. The pixel
+  stage's passes run part B, which finds its vertex node, so both node pools
+  are bound at once: the application's root signature gains a third shim
+  parameter, a root UAV at u1 in the shim's space, and the vertex stage's
+  parts are moved there (`scratch_reg` / `ScratchRegister`, byte-identical:
+  the handle and its resource record, at 6.5 and 6.6).
+- **At submit**, two pending draws: the vertex stage's (its pass 0 recorded
+  with the draw, IAVertices), whose last list draws the pixel stage's pass 0
+  in place of a pass 2; then the pixel stage's, which waits for that list and
+  reads its count. **An indirect draw's pixel pass 0 runs the commands one by
+  one**, each with its index: as one `ExecuteIndirect` every command after
+  the first gave part B draw index 0, it found no node, wrote no position,
+  and the count came out short (6105 pixels wrong, found by the first test).
+  Its commands are the ones the vertex stage counted.
+- **A pixel shader's inputs loaded inside the query region, moved out**
+  (`_hoist_inputs` / `HoistInputs`, both rewriters): DXC at 6.6 put a
+  `loadInput` of `ps_vsq_sm66` between the trace and the committed reads,
+  and the split refused it as a pixel op in compute. A load at constant
+  places is pure, so it moves to the start of the function and the split
+  runs again. Any draw stage; not specific to a vertex query.
+- **The suite deleted no image before a poison run**, so a poison that
+  removed the device left the previous image and compared as a MATCH. Found
+  by the first poison 18 (which bound the pixel stage's own pool at u1 and
+  removed the device); a case expected to match could have passed that way.
+  Each poison run now starts without the image. Poison 18 is now: the vertex
+  stage's lists emptied after its query (14152 of 14152 pixels diverge).
+- **Tests.** New `ps_vsq` (and at 6.6), `ps_vsq_loop`, `ps_vsq_uv`, beside
+  `vsq_base`, `vsq_back` (new), `vsq_base_sm66`, `vsq_loop` and `vsq_plain`: instanced,
+  indirect, a count buffer, the stream form, both at 6.6, either query or
+  both in a loop, tessellation or a geometry shader between. All match WARP;
+  poisons 6, 7, 9, 11, 15, 17 and 18 diverge where they apply (8 and 10
+  cannot show on the grid, named). **Poison 9 was order-dependent behind
+  `vsq_base`** (its instance in front drawn last, so a pixel mostly finds
+  its own node anyway: 2 runs of 20 matched, one in the suite); `vsq_back`
+  draws the instance in front first, 20 of 20 diverge. Rewriter checks 170 of 170 (the four
+  pixel shaders split, the register move on four vertex shaders), dispatch
+  suite 258 of 258, Escher 845 of 845 byte-identical.
+- **Still refused by name:** a RayQuery vertex shader with stream output,
+  the next part of step 6.
+
 ## 0.100.0
 
 **Plan step 6 c: a RayQuery VERTEX shader is drawn.** Until now one was

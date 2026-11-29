@@ -1163,6 +1163,7 @@ else {
     $tessTri = @('--hs', 'phase6\cases\tess\hs_tri.hlsl', '--ds', 'phase6\cases\tess\ds_fold.hlsl')
     $tessLine = @('--hs', 'phase6\cases\tess\hs_line.hlsl', '--ds', 'phase6\cases\tess\ds_line.hlsl')
     $noDrawVs = 'its ray is the same for a vertex in every command that draws it'
+    $noPrimVs = 'no two triangles of one instance of the grid cover a pixel'
     $ctlPs = 'phase6\cases\tess\ps_gs_ctl.hlsl'
     $replayGs = @('phase6\cases\tess\ps_gs_ctl.hlsl', 'phase6\cases\tess\ps_gs_replay.hlsl')
     $psCases = @(
@@ -1297,7 +1298,38 @@ else {
         @{ n = 'hand\vsq_out';   v = 'phase6\cases\hand\vsq_out.dxil'; x = @('--inst', '2'); p = @('7', '17'); m = @{};
            d = 'by hand: the position and a component written before the query, one before and after it' },
         @{ n = 'hand\vsq_out_tex'; v = 'phase6\cases\hand\vsq_out_tex.dxil'; x = @('--inst', '2'); p = @('7', '13', '17');
-           m = @{}; d = 'by hand: components before the query only' })
+           m = @{}; d = 'by hand: components before the query only' },
+        # 0.101.0: a RayQuery vertex shader BESIDE a RayQuery pixel shader (v
+        # and f): the vertex stage's pool at u1, the pixel shader split over
+        # its part B. =18 empties the vertex stage's lists after its query.
+        # =9 with vsq_back, whose first instance is in front: with vsq_base's
+        # (in front last) a pixel mostly finds its own node anyway, 2 runs of
+        # 20 matched.
+        @{ n = 'vsq_back';       v = 'phase6\cases\vsq\vsq_back.hlsl'; f = 'phase6\cases\ps_vsq.hlsl'; x = @('--inst', '2');
+           p = @('7', '9', '17', '18'); m = @{ '8' = $noPrimVs }; d = 'beside a RayQuery pixel shader, instanced' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; f = 'phase6\cases\ps_vsq.hlsl';
+           x = @('--inst', '2', '--indirect'); p = @('17', '18'); m = @{ '10' = $noDrawVs };
+           d = 'beside a RayQuery pixel shader, an indirect draw' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; f = 'phase6\cases\ps_vsq.hlsl';
+           x = @('--inst', '2', '--count'); p = @('11', '17', '18'); m = @{}; d = 'beside a RayQuery pixel shader, a count buffer' },
+        @{ n = 'vsq_back';       v = 'phase6\cases\vsq\vsq_back.hlsl'; f = 'phase6\cases\ps_vsq.hlsl';
+           x = @('--inst', '2', '--stream'); p = @('9', '17', '18'); m = @{}; d = 'beside a RayQuery pixel shader, the stream form' },
+        @{ n = 'vsq_base_sm66';  v = 'phase6\cases\vsq\vsq_base_sm66.hlsl'; f = 'phase6\cases\ps_vsq_sm66.hlsl';
+           x = @('--inst', '2'); p = @('7', '17', '18'); m = @{};
+           d = 'beside a RayQuery pixel shader, both at 6.6 (inputs loaded inside the query region, moved out)' },
+        @{ n = 'vsq_loop';       v = 'phase6\cases\vsq\vsq_loop.hlsl'; f = 'phase6\cases\ps_vsq.hlsl'; x = @('--inst', '2');
+           p = @('6', '17', '18'); m = @{}; d = 'beside a RayQuery pixel shader, the vertex query in a loop' },
+        @{ n = 'vsq_back';       v = 'phase6\cases\vsq\vsq_back.hlsl'; f = 'phase6\cases\ps_vsq_loop.hlsl'; x = @('--inst', '2');
+           p = @('6', '9', '17', '18'); m = @{}; d = 'beside a RayQuery pixel shader with its query in a loop' },
+        @{ n = 'vsq_loop';       v = 'phase6\cases\vsq\vsq_loop.hlsl'; f = 'phase6\cases\ps_vsq_loop.hlsl';
+           x = @('--inst', '2', '--count', '--stream'); p = @('6', '11', '17', '18'); m = @{};
+           d = 'both queries in loops, a count buffer, the stream form' },
+        @{ n = 'vsq_plain';      v = 'phase6\cases\vsq\vsq_plain.hlsl'; f = 'phase6\cases\ps_vsq_uv.hlsl';
+           x = @('--hs', 'phase6\cases\tess\hs_tri.hlsl', '--ds', 'phase6\cases\tess\ds_pass.hlsl'); p = @('7', '17', '18');
+           m = @{}; d = 'beside a RayQuery pixel shader, tessellation between' },
+        @{ n = 'vsq_plain';      v = 'phase6\cases\vsq\vsq_plain.hlsl'; f = 'phase6\cases\ps_vsq_uv.hlsl';
+           x = @('--gs', 'phase6\cases\gs\gs_grid.hlsl'); p = @('15', '17', '18'); m = @{};
+           d = 'beside a RayQuery pixel shader, a geometry shader between' })
     # 0.96.0: modules made by hand (phase6\cases\hand), DXIL DXC does not emit,
     # assembled and signed here; pstest takes the container on both sides.
     foreach ($h in Get-ChildItem phase6\cases\hand\*.ll) {
@@ -1309,7 +1341,8 @@ else {
         $k++
         $a = "ps_${k}_a.bin"; $b = "ps_${k}_b.bin"
         $file = if ($c.f) { $c.f } else { "phase6\cases\$($c.n).hlsl" }
-        $args6 = if ($c.v) { @('--vs', $c.v) + $c.x } else { @('--ps', $file) + $c.x }
+        $args6 = if ($c.v -and $c.f) { @('--vs', $c.v, '--ps', $c.f) + $c.x }
+                 elseif ($c.v) { @('--vs', $c.v) + $c.x } else { @('--ps', $file) + $c.x }
         if ($c.r) {
             & .\pstest.exe hw "ps_${k}_c.bin" --ps $c.r[0] @($c.x) | Out-Null
             & .\pstest.exe warp $a --replay "ps_${k}_c.bin" --cs $c.r[1] | Out-Null
@@ -1320,11 +1353,14 @@ else {
         & .\pstest.exe hw $b @args6 | Out-Null
         $diff = & .\pstest.exe diff $a $b 2>&1
         $line = ($diff | Select-String 'pixels drawn').Line
-        $name = (@($c.n) + $c.x) -join ' '
+        $name = (@($c.n) + $(if ($c.v -and $c.f) { @('+', (Split-Path -Leaf $c.f)) } else { @() }) + $c.x) -join ' '
         if ($diff -match 'RESULT: MATCH') { Write-Host "  $name : PASS ($($c.d)): $line" }
         else { Write-Host "  $name : FAIL ($($c.d)): $line"; $failed++ }
         foreach ($p in @($c.p) + @($c.m.Keys)) {
             $env:DXR_TIER11_SPLITPOISON = $p
+            # 0.101.0: a run that writes no image must not compare as the last
+            # one (a poison removing the device "matched" that way).
+            Remove-Item $b -ErrorAction SilentlyContinue
             & .\pstest.exe hw $b @args6 | Out-Null
             Remove-Item env:DXR_TIER11_SPLITPOISON
             $diff = & .\pstest.exe diff $a $b 2>&1

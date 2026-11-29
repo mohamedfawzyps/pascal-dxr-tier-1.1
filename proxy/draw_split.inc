@@ -53,6 +53,7 @@ Dxr11DrawPso::~Dxr11DrawPso() {
     if (pass2) pass2->Release();
     if (passB) passB->Release();
     if (qCarrier) qCarrier->Release();
+    if (vsStage) vsStage->Release();
     if (rs) rs->Release();
 }
 
@@ -235,6 +236,16 @@ struct DrawIn {
 using DrawMake = std::function<HRESULT(int kind, ID3D12RootSignature* rs, const DrawStages& st,
                                        ID3D12PipelineState** out)>;
 
+// A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): what the
+// pixel stage is built over. Its vertex shader is the vertex stage's part B
+// (or F), node pool at u1; its root signature the one both stages share.
+struct PixelOver {
+    std::string vsText;
+    ID3D12RootSignature* rs = nullptr;
+    UINT param = 0, drawParam = 0, vsParam = 0;
+    Dxr11DrawPso* vsStage = nullptr;
+};
+
 struct Dxr11DrawMaker {
 // A RayQuery VERTEX shader (plan step 6 c), split across its draw as a pixel
 // shader is, on the same nodes: keyed by SV_VertexID, SV_InstanceID and the
@@ -253,8 +264,10 @@ static ID3D12PipelineState* TryCreateVertexDraw(ID3D12Device5* dev, const DrawIn
     // Pass 2 alone would write it (the passes before it have none): designed,
     // and refused until a test shows it.
     if (in.soEntries) return fail("with stream output (the next part of plan step 6)");
-    if (in.ps.pShaderBytecode && Dxr11ContainerUsesRayQuery(in.ps.pShaderBytecode, (SIZE_T)in.ps.BytecodeLength))
-        return fail("beside a RayQuery pixel shader (the next part of plan step 6)");
+    // Beside a RayQuery pixel shader (0.101.0): this is the vertex stage, its
+    // node pool at u1, and the pixel shader is split over its part B (or F).
+    const bool both =
+        in.ps.pShaderBytecode && Dxr11ContainerUsesRayQuery(in.ps.pShaderBytecode, (SIZE_T)in.ps.BytecodeLength);
     std::string text, folded, err;
     if (!dxch::Disassemble(in.vs.pShaderBytecode, (size_t)in.vs.BytecodeLength, &text, &err))
         return fail("it could not be disassembled: " + err);
@@ -262,17 +275,25 @@ static ID3D12PipelineState* TryCreateVertexDraw(ID3D12Device5* dev, const DrawIn
     const rq::SplitResult s = rq::SplitAtQuery(folded);
     if (!s.ok) return fail(s.error);
     if (!s.vertex) return fail("the split did not take it for a vertex shader");
+    std::string ta = s.a, tb = s.b, tf = s.f, tq = s.q;
+    if (both && (!rq::ScratchRegister(s.a, 1, &ta, &err) || !rq::ScratchRegister(s.b, 1, &tb, &err) ||
+                 (s.loops && !rq::ScratchRegister(s.f, 1, &tf, &err)) || !rq::ScratchRegister(s.q, 1, &tq, &err)))
+        return fail(err);
     std::vector<uint8_t> a, b, qb, fpart;
-    if (!AssembleParts(s.a, &a, &err)) return fail("the part before the query does not assemble: " + err);
-    if (!AssembleParts(s.b, &b, &err)) return fail("the part after the query does not assemble: " + err);
-    if (s.loops && !AssembleParts(s.f, &fpart, &err))
+    if (!AssembleParts(ta, &a, &err)) return fail("the part before the query does not assemble: " + err);
+    if (!AssembleParts(tb, &b, &err)) return fail("the part after the query does not assemble: " + err);
+    if (s.loops && !AssembleParts(tf, &fpart, &err))
         return fail("the part writing the outputs does not assemble: " + err);
-    if (!AssembleParts(s.q, &qb, &err)) return fail("the query part does not assemble: " + err);
+    if (!AssembleParts(tq, &qb, &err)) return fail("the query part does not assemble: " + err);
 
     auto* self = new (std::nothrow) Dxr11DrawPso();
     if (!self) return fail("out of memory");
     auto bail = [&](const std::string& w) { self->Release(); return fail(w); };
-    if (!ExtendForSplit(dev, in.rs, &self->rs, &self->param, &err, &self->drawParam)) return bail(err);
+    UINT pixelParam = 0, vsParam = 0;
+    if (!ExtendForSplit(dev, in.rs, &self->rs, both ? &pixelParam : &self->param, &err, &self->drawParam,
+                        both ? &vsParam : nullptr))
+        return bail(err);
+    if (both) self->param = vsParam;
     self->K = s.K;
     self->key = s.nodeKey;
     self->vertex = true;
@@ -302,6 +323,27 @@ static ID3D12PipelineState* TryCreateVertexDraw(ID3D12Device5* dev, const DrawIn
         hr = make(4, self->rs, pts, &self->passB);
         if (FAILED(hr)) return bail(hrText("its rounds' second pass", hr));
     }
+    if (both) {
+        // The pixel stage (0.101.0): the pixel shader's split over the draw as
+        // made with part B (or F) as its vertex shader, on the same root
+        // signature. It holds this stage; the application holds its carrier.
+        PixelOver over;
+        over.vsText = s.loops ? tf : tb;
+        over.rs = self->rs;
+        over.param = pixelParam;
+        over.drawParam = self->drawParam;
+        over.vsParam = vsParam;
+        over.vsStage = self;
+        std::string pwhy;
+        ID3D12PipelineState* carrier = TryCreateDraw(dev, in, make, &pwhy, &over);
+        self->Release();
+        if (!carrier) return fail("its pixel shader: " + pwhy);
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery vertex shader SPLIT across its draw beside a RayQuery pixel "
+                 "shader: %u dwords a node (%u values carried past the query)%s; the pixel shader split over its "
+                 "second part\n", s.K, s.stored,
+                 s.loops ? ", the query in a loop: drawn in rounds, its outputs written by a last pass" : "");
+        return carrier;
+    }
     DrawStages app;
     app.vs = s.loops ? D3D12_SHADER_BYTECODE{ fpart.data(), fpart.size() } : D3D12_SHADER_BYTECODE{ b.data(), b.size() };
     app.hs = in.hs;
@@ -328,12 +370,12 @@ static ID3D12PipelineState* TryCreateVertexDraw(ID3D12Device5* dev, const DrawIn
 }
 
 static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, const DrawMake& make,
-                                          std::string* why) {
+                                          std::string* why, const PixelOver* over = nullptr) {
     auto fail = [&](const std::string& w) -> ID3D12PipelineState* {
         *why = "a RayQuery pixel shader, split across its draw: " + w;
         return nullptr;
     };
-    if (dev && in.vs.pShaderBytecode &&
+    if (!over && dev && in.vs.pShaderBytecode &&
         Dxr11ContainerUsesRayQuery(in.vs.pShaderBytecode, (SIZE_T)in.vs.BytecodeLength))
         return TryCreateVertexDraw(dev, in, make, why);
     if (!dev || !in.ps.pShaderBytecode) return fail("no pixel shader");
@@ -347,11 +389,18 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     // The vertex shader passes the instance on (0.92.0): SV_PrimitiveID
     // starts again each instance, so the key needs it, and nothing in a pixel
     // shader gives it. Its row is past the vertex shader's outputs.
-    if (!in.vs.pShaderBytecode) return fail("no vertex shader");
+    if (!over && !in.vs.pShaderBytecode) return fail("no vertex shader");
     std::string vsText;
-    if (!dxch::Disassemble(in.vs.pShaderBytecode, (size_t)in.vs.BytecodeLength, &vsText, &err))
-        return fail("its vertex shader could not be disassembled: " + err);
-    vsText = llm::Normalize(vsText);
+    // Over a RayQuery vertex shader's split (0.101.0): its part B (or F).
+    std::vector<uint8_t> vsPlain;
+    if (over) {
+        vsText = over->vsText;
+        if (!AssembleParts(vsText, &vsPlain, &err)) return fail("the vertex shader's part after its query: " + err);
+    } else {
+        if (!dxch::Disassemble(in.vs.pShaderBytecode, (size_t)in.vs.BytecodeLength, &vsText, &err))
+            return fail("its vertex shader could not be disassembled: " + err);
+        vsText = llm::Normalize(vsText);
+    }
     // A geometry shader between them (0.98.0): the vertex shader's instance
     // goes in past its inputs too, and it writes the key the pixel shader
     // reads, past its outputs.
@@ -421,7 +470,17 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     auto* self = new (std::nothrow) Dxr11DrawPso();
     if (!self) return fail("out of memory");
     auto bail = [&](const std::string& w) { self->Release(); return fail(w); };
-    if (!ExtendForSplit(dev, in.rs, &self->rs, &self->param, &err, &self->drawParam)) return bail(err);
+    if (over) {
+        self->rs = over->rs;
+        self->rs->AddRef();
+        self->param = over->param;
+        self->drawParam = over->drawParam;
+        self->vsParam = over->vsParam;
+        self->vsStage = over->vsStage;
+        self->vsStage->AddRef();
+    } else if (!ExtendForSplit(dev, in.rs, &self->rs, &self->param, &err, &self->drawParam)) {
+        return bail(err);
+    }
     self->K = s.K;
     self->key = s.nodeKey;
 
@@ -469,11 +528,13 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     // Never drawn with.
     ID3D12PipelineState* carrier = nullptr;
     DrawStages app;
-    app.vs = in.vs;
+    // Over a vertex stage (0.101.0): its part B, on the shared signature (the
+    // application's vertex shader is the Tier 1.1 one).
+    app.vs = over ? D3D12_SHADER_BYTECODE{ vsPlain.data(), vsPlain.size() } : in.vs;
     app.hs = in.hs;
     app.ds = in.ds;
     app.gs = in.gs;
-    hr = make(2, in.rs, app, &carrier);
+    hr = make(2, over ? self->rs : in.rs, app, &carrier);
     if (FAILED(hr) || !carrier) return bail(hrText("the carrier pipeline state", hr));
     {
         std::lock_guard<std::mutex> g(g_drawLock);
@@ -482,7 +543,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     carrier->SetPrivateDataInterface(IID_Dxr11DrawPso, self);
     self->Release();   // the carrier holds it
     ProxyLog("[dxr-tier-11-proxy-log] RayQuery pixel shader SPLIT across its draw: %u dwords a node "
-             "(%u values carried past the query)%s%s\n", s.K, s.stored,
+             "(%u values carried past the query)%s%s%s\n", s.K, s.stored, over ? ", over a RayQuery vertex shader's split" : "",
              s.loops ? ", the query in a loop: drawn in rounds, its outputs written by a last pass" : "",
              tess ? (gsMode ? ", behind tessellation and its geometry shader"
                             : ", behind tessellation, a pass-through geometry shader added") : "");

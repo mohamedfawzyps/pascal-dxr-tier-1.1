@@ -710,9 +710,11 @@ static bool AssembleParts(const std::string& text, std::vector<uint8_t>* out, st
 // The application's root signature with the scratch buffer appended: a root
 // UAV at u0 in space kGeomIndexSpace, its parameter index in *param.
 // With `drawParam` (0.94.0, a pixel shader's split), also a root constant at
-// b0 in that space, the command of an indirect draw, its index there.
+// b0 in that space, the command of an indirect draw, its index there. With
+// `vsParam` (0.101.0, a RayQuery vertex shader beside a RayQuery pixel
+// shader), also a root UAV at u1 there, the vertex stage's node pool.
 static bool ExtendForSplit(ID3D12Device5* dev, ID3D12RootSignature* app, ID3D12RootSignature** out,
-                           UINT* param, std::string* why, UINT* drawParam = nullptr) {
+                           UINT* param, std::string* why, UINT* drawParam = nullptr, UINT* vsParam = nullptr) {
     std::vector<uint8_t> blob;
     if (!gidx::RootSignatureBlob(app, &blob)) {
         *why = "its root signature was not seen being created";
@@ -731,7 +733,7 @@ static bool ExtendForSplit(ID3D12Device5* dev, ID3D12RootSignature* app, ID3D12R
     for (const auto& p : params)
         dwords += p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ? 1u
                 : p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ? p.Constants.Num32BitValues : 2u;
-    const UINT need = drawParam ? 3u : 2u;
+    const UINT need = (drawParam ? 3u : 2u) + (vsParam ? 2u : 0u);
     if (dwords + need > 64) {
         char b[160];
         std::snprintf(b, sizeof(b), "its root signature costs %u of 64 dwords, which leaves no room for "
@@ -756,6 +758,12 @@ static bool ExtendForSplit(ID3D12Device5* dev, ID3D12RootSignature* app, ID3D12R
         c.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         *drawParam = (UINT)params.size();
         params.push_back(c);
+    }
+    if (vsParam) {
+        D3D12_ROOT_PARAMETER1 v = u;
+        v.Descriptor.ShaderRegister = 1;
+        *vsParam = (UINT)params.size();
+        params.push_back(v);
     }
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC v{};
     v.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;

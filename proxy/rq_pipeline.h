@@ -394,6 +394,13 @@ public:
     // application's pipeline with B as its vertex shader. Pass 0's count is
     // the draw's IAVertices, from a pipeline statistics query.
     bool vertex = false;
+    // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): this
+    // object is the pixel stage, its vertex shader the vertex stage's part B
+    // (or F), and `vsStage` the vertex stage (passes 0 and 1, Q, B's rounds;
+    // no pass 2 of its own), its node pool at u1 on the same root signature,
+    // root parameter `vsParam` here, bound in every pass of this stage.
+    Dxr11DrawPso* vsStage = nullptr;        // owned
+    UINT vsParam = 0;
     ID3D12PipelineState* qCarrier = nullptr;
     Dxr11RayQueryPso* q = nullptr;          // owned by qCarrier
     ID3D12RootSignature* rs = nullptr;      // the application's, extended

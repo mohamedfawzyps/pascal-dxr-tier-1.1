@@ -386,6 +386,11 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   RayQuery vertex shader beside a RayQuery pixel shader, and one with stream
   output (designed, untested). Next: those two, then mesh and amplification
   (the 1070's `MeshShaderTier` is 0; tested on WARP through a knob).
+- c. Vertex beside a RayQuery pixel shader DONE 0.101.0: the vertex stage's
+  split, its pool at u1, then the pixel split of the draw with part B as its
+  vertex shader; the pixel stage's pass 0 drawn by the vertex stage's last
+  list at submit, an indirect draw's commands one by one. Next: a vertex
+  shader with stream output, then mesh and amplification.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

@@ -60,4 +60,9 @@ bool TessGs(const std::string& ds, const std::string& ps, int rowTess, int rowKe
 int VsOutputRows(const std::string& text);
 bool InstanceVs(const std::string& text, int row, std::string* out, std::string* why);
 
+// A split part's scratch buffer (its node pool) at u`reg` instead of u0
+// (0.101.0): a RayQuery vertex shader's parts beside a RayQuery pixel
+// shader's, whose passes have both pools bound at once. split.py's scratch_reg.
+bool ScratchRegister(const std::string& text, int reg, std::string* out, std::string* why);
+
 }  // namespace rq

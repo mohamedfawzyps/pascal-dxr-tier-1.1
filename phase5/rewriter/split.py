@@ -953,6 +953,36 @@ def instance_vs(text, row):
     return _resolve_attrs(text.rstrip('\n') + '\n' + '\n'.join(add) + '\n')
 
 
+def scratch_reg(text, reg):
+    """A split part's scratch buffer (its node pool) at u`reg` in SPACE
+    instead of u0: a RayQuery vertex shader's parts beside a RayQuery pixel
+    shader's (0.101.0), whose passes have both pools bound at once. The
+    handle (%sp.h, or %sp.hb at 6.6) and the resource record move together."""
+    lines = text.split('\n')
+    handles = records = 0
+    bind_old = '%%dx.types.ResBind { i32 0, i32 0, i32 %d, i8 1 }, i32 0, i1 false)' % SPACE
+    bind_new = '%%dx.types.ResBind { i32 %d, i32 %d, i32 %d, i8 1 }, i32 %d, i1 false)' % (reg, reg, SPACE, reg)
+    rec_old = '%s* undef, !"", i32 %d, i32 0, i32 1, i32 11, ' % (RAB, SPACE)
+    rec_new = '%s* undef, !"", i32 %d, i32 %d, i32 1, i32 11, ' % (RAB, SPACE, reg)
+    for i, l in enumerate(lines):
+        if l.startswith('  %sp.hb = call ') and bind_old in l:
+            lines[i] = l.replace(bind_old, bind_new)
+            handles += 1
+        elif l.startswith('  %sp.h = call ') and '@dx.op.createHandle(i32 57, i8 1, i32 ' in l:
+            m = re.match(r'^(  %sp\.h = call \S+ @dx\.op\.createHandle\(i32 57, i8 1, i32 \d+), i32 0, i1 false\)(.*)$', l)
+            if not m:
+                raise Unsupported('the scratch buffer\'s handle has a shape the register move does not know')
+            lines[i] = '%s, i32 %d, i1 false)%s' % (m.group(1), reg, m.group(2))
+            handles += 1
+        elif l.startswith('!') and rec_old in l:
+            lines[i] = l.replace(rec_old, rec_new)
+            records += 1
+    if handles != 1 or records != 1:
+        raise Unsupported('the scratch buffer was not found once (%d handles, %d records) to move it to u%d'
+                          % (handles, records, reg))
+    return '\n'.join(lines)
+
+
 def _ps_entry(text, outputs, cs_props=None):
     """A pixel shader part's entry: without its outputs (A), or as a compute
     shader (Q): no signature, numthreads(64, 1, 1), the shader model cs."""
@@ -989,7 +1019,34 @@ def _ps_entry(text, outputs, cs_props=None):
     return text.rstrip('\n') + '\n' + '\n'.join(add) + '\n'
 
 
+_CONST_INPUT = re.compile(r'@dx\.op\.loadInput\.\w+\(i32 4, i32 \d+, i32 \d+, i8 \d+, i32 undef\)')
+
+
+def _hoist_inputs(text, names):
+    """A draw stage's loads of its inputs at constant places (`names`, their
+    results) moved to the start of its function (0.101.0): pure, so legal
+    anywhere, and so out of the query region, which runs in compute. DXC at
+    6.6 puts some between the trace and the committed reads."""
+    lines = text.split('\n')
+    moved, rest = [], []
+    for l in lines:
+        m = re.match(r'^  (%[\w.]+) = call ', l)
+        if m and m.group(1) in names and _CONST_INPUT.search(l):
+            moved.append(l)
+        else:
+            rest.append(l)
+    fi = next((k for k, l in enumerate(rest) if l.startswith('define void @')), None)
+    if fi is None or len(moved) != len(names):
+        return text
+    at = fi + 1
+    if at < len(rest) and rest[at] and rest[at].endswith(':'):
+        at += 1
+    rest[at:at] = moved
+    return '\n'.join(rest)
+
+
 def split(text, tightened=False, vsrows=0, gs=False, tess=False):
+    text0 = text
     keyab = None
     if _pixel(text) and (gs or tess):
         # Behind a geometry shader (0.98.0): `vsrows` are its outputs' rows.
@@ -1128,6 +1185,14 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
             if i.result:
                 defs[i.result] = i
                 home[i.result] = b.label
+    # A draw stage's inputs loaded at constant places inside the query region
+    # (0.101.0): moved to the start of the function, and split again.
+    hoist = [i.result for b in fn.blocks for i in b.instrs
+             if draw and where[id(i)] == 'Q' and i.dxop == 4 and i.result and _CONST_INPUT.search(i.body)]
+    if hoist:
+        t2 = _hoist_inputs(text0, set(hoist))
+        if t2 != text0:
+            return split(t2, tightened, vsrows, gs, tess)
     for b in fn.blocks:
         for k, i in enumerate(b.instrs):
             if where[id(i)] != 'Q':

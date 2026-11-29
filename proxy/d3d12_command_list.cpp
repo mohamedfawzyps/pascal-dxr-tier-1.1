@@ -519,7 +519,7 @@ namespace {
 // The application's graphics root arguments on the extended signature, the
 // scratch buffer appended; then `pso`.
 void BindDrawPass(ID3D12GraphicsCommandList4* cl, const Dxr11GfxState& g, Dxr11DrawPso* dp,
-                  ID3D12Resource* scratch, ID3D12PipelineState* pso) {
+                  ID3D12Resource* scratch, ID3D12PipelineState* pso, ID3D12Resource* vsPool = nullptr) {
     cl->SetGraphicsRootSignature(dp->rs);
     for (UINT i = 0; i < Dxr11GfxState::kMaxRootParams; ++i) {
         const Dxr11RootParam& r = g.roots[i];
@@ -537,6 +537,9 @@ void BindDrawPass(ID3D12GraphicsCommandList4* cl, const Dxr11GfxState& g, Dxr11D
     }
     cl->SetGraphicsRootUnorderedAccessView(dp->param, scratch->GetGPUVirtualAddress());
     cl->SetGraphicsRoot32BitConstant(dp->drawParam, 0, 0);   // command 0 (0.94.0)
+    // Over a RayQuery vertex shader's split (0.101.0): its node pool, which
+    // the vertex shader's part B reads.
+    if (dp->vsStage && vsPool) cl->SetGraphicsRootUnorderedAccessView(dp->vsParam, vsPool->GetGPUVirtualAddress());
     cl->SetPipelineState(pso);
     // A vertex shader's passes before the query (plan step 6 c): the same
     // vertices as a point list, every one of them run.
@@ -609,111 +612,146 @@ void Dxr11CommandList::DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     DrawSplitCommon(pend);
 }
 
+// Pass 0 (0.91.0): part A in its count mode over the 64-byte counter, read
+// back (an indirect draw's ExecuteIndirect whole: counting needs no key;
+// dword 8 receives the commands a count buffer lets run). A vertex shader
+// (plan step 6 c): how many times pass 1 runs it is the hardware's (the 1070
+// ran 1216 invocations for 578 vertices), so its pool is sized from the
+// vertices the draw reads, its pipeline statistics' IAVertices, which bounds
+// them. False, with *why, when it cannot be recorded. `perCommand`: an
+// indirect draw's commands one by one, each with its index (0.101.0: a pixel
+// stage after a vertex stage, whose part B finds its node by the command).
+static bool RecordPass0(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, Dxr11DrawPend& d,
+                        ID3D12Resource* readback, std::string* why, bool perCommand = false) {
+    Dxr11DrawPso* dp = d.dp;
+    const UINT hdr[9] = { 0, 0, 0, 1, 0, 0, 0, 0, 0 };
+    SplitHeader(cl, d.counter.Get(), 9, hdr);
+    BindDrawPass(cl, d.gfx, dp, d.counter.Get(), dp->pass1, d.vsPool.Get());
+    if (dp->vertex) {
+        D3D12_QUERY_HEAP_DESC qd{};
+        qd.Type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+        qd.Count = 1;
+        if (FAILED(dev->CreateQueryHeap(&qd, IID_PPV_ARGS(&d.stats)))) {
+            *why = "its pipeline statistics query could not be created";
+            return false;
+        }
+        cl->BeginQuery(d.stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+    }
+    // =11 ignores the count buffer here too, or the pool would have no room
+    // for the commands it held back, and their nodes would draw nothing.
+    const bool noCount = SplitPoison() == 11;
+    if (d.indirect && !perCommand)
+        cl->ExecuteIndirect(d.sig.Get(), d.maxCount, d.argBuf.Get(), d.argOffset,
+                            noCount ? nullptr : d.countBuf.Get(), noCount ? 0 : d.countOffset);
+    else
+        IssueDraw(cl, d, d.counter.Get());
+    if (dp->vertex) {
+        cl->EndQuery(d.stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+        cl->ResolveQueryData(d.stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, readback, 64);
+    }
+    SplitUavBarrier(cl);
+    if (d.countBuf) {
+        if (!dp->RecordCommandCount(cl, dev, d.maxCount, d.countBuf.Get(), d.countOffset,
+                                    d.counter->GetGPUVirtualAddress() + 32, why))
+            return false;
+        SplitUavBarrier(cl);
+    }
+    SplitTransition(cl, d.counter.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cl->CopyBufferRegion(readback, 0, d.counter.Get(), 0, 36);
+    SplitTransition(cl, d.counter.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    return true;
+}
+
 void Dxr11CommandList::DrawSplitCommon(std::shared_ptr<Dxr11DrawPend> pend) {
     Dxr11DrawPso* dp = m_drawPso;
     ID3D12Device5* dev = RealDevice();
     if (!dev || !m_allocator) return RefuseDraw("no device or allocator (was Reset called?)");
     if (!m_gfx.rootSig) return RefuseDraw("no graphics root signature bound");
-    pend->gfx = m_gfx;
-    pend->gfx.Retain();
-    pend->heaps = m_bindings.heaps;
-    for (auto* h : pend->heaps) if (h) h->AddRef();
-    pend->dp = dp;
-    pend->carrier = m_gfx.pso;
-    pend->counter = dp->Counter(dev, this);
-    Microsoft::WRL::ComPtr<ID3D12Resource> readback;
-    {
-        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = 256; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-        rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                nullptr, IID_PPV_ARGS(&readback))))
-            readback.Reset();
+    // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): two
+    // draws at submit, the vertex stage's (its pass 0 now) and then the pixel
+    // stage's, whose pass 0 the vertex stage draws once its query has run.
+    std::shared_ptr<Dxr11DrawPend> pixel;
+    if (dp->vsStage) {
+        pixel = std::make_shared<Dxr11DrawPend>();
+        pixel->indexed = pend->indexed;
+        std::memcpy(pixel->args, pend->args, sizeof(pend->args));
+        pixel->indirect = pend->indirect;
+        pixel->sig = pend->sig;
+        pixel->argBuf = pend->argBuf;
+        // No count buffer: its commands are the vertex stage's, counted then.
+        pixel->argOffset = pend->argOffset;
+        pixel->countOffset = pend->countOffset;
+        pixel->stride = pend->stride;
+        pixel->maxCount = pend->maxCount;
+        pixel->commands = pend->commands;
+        pixel->afterVs = true;
+        pend->then = pixel;
     }
-    if (!pend->counter || !readback) return RefuseDraw("its counter could not be created");
-
-    // The query's scene, resolved through the bindings it will have: the
-    // graphics ones on the extended signature, as a compute dispatch sees them.
-    Dxr11Bindings qb;
-    qb.rootSig = dp->rs;
-    qb.heaps = m_bindings.heaps;
-    for (UINT i = 0; i < Dxr11Bindings::kMaxRootParams && i < Dxr11GfxState::kMaxRootParams; ++i)
-        qb.roots[i] = m_gfx.roots[i];
-    Dxr11PendingDispatch pd;
-    pd.rq = dp->q;
-    pd.rqRef = dp->qCarrier;
-    {
-        const Dxr11Bindings app = m_bindings;
-        m_bindings = qb;
-        pd.rqExact = RayQueryScenes(dp->q, &pd.rqScenes);
-        if (pd.rqExact) ScenesSel(dp->q->Scenes(), m_bindings, &pd.rqSel);
-        m_bindings = app;
-    }
-    for (auto s : pd.rqScenes) {
-        pd.rqBuilds.push_back(astrack::LatestBuild(s));
-        if (!pd.rqBuilds.back()) return RefuseDraw("its scene was never seen being built");
-    }
-    pd.rqDirect = true;
-    pd.rqDraw = pend;
-    pd.readback = readback;
-    pd.bindings = qb;
-    pd.bindings.Retain();
-
-    // Pass 0: part A in its count mode; an indirect draw's ExecuteIndirect
-    // whole (counting needs no key). Dword 8 receives the commands a count
-    // buffer lets run.
-    const UINT hdr[9] = { 0, 0, 0, 1, 0, 0, 0, 0, 0 };
-    SplitHeader(m_real, pend->counter.Get(), 9, hdr);
-    BindDrawPass(m_real, pend->gfx, dp, pend->counter.Get(), dp->pass1);
-    // A vertex shader (plan step 6 c): how many times pass 1 runs it is the
-    // hardware's (the 1070 ran 1216 invocations for 578 vertices), so the pool
-    // is sized from the vertices the draw reads, its pipeline statistics'
-    // IAVertices, which bounds them.
-    if (dp->vertex) {
-        D3D12_QUERY_HEAP_DESC qd{};
-        qd.Type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
-        qd.Count = 1;
-        if (FAILED(dev->CreateQueryHeap(&qd, IID_PPV_ARGS(&pend->stats)))) {
-            m_gfx.Replay(m_real);
-            return RefuseDraw("its pipeline statistics query could not be created");
+    // A draw's state kept for submit, its counter and readback, and the query
+    // part's dispatch with its scene resolved through the bindings it will
+    // have: the graphics ones on the extended signature, as a compute
+    // dispatch sees them.
+    auto prepare = [&](const std::shared_ptr<Dxr11DrawPend>& d, Dxr11DrawPso* stage,
+                       Dxr11PendingDispatch* pd) -> const char* {
+        d->gfx = m_gfx;
+        d->gfx.Retain();
+        d->heaps = m_bindings.heaps;
+        for (auto* h : d->heaps) if (h) h->AddRef();
+        d->dp = stage;
+        d->carrier = m_gfx.pso;
+        d->counter = stage->Counter(dev, this);
+        Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+        {
+            D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = 256; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    nullptr, IID_PPV_ARGS(&readback))))
+                readback.Reset();
         }
-        m_real->BeginQuery(pend->stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
-    }
-    // =11 ignores the count buffer here too, or the pool would have no room
-    // for the commands it held back, and their nodes would draw nothing.
-    const bool noCount = SplitPoison() == 11;
-    if (pend->indirect)
-        m_real->ExecuteIndirect(pend->sig.Get(), pend->maxCount, pend->argBuf.Get(), pend->argOffset,
-                                noCount ? nullptr : pend->countBuf.Get(), noCount ? 0 : pend->countOffset);
-    else
-        IssueDraw(m_real, *pend, pend->counter.Get());
-    if (dp->vertex) {
-        m_real->EndQuery(pend->stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
-        m_real->ResolveQueryData(pend->stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, readback.Get(), 64);
-    }
-    SplitUavBarrier(m_real);
-    if (pend->countBuf) {
-        std::string why;
-        if (!dp->RecordCommandCount(m_real, dev, pend->maxCount, pend->countBuf.Get(), pend->countOffset,
-                                    pend->counter->GetGPUVirtualAddress() + 32, &why)) {
-            m_gfx.Replay(m_real);
-            RestoreComputeAfterCapture();
-            return RefuseDraw(why.c_str());
+        if (!d->counter || !readback) return "its counter could not be created";
+        Dxr11Bindings qb;
+        qb.rootSig = stage->rs;
+        qb.heaps = m_bindings.heaps;
+        for (UINT i = 0; i < Dxr11Bindings::kMaxRootParams && i < Dxr11GfxState::kMaxRootParams; ++i)
+            qb.roots[i] = m_gfx.roots[i];
+        pd->rq = stage->q;
+        pd->rqRef = stage->qCarrier;
+        {
+            const Dxr11Bindings app = m_bindings;
+            m_bindings = qb;
+            pd->rqExact = RayQueryScenes(stage->q, &pd->rqScenes);
+            if (pd->rqExact) ScenesSel(stage->q->Scenes(), m_bindings, &pd->rqSel);
+            m_bindings = app;
         }
-        SplitUavBarrier(m_real);
-    }
-    SplitTransition(m_real, pend->counter.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE);
-    m_real->CopyBufferRegion(readback.Get(), 0, pend->counter.Get(), 0, 36);
-    SplitTransition(m_real, pend->counter.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        for (auto sc : pd->rqScenes) {
+            pd->rqBuilds.push_back(astrack::LatestBuild(sc));
+            if (!pd->rqBuilds.back()) return "its scene was never seen being built";
+        }
+        pd->rqDirect = true;
+        pd->rqDraw = d;
+        pd->readback = readback;
+        d->readback = readback;
+        pd->bindings = qb;
+        pd->bindings.Retain();
+        return nullptr;
+    };
+    Dxr11PendingDispatch pd, pdPixel;
+    if (const char* w = prepare(pend, dp->vsStage ? dp->vsStage : dp, &pd)) return RefuseDraw(w);
+    if (pixel)
+        if (const char* w = prepare(pixel, dp, &pdPixel)) return RefuseDraw(w);
+
+    std::string why;
+    const bool ok = RecordPass0(m_real, dev, *pend, pd.readback.Get(), &why);
     // The application's state back, for whatever it records after the draw.
     m_gfx.Replay(m_real);
     if (pend->countBuf) RestoreComputeAfterCapture();
+    if (!ok) return RefuseDraw(why.c_str());
     m_openPendings.push_back(pd);
+    if (pixel) m_openPendings.push_back(pdPixel);
 }
 
 // At submit (0.91.0): the pool sized from pass 0's count and set up (the
@@ -746,13 +784,48 @@ static bool DrawBefore(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, Dxr11D
     // The draw at dword 6 (byte 24) 0: a direct draw is command 0.
     const UINT hdr[7] = { 1, cap, heads - 1, 0, 0, 0, 0 };
     SplitHeader(cl, scratch, 7, hdr);
+    d.heads = heads;
     if (!d.heaps.empty()) cl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
     d.gfx.Replay(cl);
-    BindDrawPass(cl, d.gfx, dp, scratch, dp->pass1);
+    BindDrawPass(cl, d.gfx, dp, scratch, dp->pass1, d.vsPool.Get());
     if (SplitPoison() != 7) IssueDraw(cl, d, scratch);   // =7, for the suite: no pass 1
     SplitUavBarrier(cl);
+    if (d.vsPool) gpuhold::Use(d.vsPool.Get(), owner);
     *out = scratch;
     return true;
+}
+
+// The vertex stage of a RayQuery vertex shader beside a RayQuery pixel
+// shader done (0.101.0): the pixel stage's pass 0, over the vertex stage's
+// node pool, in place of a pass 2. Its count is read once this list has run.
+static void DrawThen(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Resource* scratch,
+                     const void* owner) {
+    Dxr11DrawPend& p = *d.then;
+    gpuhold::Use(scratch, owner);
+    Microsoft::WRL::ComPtr<ID3D12Device> dev;
+    cl->GetDevice(IID_PPV_ARGS(&dev));
+    // DXR_TIER11_SPLITPOISON=18, for the suite: the vertex stage's lists
+    // emptied after its query, so the pixel stage finds none of its nodes.
+    if (SplitPoison() == 18 && dev && d.heads) {
+        if (ID3D12Resource* ones = d.dp->Fill(dev.Get(), 4ull * d.heads, true)) {
+            SplitTransition(cl, scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            cl->CopyBufferRegion(scratch, 32, ones, 0, 4ull * d.heads);
+            SplitTransition(cl, scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+    }
+    if (!p.heaps.empty()) cl->SetDescriptorHeaps((UINT)p.heaps.size(), p.heaps.data());
+    p.gfx.Replay(cl);
+    p.vsPool = scratch;
+    // An indirect draw: the commands the vertex stage ran, one by one, its
+    // part B finding its node by the command.
+    p.commands = d.commands;
+    std::string why;
+    if (!dev || !p.readback || !RecordPass0(cl, dev.Get(), p, p.readback.Get(), &why, true)) {
+        p.vsPool.Reset();
+        RefuseDraw(why.empty() ? "its pixel stage's pass 0 could not be recorded" : why.c_str());
+        return;
+    }
+    gpuhold::Use(p.counter.Get(), owner);
 }
 
 // After the query: pass 2, the draw as recorded with part B.
@@ -762,10 +835,12 @@ static void DrawAfter(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Re
                       const void* owner) {
     SplitUavBarrier(cl);
     d.gfx.Replay(cl);
-    BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->loops ? d.dp->passB : d.dp->pass2);
+    if (!d.dp->loops && d.then) return DrawThen(cl, d, scratch, owner);
+    BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->loops ? d.dp->passB : d.dp->pass2, d.vsPool.Get());
     IssueDraw(cl, d, scratch);
     SplitUavBarrier(cl);
     gpuhold::Use(scratch, owner);
+    if (d.vsPool) gpuhold::Use(d.vsPool.Get(), owner);
     if (!d.dp->loops) dstats::Add(dstats::kDrawSplit);
 }
 
@@ -778,22 +853,25 @@ static void DrawRound(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Re
     SplitHeaderAt(cl, scratch, 4, 3, v);
     if (!d.heaps.empty()) cl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
     d.gfx.Replay(cl);
-    BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->pass1);
+    BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->pass1, d.vsPool.Get());
     IssueDraw(cl, d, scratch);
     SplitUavBarrier(cl);
     gpuhold::Use(scratch, owner);
+    if (d.vsPool) gpuhold::Use(d.vsPool.Get(), owner);
 }
 
 // The last pass of a query in a loop (0.95.0): part F, the draw as the
 // application made it, each invocation writing what B left in its node.
 static void DrawFinal(ID3D12GraphicsCommandList4* cl, Dxr11DrawPend& d, ID3D12Resource* scratch,
                       const void* owner) {
+    if (d.then) return DrawThen(cl, d, scratch, owner);   // a vertex stage (0.101.0)
     if (!d.heaps.empty()) cl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
     d.gfx.Replay(cl);
-    BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->pass2);
+    BindDrawPass(cl, d.gfx, d.dp, scratch, d.dp->pass2, d.vsPool.Get());
     IssueDraw(cl, d, scratch);
     SplitUavBarrier(cl);
     gpuhold::Use(scratch, owner);
+    if (d.vsPool) gpuhold::Use(d.vsPool.Get(), owner);
     dstats::Add(dstats::kDrawSplit);
 }
 
@@ -2185,6 +2263,18 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                 groupcount::Capture cap; cap.readback = pend.readback;
                 if (pend.rqDirect) std::memcpy(groups, pend.rqGroups, sizeof(groups));
                 if (pend.rqDraw) {
+                    // A vertex stage (0.101.0): its pixel stage runs only if
+                    // this one hands off to it, below.
+                    if (pend.rqDraw->then) pend.rqDraw->then->vsPool.Reset();
+                    // A pixel stage after a vertex stage (0.101.0): its pass 0
+                    // ran on the vertex stage's last list, submitted just now.
+                    if (pend.rqDraw->afterVs) {
+                        if (!pend.rqDraw->vsPool) continue;
+                        if (m_fence->GetCompletedValue() < m_fenceValue) {
+                            m_fence->SetEventOnCompletion(m_fenceValue, evt);
+                            WaitForSingleObject(evt, INFINITE);
+                        }
+                    }
                     // A draw of a RayQuery pixel shader (0.91.0): pass 0's count
                     // of its invocations, so a node each, 64 a group of the query.
                     void* mp = nullptr;

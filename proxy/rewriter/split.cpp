@@ -1570,6 +1570,56 @@ bool TessGs(const std::string& ds, const std::string& ps, int rowTess, int rowKe
     return true;
 }
 
+// split.py's scratch_reg (0.101.0): a part's node pool at u`reg`.
+bool ScratchRegister(const std::string& text, int reg, std::string* out, std::string* why) {
+    std::vector<std::string> lines;
+    for (size_t at = 0;;) {
+        const size_t nl = text.find('\n', at);
+        lines.push_back(text.substr(at, nl == std::string::npos ? std::string::npos : nl - at));
+        if (nl == std::string::npos) break;
+        at = nl + 1;
+    }
+    const std::string sp = std::to_string(kSpace), r = std::to_string(reg);
+    const std::string bindOld = "%dx.types.ResBind { i32 0, i32 0, i32 " + sp + ", i8 1 }, i32 0, i1 false)";
+    const std::string bindNew = "%dx.types.ResBind { i32 " + r + ", i32 " + r + ", i32 " + sp + ", i8 1 }, i32 " + r +
+                                ", i1 false)";
+    const std::string recOld = std::string(kRab) + "* undef, !\"\", i32 " + sp + ", i32 0, i32 1, i32 11, ";
+    const std::string recNew = std::string(kRab) + "* undef, !\"\", i32 " + sp + ", i32 " + r + ", i32 1, i32 11, ";
+    static const std::regex kH(R"RX(^(  %sp\.h = call \S+ @dx\.op\.createHandle\(i32 57, i8 1, i32 \d+), i32 0, i1 false\)(.*)$)RX");
+    int handles = 0, records = 0;
+    for (auto& l : lines) {
+        size_t k = 0;
+        if (StartsWith(l, "  %sp.hb = call ") && (k = l.find(bindOld)) != std::string::npos) {
+            l.replace(k, bindOld.size(), bindNew);
+            ++handles;
+        } else if (StartsWith(l, "  %sp.h = call ") &&
+                   l.find("@dx.op.createHandle(i32 57, i8 1, i32 ") != std::string::npos) {
+            std::smatch m;
+            if (!std::regex_match(l, m, kH)) {
+                *why = "the scratch buffer's handle has a shape the register move does not know";
+                return false;
+            }
+            l = m[1].str() + ", i32 " + r + ", i1 false)" + m[2].str();
+            ++handles;
+        } else if (StartsWith(l, "!") && (k = l.find(recOld)) != std::string::npos) {
+            l.replace(k, recOld.size(), recNew);
+            ++records;
+        }
+    }
+    if (handles != 1 || records != 1) {
+        *why = "the scratch buffer was not found once (" + std::to_string(handles) + " handles, " +
+               std::to_string(records) + " records) to move it to u" + r;
+        return false;
+    }
+    std::string o;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i) o += '\n';
+        o += lines[i];
+    }
+    *out = o;
+    return true;
+}
+
 // split.py's instance_vs: the vertex shader before a split pixel shader,
 // writing its SV_InstanceID to DXR_TIER11_INSTANCE at `row`.
 bool InstanceVs(const std::string& text, int row, std::string* out, std::string* why) {
@@ -1651,6 +1701,43 @@ bool InstanceVs(const std::string& text, int row, std::string* out, std::string*
     *out = ResolveAttrs(RStripNl(Join(lines)) + "\n" + Join(add) + "\n", &err);
     if (!err.empty()) { *why = err; return false; }
     return true;
+}
+
+// split.py's _hoist_inputs (0.101.0): a draw stage's loads of its inputs at
+// constant places moved to the start of its function, out of the query region.
+const std::regex& ConstInput() {
+    static const std::regex r(R"RX(@dx\.op\.loadInput\.\w+\(i32 4, i32 \d+, i32 \d+, i8 \d+, i32 undef\))RX");
+    return r;
+}
+std::string HoistInputs(const std::string& text, const std::set<std::string>& names) {
+    std::vector<std::string> lines;
+    for (size_t at = 0;;) {
+        const size_t nl = text.find('\n', at);
+        lines.push_back(text.substr(at, nl == std::string::npos ? std::string::npos : nl - at));
+        if (nl == std::string::npos) break;
+        at = nl + 1;
+    }
+    static const std::regex kCall(R"RX(^  (%[\w.]+) = call )RX");
+    std::vector<std::string> moved, rest;
+    for (const auto& l : lines) {
+        std::smatch m;
+        if (std::regex_search(l, m, kCall) && names.count(m[1].str()) && std::regex_search(l, ConstInput()))
+            moved.push_back(l);
+        else
+            rest.push_back(l);
+    }
+    size_t fi = 0;
+    while (fi < rest.size() && !StartsWith(rest[fi], "define void @")) ++fi;
+    if (fi == rest.size() || moved.size() != names.size()) return text;
+    size_t at = fi + 1;
+    if (at < rest.size() && !rest[at].empty() && rest[at].back() == ':') ++at;
+    rest.insert(rest.begin() + at, moved.begin(), moved.end());
+    std::string o;
+    for (size_t i = 0; i < rest.size(); ++i) {
+        if (i) o += '\n';
+        o += rest[i];
+    }
+    return o;
 }
 
 SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRows, bool gsMode, bool tess) {
@@ -1821,6 +1908,20 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             where[&i] = p;
             if (!i.result.empty()) { defs[i.result] = &i; home[i.result] = b.label; }
         }
+    // A draw stage's inputs loaded at constant places inside the query region
+    // (0.101.0): moved to the start of the function, and split again.
+    {
+        std::set<std::string> hoist;
+        for (const auto& b : fn.blocks)
+            for (const auto& i : b.instrs)
+                if (draw && where[&i] == 'Q' && i.DxOp() == 4 && !i.result.empty() &&
+                    std::regex_search(i.body, ConstInput()))
+                    hoist.insert(i.result);
+        if (!hoist.empty()) {
+            const std::string t2 = HoistInputs(text0, hoist);
+            if (t2 != text0) return SplitAtQueryImpl(t2, tightened, vsRows, gsMode, tess);
+        }
+    }
     static const std::regex kWave(R"(dx\.op\.(wave|quad))");
     for (const auto& b : fn.blocks)
         for (const auto& i : b.instrs) {

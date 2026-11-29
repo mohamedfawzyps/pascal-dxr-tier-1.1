@@ -143,6 +143,16 @@ struct Dxr11DrawPend {
     // A vertex shader's draw (plan step 6 c): pass 0's pipeline statistics,
     // resolved into the readback at byte 64.
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> stats;
+    // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): the
+    // vertex stage's draw has `then`, the pixel stage's, whose pass 0 it draws
+    // at submit once its query has run, in place of a pass 2 of its own. The
+    // pixel stage's has `afterVs`, `vsPool` (the vertex stage's node pool,
+    // bound in every pass of it, set when that pass 0 is recorded) and
+    // `readback` (its pass 0's).
+    std::shared_ptr<Dxr11DrawPend> then;
+    bool afterVs = false;
+    UINT heads = 0;   // its pool's list heads, as set up at submit
+    Microsoft::WRL::ComPtr<ID3D12Resource> vsPool, readback;
     ~Dxr11DrawPend() {
         gfx.ReleaseAll();
         for (auto* h : heaps) if (h) h->Release();
