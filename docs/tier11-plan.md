@@ -391,6 +391,17 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   vertex shader; the pixel stage's pass 0 drawn by the vertex stage's last
   list at submit, an indirect draw's commands one by one. Next: a vertex
   shader with stream output, then mesh and amplification.
+- c. Stream output DONE 0.102.0, a RayQuery vertex shader's and a RayQuery
+  pixel shader's draw: written by the last pass, the others with the
+  targets unbound; a draw with no pixel invocation runs. Behind tessellation
+  the pass-through geometry shader emits in the order the device hands it
+  (the 1070 rotates triangles by one, measured per device), which also fixes
+  flat attributes there (wrong since 0.99.0). Refused by name: an
+  application geometry shader rasterizing a stream other than 0, with stream
+  output. Next, found doing it and not yet measured: a query begun before a
+  split draw and ended after it, and an application geometry shader writing
+  UAVs behind a RayQuery pixel shader (run once a pass); then mesh and
+  amplification.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

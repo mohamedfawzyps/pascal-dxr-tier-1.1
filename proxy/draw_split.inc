@@ -4,6 +4,7 @@
 
 #include "draw_count_cs.h"
 #include "pso_stream.h"
+#include "tess_order.h"
 #include <functional>
 
 const GUID IID_Dxr11DrawPso =
@@ -220,7 +221,9 @@ bool Dxr11DrawPso::RecordCommandCount(ID3D12GraphicsCommandList4* cl, ID3D12Devi
 // state; 2: the application's own pipeline without its pixel shader (the
 // carrier: its root signature and vertex shader as they were); 4 (a vertex
 // shader, plan step 6 c): kind 0 with the vertex shader alone, drawing points,
-// no stream output.
+// no stream output. Stream output (0.102.0) is declared as the application
+// declared it in every kind but 4, and written only by the last pass: the
+// others run with its targets unbound (BindDrawPass).
 struct DrawStages {
     D3D12_SHADER_BYTECODE vs{}, hs{}, ds{}, gs{}, ps{};
 };
@@ -231,6 +234,7 @@ struct DrawIn {
     D3D12_SHADER_BYTECODE hs{}, ds{};  // tessellation (0.99.0)
     bool otherStage = false;          // mesh or amplification
     UINT soEntries = 0;
+    UINT soRasterized = 0;   // 0.102.0
     UINT nodeMask = 0;
 };
 using DrawMake = std::function<HRESULT(int kind, ID3D12RootSignature* rs, const DrawStages& st,
@@ -261,9 +265,9 @@ static ID3D12PipelineState* TryCreateVertexDraw(ID3D12Device5* dev, const DrawIn
         return nullptr;
     };
     if (in.otherStage) return fail("in a mesh pipeline");
-    // Pass 2 alone would write it (the passes before it have none): designed,
-    // and refused until a test shows it.
-    if (in.soEntries) return fail("with stream output (the next part of plan step 6)");
+    // Stream output (0.102.0): pass 2 writes it, the passes before it declare
+    // none (kind 4); beside a RayQuery pixel shader, the pixel stage's last
+    // pass.
     // Beside a RayQuery pixel shader (0.101.0): this is the vertex stage, its
     // node pool at u1, and the pixel shader is split over its part B (or F).
     const bool both =
@@ -297,6 +301,7 @@ static ID3D12PipelineState* TryCreateVertexDraw(ID3D12Device5* dev, const DrawIn
     self->K = s.K;
     self->key = s.nodeKey;
     self->vertex = true;
+    self->so = in.soEntries != 0;
     D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
     cd.pRootSignature = self->rs;
     cd.CS.pShaderBytecode = qb.data();
@@ -381,7 +386,13 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     if (!dev || !in.ps.pShaderBytecode) return fail("no pixel shader");
     if (in.otherStage)
         return fail("in a mesh pipeline (the next part of plan step 6)");
-    if (in.soEntries) return fail("with stream output, which would be written three times");
+    // Stream output (0.102.0): declared in every pass, written by the last
+    // alone. A geometry shader's stream other than 0 rasterized would need the
+    // key written on that stream, and GsKey writes it on stream 0.
+    if (in.soEntries && in.gs.pShaderBytecode && in.soRasterized != 0 &&
+        in.soRasterized != D3D12_SO_NO_RASTERIZED_STREAM)
+        return fail("behind a geometry shader whose rasterized stream is not stream 0 (the key is written on "
+                    "stream 0)");
     std::string text, folded, err;
     if (!dxch::Disassemble(in.ps.pShaderBytecode, (size_t)in.ps.BytecodeLength, &text, &err))
         return fail("it could not be disassembled: " + err);
@@ -452,7 +463,31 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     if (tess && !rq::HsInst(hsText, vsRow, hsRow, &hsOut, &err)) return fail(err);
     if (tess && !rq::DsTess(dsText, hsRow, dsRow, &dsOut, &err)) return fail(err);
     if (gsMode && !rq::GsKey(gsText, tess ? dsRow : vsRow, s.instRow, &gsOut, &err, tess)) return fail(err);
-    if (tess && !gsMode && !rq::TessGs(dsOut, folded, dsRow, s.instRow, nv, &gsOut, &err)) return fail(err);
+    // The pass-through's emit order (0.102.0): the 1070 hands a geometry
+    // shader every tessellated triangle rotated by one against the order the
+    // pipeline draws and streams out without one, so the order is measured
+    // on the device (tess_order.h). DXR_TIER11_SPLITPOISON=21, for the suite:
+    // emitted in input order, as 0.99.0 to 0.101.0 did.
+    int rot = 0;
+    if (tess && !gsMode && nv > 1) {
+        const char* rwhy = nullptr;
+        rot = tessorder::Rotation(dev, rq::HsDomain(hsText), rq::HsOutputPrimitive(hsText), &rwhy);
+        if (rot < 0)
+            return fail(std::string("behind tessellation, the order its geometry shader would get primitives in "
+                                    "could not be measured: ") + (rwhy ? rwhy : "?"));
+        char pv[8] = {};
+        if (GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) && std::atoi(pv) == 21) rot = 0;
+    }
+    // With stream output (0.102.0) it may name any output of the domain
+    // shader, so the pass-through carries all of them. =22, for the suite:
+    // only what the pixel shader reads.
+    bool allOut = in.soEntries != 0;
+    {
+        char pv[8] = {};
+        if (GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) && std::atoi(pv) == 22) allOut = false;
+    }
+    if (tess && !gsMode && !rq::TessGs(dsOut, folded, dsRow, s.instRow, nv, &gsOut, &err, rot, allOut))
+        return fail(err);
     std::vector<uint8_t> a, b, qb, vs, fpart, gsb, hsb, dsb;
     if ((gsMode || tess) && !AssembleParts(gsOut, &gsb, &err))
         return fail("the geometry shader writing the key does not assemble: " + err);
@@ -483,6 +518,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     }
     self->K = s.K;
     self->key = s.nodeKey;
+    self->so = in.soEntries != 0;
 
     // Q: an ordinary RayQuery compute shader, lowered as any.
     D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
@@ -562,6 +598,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     in.hs = desc->HS;
     in.ds = desc->DS;
     in.soEntries = desc->StreamOutput.NumEntries;
+    in.soRasterized = desc->StreamOutput.RasterizedStream;
     in.nodeMask = desc->NodeMask;
     return Dxr11DrawMaker::TryCreateDraw(dev, in, [&](int kind, ID3D12RootSignature* rs, const DrawStages& s,
                                       ID3D12PipelineState** out) {
@@ -616,6 +653,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateStream(ID3D12Device5* dev, const D3D
     in.ds = p.Shader("domain");
     in.otherStage = p.Shader("mesh").pShaderBytecode || p.Shader("amplification").pShaderBytecode;
     in.soEntries = p.soEntries;
+    in.soRasterized = p.soRasterized;
     in.nodeMask = p.nodeMask;
     return Dxr11DrawMaker::TryCreateDraw(dev, in, [&](int kind, ID3D12RootSignature* rs, const DrawStages& sh,
                                       ID3D12PipelineState** out) -> HRESULT {

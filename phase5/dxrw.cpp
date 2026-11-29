@@ -232,12 +232,14 @@ int main(int argc, char** argv) {
     }
     if (argc >= 8 && std::string(argv[1]) == "tessgs") {
         // The pass-through geometry shader the shim adds behind tessellation
-        // (0.99.0): <ds.ll> <ps.ll> <out.ll> <rowTess> <rowKey> <tri|line|point>.
+        // (0.99.0): <ds.ll> <ps.ll> <out.ll> <rowTess> <rowKey> <tri|line|point>
+        // [rot] [all] (0.102.0).
         std::string rd, rp;
         if (!ReadAll(argv[2], rd) || !ReadAll(argv[3], rp)) { std::printf("cannot read the stages\n"); return 1; }
         std::string out, why;
         if (!rq::TessGs(llm::Normalize(rd), llm::Normalize(rp), std::atoi(argv[5]), std::atoi(argv[6]),
-                        std::string(argv[7]) == "line" ? 2 : std::string(argv[7]) == "point" ? 1 : 3, &out, &why)) {
+                        std::string(argv[7]) == "line" ? 2 : std::string(argv[7]) == "point" ? 1 : 3, &out, &why,
+                        argc > 8 ? std::atoi(argv[8]) : 0, argc > 9 && std::string(argv[9]) == "all")) {
             std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
             return 2;
         }

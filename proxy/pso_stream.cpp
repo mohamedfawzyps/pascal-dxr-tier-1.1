@@ -164,6 +164,7 @@ Parsed Walk(const D3D12_PIPELINE_STATE_STREAM_DESC* d) {
                 D3D12_STREAM_OUTPUT_DESC so{};
                 std::memcpy(&so, body, sizeof(so));
                 out.soEntries = so.NumEntries;
+                out.soRasterized = so.RasterizedStream;
                 break;
             }
             default:

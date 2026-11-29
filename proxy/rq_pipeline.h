@@ -394,6 +394,9 @@ public:
     // application's pipeline with B as its vertex shader. Pass 0's count is
     // the draw's IAVertices, from a pipeline statistics query.
     bool vertex = false;
+    // Stream output declared (0.102.0): pass 2 runs even when pass 0 counted
+    // no invocation, since its earlier stages write it whatever is rasterized.
+    bool so = false;
     // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): this
     // object is the pixel stage, its vertex shader the vertex stage's part B
     // (or F), and `vsStage` the vertex stage (passes 0 and 1, Q, B's rounds;

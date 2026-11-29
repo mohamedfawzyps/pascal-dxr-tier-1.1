@@ -1066,6 +1066,37 @@ def main():
         if good:
             for prim in ('tri', 'line', 'point'):
                 ok.append(stage_checks('pass-through gs (%s)' % prim, 'tessgs', [dso, psg], ['2', '2', prim])[0])
+            # 0.102.0: emitted in the device's order (the 1070 hands a geometry
+            # shader each tessellated triangle rotated by one; the proxy
+            # measures it), and with stream output every output of the domain
+            # shader carried. Each must change what is emitted.
+            outs = {}
+            for rot in ('0', '1', '2'):
+                r = stage_checks('pass-through gs (tri, rot %s)' % rot, 'tessgs', [dso, psg], ['2', '2', 'tri', rot])
+                ok.append(r[0] if isinstance(r, tuple) else False)
+                if isinstance(r, tuple):
+                    outs[rot] = io.open(r[1], encoding='utf-8').read()
+            moved = len(outs) == 3 and outs['0'] != outs['1'] and outs['1'] != outs['2'] and outs['0'] != outs['2']
+            print('  %s %-34s %s' % ('ok      ' if moved else 'FAILED  ', 'pass-through gs, rotation',
+                                     'each rotation emits its own order' if moved else 'rotations not told apart'))
+            ok.append(moved)
+            dxp = os.path.join('phase6', 'cases', 'tess', 'ds_extra.ll')
+            r = stage_checks('domain shader (ds_extra)', 'dstess', [dxp], ['2', '3']) if os.path.isfile(dxp) else False
+            if isinstance(r, tuple) and r[0]:
+                both = []
+                for extra in ([], ['all']):
+                    q = stage_checks('pass-through gs (ds_extra%s)' % (', all' if extra else ''), 'tessgs',
+                                     [r[1], psg], ['3', '2', 'tri', '1'] + extra)
+                    ok.append(q[0] if isinstance(q, tuple) else False)
+                    both.append(io.open(q[1], encoding='utf-8').read() if isinstance(q, tuple) else '')
+                # NORMAL0 is in the inputs either way (every domain shader output).
+                carried = both[1].count('NORMAL') > both[0].count('NORMAL') > 0
+                print('  %s %-34s %s' % ('ok      ' if carried else 'FAILED  ', 'pass-through gs, all outputs',
+                                         'NORMAL0 carried only with all' if carried else 'NORMAL0 not as expected'))
+                ok.append(carried)
+            else:
+                print('  FAILED   %-34s input missing or not rewritten (build_phase5.bat)' % 'ds_extra')
+                ok.append(False)
         ok.append(stage_checks('gs key, tess (gs_dup)', 'gskey', [gsp], ['2', '2', 'tess'])[0])
         for f in ('ps_gs', 'ps_base', 'ps_deriv', 'ps_loop'):
             path = os.path.join('phase6', 'cases', f + '.ll')

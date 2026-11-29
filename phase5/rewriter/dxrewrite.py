@@ -146,14 +146,14 @@ def cmd_tessstage(kind, src, dst, row_in, row_out):
     return 0
 
 
-def cmd_tessgs(ds, ps, dst, row_tess, row_key, prim):
+def cmd_tessgs(ds, ps, dst, row_tess, row_key, prim, rot=0, all_outputs=False):
     """The pass-through geometry shader the shim adds behind tessellation
     (0.99.0): see split.tess_gs."""
     import split
     dtext = normalize(io.open(ds, encoding='utf-8').read())
     ptext = normalize(io.open(ps, encoding='utf-8').read())
     try:
-        out = split.tess_gs(dtext, ptext, row_tess, row_key, prim)
+        out = split.tess_gs(dtext, ptext, row_tess, row_key, prim, rot, all_outputs)
     except rayquery.Unsupported as e:
         sys.stderr.write('REFUSED: %s\n' % e)
         return 2
@@ -262,7 +262,9 @@ def main(argv):
     if len(argv) >= 6 and argv[1] in ('hsinst', 'dstess'):
         return cmd_tessstage(argv[1], argv[2], argv[3], int(argv[4]), int(argv[5]))
     if len(argv) >= 8 and argv[1] == 'tessgs':
-        return cmd_tessgs(argv[2], argv[3], argv[4], int(argv[5]), int(argv[6]), argv[7])
+        # 0.102.0: [rot] [all]
+        return cmd_tessgs(argv[2], argv[3], argv[4], int(argv[5]), int(argv[6]), argv[7],
+                          int(argv[8]) if len(argv) > 8 else 0, len(argv) > 9 and argv[9] == 'all')
     if len(argv) >= 5 and argv[1] == 'instvs':
         return cmd_instvs(argv[2], argv[3], int(argv[4]))
     if len(argv) >= 6 and argv[1] == 'pointraygen':

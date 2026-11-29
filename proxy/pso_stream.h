@@ -49,6 +49,7 @@ struct Parsed {
     // pipeline whatever else it holds, and must never be substituted.
     bool hasGraphicsStage = false;
     UINT soEntries = 0;   // stream output (0.97.0)
+    UINT soRasterized = 0;   // its RasterizedStream (0.102.0)
 
     // The shader of a kind ("vertex", "pixel", ...), or an empty one.
     D3D12_SHADER_BYTECODE Shader(const char* kind) const {

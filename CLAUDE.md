@@ -165,6 +165,19 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.102.0: PLAN STEP 6 c, STREAM OUTPUT FROM A SPLIT DRAW, AND A FLAT
+ATTRIBUTE BEHIND TESSELLATION WAS WRONG ON EVERY PIXEL SINCE 0.99.0.**
+Written by the last pass alone, the earlier ones with the targets unbound
+(measured: writes nothing, WARP and the 1070); the targets tracked and
+replayed; a draw with no pixel invocation now runs (it was skipped, and its
+stream output lost). **The 1070 hands a geometry shader each tessellated
+triangle rotated by one** (WARP: not), so the shim's pass-through moved the
+leading vertex: measured on the device now (`tess_order.cpp`), emitted in
+its order. Behind tessellation the oracle is the 1070's own query-free run,
+stream output included. NEXT: queries around a split draw and an
+application geometry shader's UAV writes there (suspected wrong, not yet
+measured), then mesh and amplification.
+
 **0.101.0: PLAN STEP 6 c, A RAYQUERY VERTEX SHADER BESIDE A RAYQUERY PIXEL
 SHADER.** Two stages on one root signature: the vertex stage's split (its
 pool moved to u1), then the pixel split of the draw with the vertex

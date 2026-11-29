@@ -111,6 +111,7 @@ void Dxr11GfxState::Replay(ID3D12GraphicsCommandList4* cl) const {
     if (hasIB) cl->IASetIndexBuffer(&ib);
     for (UINT i = 0; i < kMaxVBs; ++i)
         if (vbMask & (1ul << i)) cl->IASetVertexBuffers(i, 1, &vbs[i]);
+    if (hasSO) cl->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, so);
     if (hasDepthBounds || hasViewInstanceMask) {
         ID3D12GraphicsCommandList1* cl1 = nullptr;
         if (SUCCEEDED(cl->QueryInterface(__uuidof(ID3D12GraphicsCommandList1), (void**)&cl1)) && cl1) {
@@ -541,6 +542,18 @@ void BindDrawPass(ID3D12GraphicsCommandList4* cl, const Dxr11GfxState& g, Dxr11D
     // the vertex shader's part B reads.
     if (dp->vsStage && vsPool) cl->SetGraphicsRootUnorderedAccessView(dp->vsParam, vsPool->GetGPUVirtualAddress());
     cl->SetPipelineState(pso);
+    // Stream output (0.102.0): written by the last pass alone, the draw as the
+    // application made it; every pass before it runs with the targets unbound,
+    // which writes nothing (measured on WARP and the 1070, both ways of
+    // unbinding). DXR_TIER11_SPLITPOISON=19, for the suite: every pass writes
+    // them; =20: the last pass does not.
+    if (g.hasSO) {
+        const bool last = pso == dp->pass2;
+        const int poison = SplitPoison();
+        const bool write = poison == 19 || (last && poison != 20);
+        static const D3D12_STREAM_OUTPUT_BUFFER_VIEW none[D3D12_SO_BUFFER_SLOT_COUNT] = {};
+        cl->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, write ? g.so : none);
+    }
     // A vertex shader's passes before the query (plan step 6 c): the same
     // vertices as a point list, every one of them run.
     if (dp->vertex && (pso == dp->pass1 || pso == dp->passB))
@@ -1102,7 +1115,13 @@ void STDMETHODCALLTYPE Dxr11CommandList::IASetVertexBuffers(UINT s, UINT n, cons
     }
     FWD(IASetVertexBuffers(s, n, v));
 }
-void STDMETHODCALLTYPE Dxr11CommandList::SOSetTargets(UINT s, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW* v) { FWD(SOSetTargets(s, n, v)); }
+void STDMETHODCALLTYPE Dxr11CommandList::SOSetTargets(UINT s, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW* v) {
+    // Kept for a split (0.102.0); a null array unbinds the slots.
+    m_gfx.hasSO = true;
+    for (UINT i = 0; i < n && s + i < D3D12_SO_BUFFER_SLOT_COUNT; ++i)
+        m_gfx.so[s + i] = v ? v[i] : D3D12_STREAM_OUTPUT_BUFFER_VIEW{};
+    FWD(SOSetTargets(s, n, v));
+}
 void STDMETHODCALLTYPE Dxr11CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rt, BOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
     m_gfx.hasRTs = true;
     m_gfx.rtsSingleHandle = single;
@@ -2301,7 +2320,14 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                         D3D12_RANGE nw{ 0, 0 };
                         pend.readback->Unmap(0, &nw);
                     }
-                    if (!drawCount) continue;   // no invocation: pass 2 would draw nothing either
+                    // No invocation: pass 2 would draw nothing either, unless
+                    // it writes stream output (0.102.0), which its stages before
+                    // the rasterizer write whatever reaches a pixel. Then a pool
+                    // of one node, the passes run, and none finds one.
+                    if (!drawCount) {
+                        if (!pend.rqDraw->dp->so || !pend.rqDraw->gfx.hasSO) continue;
+                        drawCount = 1;
+                    }
                     groups[0] = (drawCount + 63) / 64; groups[1] = 1; groups[2] = 1;
                 }
                 if ((!pend.rqDirect && !groupcount::Read(cap, groups)) ||

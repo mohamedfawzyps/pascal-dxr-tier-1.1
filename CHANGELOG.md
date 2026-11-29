@@ -24,6 +24,80 @@ not.
 
 ---
 
+## 0.102.0
+
+**Plan step 6 c: a RayQuery vertex shader with STREAM OUTPUT is drawn, and
+so is a RayQuery pixel shader's draw with it.** Both were refused by name
+until now. On the way, a flat attribute behind tessellation was found drawn
+wrongly on every pixel since 0.99.0, silently. That is fixed too.
+
+- **Only the last pass writes stream output**: the draw as the application
+  made it (pass 2, or part F in a loop). Every earlier pass runs with the
+  targets unbound.
+  - Measured first (`pstest --soprobe`): a draw with its targets unbound
+    writes nothing. This holds on WARP and the 1070, for both ways of
+    unbinding (views of address 0, or a null array), and the debug layer is
+    silent.
+  - A vertex stage's passes before the query declare no stream output.
+  - A pixel split's passes declare it as the application did.
+- **The application's targets are now tracked** (`SOSetTargets` in
+  `Dxr11GfxState`) and replayed. That also closes the gap the brief named
+  for every split, compute ones included.
+- **A split draw with no pixel invocation was skipped whole, silently**
+  (`if (!drawCount) continue;`). With stream output declared, its vertex
+  stages still write. Found by the first `--sonoraster` case: 216 bytes on
+  WARP, 0 here. Such a draw now runs its passes over a one-node pool.
+- **The 1070 rotates tessellated triangles for a geometry shader.**
+  - Measured: behind triangle tessellation (tri and quad domains, either
+    winding), a geometry shader receives every triangle's vertices rotated
+    by one against the order the same pipeline without it rasterizes and
+    streams out (72 of 72).
+  - That order sets the leading vertex, so the pass-through the shim adds
+    there (0.99.0) moved every flat attribute (`tess\ps_flat`: 5315 of 5315
+    pixels against the 1070's own query-free control). It also moved the
+    stream output order.
+  - WARP does not rotate. Neither does the 1070 for isolines or without
+    tessellation.
+  - `tess_order.cpp` now measures it on the device once per domain and
+    output primitive: a patch streamed out with and without a pass-through,
+    shaders in `tess_order.hlsl` (`tools\build_tess_order.ps1`).
+  - The pass-through emits in that order (`tess_gs` / `TessGs`, `rot`,
+    byte-identical). The log says what was measured: tri cw and ccw and quad
+    by 1, isolines by 0.
+- **With stream output, the pass-through carries every domain shader
+  output**, in rows past the key (`all_outputs` / `allOutputs`), since a
+  declaration may name one the pixel shader does not read. Without it, the
+  pipeline is refused (`ds_extra`, `--soextra`).
+- **Still refused by name:** stream output behind an application's geometry
+  shader whose rasterized stream is not stream 0 (`GsKey` writes the key on
+  stream 0).
+- **Found, not yet checked** (suspected, not measured), the next part of
+  step 6:
+  - A query begun before a split draw and ended after it (occlusion,
+    pipeline statistics, stream output statistics) sees the shim's pass 0
+    in the application's list, not the draw.
+  - An application's geometry shader writing UAVs behind a RayQuery pixel
+    shader runs once a pass. A geometry shader runs once a primitive, so the
+    writes repeat. A vertex, hull or domain shader's invocation count is the
+    implementation's anyway.
+- **Tests:**
+  - `pstest --so`, `--sonoraster` and `--soextra` write `<out>.so`, which
+    `diff` compares.
+  - Behind tessellation the oracle is the 1070's own query-free run, stream
+    output included (the suite moves the control's `.so` beside the replay),
+    because WARP orders tessellated triangles otherwise.
+  - 24 new dispatch cases. Poisons:
+    - 19: every pass writes stream output.
+    - 20: no pass does.
+    - 21: the 0.99.0 emit order.
+    - 22: the domain shader's other outputs left out (refused, no image).
+    - The existing poisons diverge where they apply.
+  - New cases `tess\ps_flat`, `ps_flat_ctl`, `hs_tri_ccw`, `hs_quad`,
+    `ds_quad`, `ds_extra`.
+  - Rewriter checks 177 of 177 (each rotation emits its own order; NORMAL0
+    carried only with all outputs).
+  - Dispatch suite dispatch suite green (93 draw cases, 24 new, 268 poison checks), Escher 845 of 845 byte-identical.
+
 ## 0.101.0
 
 **Plan step 6 c: a RayQuery vertex shader BESIDE a RayQuery pixel shader is

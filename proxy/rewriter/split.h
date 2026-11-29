@@ -50,9 +50,12 @@ bool GsKey(const std::string& text, int rowIn, int rowOut, std::string* out, std
 bool HsInst(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why);
 // 1 point, 2 line, 3 and 4 triangle; 0 if it has none.
 int HsOutputPrimitive(const std::string& text);
+// A hull shader's tessellator domain (0.102.0): 1 isoline, 2 tri, 3 quad; 0
+// when not found.
+int HsDomain(const std::string& text);
 bool DsTess(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why);
 bool TessGs(const std::string& ds, const std::string& ps, int rowTess, int rowKey, int nv, std::string* out,
-            std::string* why);
+            std::string* why, int rot = 0, bool allOutputs = false);
 
 // The vertex shader before a split pixel shader (0.92.0), writing its
 // SV_InstanceID to a nointerpolation output DXR_TIER11_INSTANCE at `row`

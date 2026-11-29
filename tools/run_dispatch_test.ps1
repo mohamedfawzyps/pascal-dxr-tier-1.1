@@ -1166,6 +1166,21 @@ else {
     $noPrimVs = 'no two triangles of one instance of the grid cover a pixel'
     $ctlPs = 'phase6\cases\tess\ps_gs_ctl.hlsl'
     $replayGs = @('phase6\cases\tess\ps_gs_ctl.hlsl', 'phase6\cases\tess\ps_gs_replay.hlsl')
+    # 0.102.0: stream output (pstest --so: SV_Position and TEXCOORD0.xy,
+    # compared beside the image; --sonoraster draws nothing; --soextra adds
+    # NORMAL0). Written by the split's last pass alone: =19 lets every pass
+    # write it, =20 none. Behind tessellation the oracle is the 1070's own
+    # query-free run (its stream output too): WARP orders tessellated
+    # triangles otherwise. =21 emits the pass-through geometry shader's
+    # vertices in input order (0.99.0 to 0.101.0: the 1070 hands it each
+    # triangle rotated by one, which moved the leading vertex, so every flat
+    # attribute, and the stream output order); =22 leaves out the domain
+    # shader outputs the pixel shader does not read (the pipeline is then
+    # refused: no image).
+    $replayFlat = @('phase6\cases\tess\ps_flat_ctl.hlsl', 'phase6\cases\tess\ps_gs_replay.hlsl')
+    $tessCcw = @('--hs', 'phase6\cases\tess\hs_tri_ccw.hlsl', '--ds', 'phase6\cases\tess\ds_fold.hlsl')
+    $tessQuad = @('--hs', 'phase6\cases\tess\hs_quad.hlsl', '--ds', 'phase6\cases\tess\ds_quad.hlsl')
+    $tessExtra = @('--hs', 'phase6\cases\tess\hs_tri.hlsl', '--ds', 'phase6\cases\tess\ds_extra.hlsl')
     $psCases = @(
         @{ n = 'ps_base';        x = @(); p = @('7', '8'); m = @{}; d = 'the ray from the pixel and SV_PrimitiveID' },
         @{ n = 'ps_noprim';      x = @(); p = @('7'); m = @{ '8' = 'its ray does not depend on the primitive' };
@@ -1329,7 +1344,54 @@ else {
            m = @{}; d = 'beside a RayQuery pixel shader, tessellation between' },
         @{ n = 'vsq_plain';      v = 'phase6\cases\vsq\vsq_plain.hlsl'; f = 'phase6\cases\ps_vsq_uv.hlsl';
            x = @('--gs', 'phase6\cases\gs\gs_grid.hlsl'); p = @('15', '17', '18'); m = @{};
-           d = 'beside a RayQuery pixel shader, a geometry shader between' })
+           d = 'beside a RayQuery pixel shader, a geometry shader between' },
+        # 0.102.0: stream output (see $replayFlat above).
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; x = @('--inst', '2', '--so'); p = @('17', '20');
+           m = @{}; d = 'a RayQuery vertex shader with stream output' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; x = @('--inst', '2', '--sonoraster'); p = @('17', '20');
+           m = @{}; d = 'stream output, nothing rasterized' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; x = @('--inst', '2', '--indirect', '--so');
+           p = @('17', '20'); m = @{}; d = 'stream output, an indirect draw' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; x = @('--inst', '2', '--count', '--so');
+           p = @('11', '20'); m = @{}; d = 'stream output, a count buffer' },
+        @{ n = 'vsq_base_sm66';  v = 'phase6\cases\vsq\vsq_base_sm66.hlsl'; x = @('--inst', '2', '--stream', '--so');
+           p = @('20'); m = @{}; d = 'stream output, at 6.6, the stream form' },
+        @{ n = 'vsq_loop';       v = 'phase6\cases\vsq\vsq_loop.hlsl'; x = @('--inst', '2', '--count', '--stream', '--so');
+           p = @('6', '20'); m = @{}; d = 'stream output, the query in a loop' },
+        @{ n = 'vsq_plain';      v = 'phase6\cases\vsq\vsq_plain.hlsl'; x = @('--ps', $ctlPs, '--gs', 'phase6\cases\gs\gs_grid.hlsl', '--so');
+           p = @('17', '20'); m = @{}; d = 'stream output from a geometry shader after it' },
+        @{ n = 'ps_base';        x = @('--so'); p = @('7', '19', '20'); m = @{}; d = 'a RayQuery pixel shader, stream output' },
+        @{ n = 'ps_base';        x = @('--sonoraster'); p = @('20'); m = @{};
+           d = 'stream output, nothing rasterized (no invocation: its last pass still runs)' },
+        @{ n = 'ps_loop';        x = @('--so'); p = @('6', '19', '20'); m = @{}; d = 'stream output, rounds and part F' },
+        @{ n = 'ps_loop';        x = @('--sonoraster'); p = @('20'); m = @{}; d = 'stream output, rounds, nothing rasterized' },
+        @{ n = 'ps_draw';        x = @('--count', '--indexed', '--so'); p = @('11', '19', '20'); m = @{};
+           d = 'stream output, indexed with a count buffer' },
+        @{ n = 'ps_inst';        x = @('--stream', '--inst', '3', '--so'); p = @('9', '19', '20'); m = @{};
+           d = 'stream output, instanced, the stream form' },
+        @{ n = 'ps_gs';          x = @('--gs', 'phase6\cases\gs\gs_dup.hlsl', '--so'); p = @('15', '19', '20'); m = @{};
+           d = 'stream output from the geometry shader the shim rewrites' },
+        @{ n = 'vsq_back';       v = 'phase6\cases\vsq\vsq_back.hlsl'; f = 'phase6\cases\ps_vsq.hlsl'; x = @('--inst', '2', '--so');
+           p = @('18', '19', '20'); m = @{}; d = 'beside a RayQuery pixel shader, stream output' },
+        @{ n = 'vsq_back';       v = 'phase6\cases\vsq\vsq_back.hlsl'; f = 'phase6\cases\ps_vsq.hlsl'; x = @('--inst', '2', '--sonoraster');
+           p = @('17', '20'); m = @{}; d = 'beside a RayQuery pixel shader, stream output, nothing rasterized' },
+        @{ n = 'vsq_loop';       v = 'phase6\cases\vsq\vsq_loop.hlsl'; f = 'phase6\cases\ps_vsq_loop.hlsl';
+           x = @('--inst', '2', '--count', '--stream', '--so'); p = @('6', '19', '20'); m = @{};
+           d = 'both queries in loops, stream output, a count buffer, the stream form' },
+        @{ n = 'tess\ps_flat';   x = $tessTri; r = $replayFlat; p = @('16', '21'); m = @{};
+           d = 'a flat attribute behind tessellation (wrong on every pixel before 0.102.0)' },
+        @{ n = 'tess\ps_flat';   x = $tessCcw + @('--so'); r = $replayFlat; p = @('19', '21'); m = @{};
+           d = 'a flat attribute, triangles wound counter-clockwise, stream output' },
+        @{ n = 'tess\ps_flat';   x = $tessQuad + @('--so', '--indirect', '--inst', '3'); r = $replayFlat; p = @('20', '21'); m = @{};
+           d = 'a flat attribute, the quad domain, stream output, an indirect draw of instanced commands' },
+        @{ n = 'ps_gs';          x = $tessTri + @('--so'); r = $replayGs; p = @('16', '19', '20', '21'); m = @{};
+           d = 'stream output from the pass-through behind tessellation' },
+        @{ n = 'ps_gs';          x = $tessExtra + @('--soextra'); r = $replayGs; p = @('21', '22'); m = @{};
+           d = 'stream output naming a domain shader output the pixel shader does not read' },
+        @{ n = 'ps_gs';          x = $tessLine + @('--so'); r = $replayGs; p = @('19', '20'); m = @{ '21' = 'isolines are not rotated' };
+           d = 'stream output behind isolines' },
+        @{ n = 'ps_gs';          x = $tessTri + @('--so', '--stream'); r = $replayGs; p = @('14', '19', '21'); m = @{};
+           d = 'stream output behind tessellation, the stream form' })
     # 0.96.0: modules made by hand (phase6\cases\hand), DXIL DXC does not emit,
     # assembled and signed here; pstest takes the container on both sides.
     foreach ($h in Get-ChildItem phase6\cases\hand\*.ll) {
@@ -1343,9 +1405,13 @@ else {
         $file = if ($c.f) { $c.f } else { "phase6\cases\$($c.n).hlsl" }
         $args6 = if ($c.v -and $c.f) { @('--vs', $c.v, '--ps', $c.f) + $c.x }
                  elseif ($c.v) { @('--vs', $c.v) + $c.x } else { @('--ps', $file) + $c.x }
+        Remove-Item $a, "$a.so", $b, "$b.so" -ErrorAction SilentlyContinue
         if ($c.r) {
             & .\pstest.exe hw "ps_${k}_c.bin" --ps $c.r[0] @($c.x) | Out-Null
             & .\pstest.exe warp $a --replay "ps_${k}_c.bin" --cs $c.r[1] | Out-Null
+            # 0.102.0: its stream output is the 1070's own, the pixel shader's
+            # query-free control writing the same.
+            if (Test-Path "ps_${k}_c.bin.so") { Move-Item -Force "ps_${k}_c.bin.so" "$a.so" }
             Remove-Item "ps_${k}_c.bin" -ErrorAction SilentlyContinue
         } else {
             & .\pstest.exe warp $a @args6 | Out-Null
@@ -1353,6 +1419,7 @@ else {
         & .\pstest.exe hw $b @args6 | Out-Null
         $diff = & .\pstest.exe diff $a $b 2>&1
         $line = ($diff | Select-String 'pixels drawn').Line
+        if ($diff -match 'stream output') { $line += '; ' + ($diff | Select-String 'stream output').Line }
         $name = (@($c.n) + $(if ($c.v -and $c.f) { @('+', (Split-Path -Leaf $c.f)) } else { @() }) + $c.x) -join ' '
         if ($diff -match 'RESULT: MATCH') { Write-Host "  $name : PASS ($($c.d)): $line" }
         else { Write-Host "  $name : FAIL ($($c.d)): $line"; $failed++ }
@@ -1360,10 +1427,12 @@ else {
             $env:DXR_TIER11_SPLITPOISON = $p
             # 0.101.0: a run that writes no image must not compare as the last
             # one (a poison removing the device "matched" that way).
-            Remove-Item $b -ErrorAction SilentlyContinue
+            Remove-Item $b, "$b.so" -ErrorAction SilentlyContinue
             & .\pstest.exe hw $b @args6 | Out-Null
             Remove-Item env:DXR_TIER11_SPLITPOISON
             $diff = & .\pstest.exe diff $a $b 2>&1
+            # 0.102.0: =22's pipeline is refused, so no image: it diverges.
+            if (-not (Test-Path $b) -and $p -eq '22') { $diff = 'RESULT: DIVERGE (no image: refused)' }
             if ($c.m.ContainsKey($p)) {
                 if ($diff -match 'RESULT: MATCH') { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: matches, $($c.m[$p])" }
                 else { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: diverges (expected to match: $($c.m[$p]))"; $failed++ }
@@ -1371,7 +1440,7 @@ else {
             elseif ($diff -match 'RESULT: DIVERGE') { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: diverges" }
             else { Write-Host "  POISON NOT SEEN: $name, DXR_TIER11_SPLITPOISON=$p"; $failed++ }
         }
-        Remove-Item $a, $b -ErrorAction SilentlyContinue
+        Remove-Item $a, "$a.so", $b, "$b.so" -ErrorAction SilentlyContinue
     }
     $env:DXR_TIER11 = ''
 }

@@ -82,6 +82,24 @@ VO main(float4 p : POSITION, uint iid : SV_InstanceID) {
 static UINT g_inst = 1;
 static bool g_indirect = false, g_count = false, g_indexed = false;   // 0.93.0
 static bool g_stream = false;   // 0.97.0: the pipeline through CreatePipelineState
+// --so (0.102.0): stream output of SV_Position and TEXCOORD0.xy, 24 bytes a
+// vertex, written to <out>.so (its filled size, then the bytes) and compared
+// by diff; --sonoraster: nothing rasterized. --soprobe K: one draw first with
+// the targets unbound (1: views of address 0; 2: a null array), which must
+// write nothing.
+static int g_so = 0, g_soProbe = 0;
+static const D3D12_SO_DECLARATION_ENTRY kSoDecl[2] = {
+    { 0, "SV_Position", 0, 0, 4, 0 },
+    { 0, "TEXCOORD", 0, 0, 2, 0 },
+};
+static const D3D12_SO_DECLARATION_ENTRY kSoDeclExtra[3] = {
+    { 0, "SV_Position", 0, 0, 4, 0 },
+    { 0, "TEXCOORD", 0, 0, 2, 0 },
+    { 0, "NORMAL", 0, 0, 3, 0 },
+};
+static bool g_soExtra = false;   // --soextra: NORMAL0.xyz too, 36 bytes a vertex
+static const UINT kSoStride = 24, kSoStrideExtra = 36;
+static const UINT64 kSoBytes = 1u << 20;
 
 // The ray of an invocation: through its pixel, offset by its primitive.
 #define RAY_CODE \
@@ -573,7 +591,9 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[2].Constants.Num32BitValues = 2;
     rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    D3D12_ROOT_SIGNATURE_DESC rsd{ 3, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+    D3D12_ROOT_SIGNATURE_DESC rsd{ 3, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
+                                       (g_so ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT
+                                             : D3D12_ROOT_SIGNATURE_FLAG_NONE) };
     ComPtr<ID3DBlob> rsb, err;
     HR(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err), "serialize rs");
     ComPtr<ID3D12RootSignature> rs;
@@ -782,6 +802,13 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
         d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         d.SampleDesc.Count = 1;
+        if (g_so) {
+            d.StreamOutput.pSODeclaration = g_soExtra ? kSoDeclExtra : kSoDecl;
+            d.StreamOutput.NumEntries = g_soExtra ? 3 : 2;
+            d.StreamOutput.pBufferStrides = g_soExtra ? &kSoStrideExtra : &kSoStride;
+            d.StreamOutput.NumStrides = 1;
+            d.StreamOutput.RasterizedStream = g_so == 2 ? D3D12_SO_NO_RASTERIZED_STREAM : 0;
+        }
         ComPtr<ID3D12PipelineState> p;
         if (g_stream) {
             // --stream (0.97.0): the same pipeline through CreatePipelineState,
@@ -824,6 +851,7 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat);
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc);
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, d.SampleMask);
+            if (g_so) ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, d.StreamOutput);
 #undef ADD
             ComPtr<ID3D12Device2> d2;
             HR(g.dev.As(&d2), "ID3D12Device2");
@@ -852,6 +880,18 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     D3D12_VIEWPORT vp{ 0, 0, (float)kW, (float)kH, 0, 1 };
     D3D12_RECT sc{ 0, 0, (LONG)kW, (LONG)kH };
     const UINT wh[2] = { kW, kH };
+    // --so (0.102.0): the stream output buffer and its filled size, zero.
+    ComPtr<ID3D12Resource> soBuf, soFill;
+    if (g_so) {
+        soBuf = Buffer(g.dev.Get(), kSoBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(g.list.Get(), soBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_STREAM_OUT);
+        soFill = Buffer(g.dev.Get(), 64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+        const UINT64 zero[8] = {};
+        auto z = Upload(g, zero, sizeof(zero));
+        g.list->CopyBufferRegion(soFill.Get(), 0, z.Get(), 0, sizeof(zero));
+        Barrier(g.list.Get(), soFill.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_STREAM_OUT);
+        g.flush();
+    }
     auto bindDraw = [&](ID3D12PipelineState* p) {
         g.list->SetPipelineState(p);
         g.list->SetGraphicsRootSignature(rs.Get());
@@ -864,17 +904,29 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         g.list->IASetPrimitiveTopology(hs ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST
                                           : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         g.list->IASetVertexBuffers(0, 1, &vbv);
-        if (g_indirect) {
-            if (g_indexed) g.list->IASetIndexBuffer(&ibv);
-            g.list->ExecuteIndirect(drawSig.Get(), commands, argBuf.Get(), 0, countBuf.Get(), countBuf ? 4 : 0);
-        } else {
-            if (gridN) {
-                g.list->IASetIndexBuffer(&ibv);
-                g.list->DrawIndexedInstanced(gridN, g_inst, 0, 3, 0);
+        auto issue = [&] {
+            if (g_indirect) {
+                if (g_indexed) g.list->IASetIndexBuffer(&ibv);
+                g.list->ExecuteIndirect(drawSig.Get(), commands, argBuf.Get(), 0, countBuf.Get(), countBuf ? 4 : 0);
             } else {
-                g.list->DrawInstanced(9, g_inst, 0, 0);
+                if (gridN) {
+                    g.list->IASetIndexBuffer(&ibv);
+                    g.list->DrawIndexedInstanced(gridN, g_inst, 0, 3, 0);
+                } else {
+                    g.list->DrawInstanced(9, g_inst, 0, 0);
+                }
             }
+        };
+        if (g_so) {
+            if (g_soProbe) {
+                D3D12_STREAM_OUTPUT_BUFFER_VIEW none[4] = {};
+                g.list->SOSetTargets(0, 4, g_soProbe == 1 ? none : nullptr);
+                issue();
+            }
+            D3D12_STREAM_OUTPUT_BUFFER_VIEW v{ soBuf->GetGPUVirtualAddress(), kSoBytes, soFill->GetGPUVirtualAddress() };
+            g.list->SOSetTargets(0, 1, &v);
         }
+        issue();
     };
     std::vector<ComPtr<ID3D12PipelineState>> live;   // held until the list has run
     if (!split) {
@@ -925,6 +977,14 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R32G32B32A32_FLOAT, kW, kH, 1, pitch };
     src.pResource = rt.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    ComPtr<ID3D12Resource> soRb;
+    if (g_so) {
+        soRb = Buffer(g.dev.Get(), kSoBytes + 64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        Barrier(g.list.Get(), soBuf.Get(), D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(g.list.Get(), soFill.Get(), D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        g.list->CopyBufferRegion(soRb.Get(), 0, soFill.Get(), 0, 8);
+        g.list->CopyBufferRegion(soRb.Get(), 64, soBuf.Get(), 0, kSoBytes);
+    }
     g.flush();
     void* p = nullptr;
     HR(rb->Map(0, nullptr, &p), "map readback");
@@ -933,6 +993,18 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     std::fwrite(p, 1, (size_t)pitch * kH, fo);
     std::fclose(fo);
     rb->Unmap(0, nullptr);
+    if (g_so) {
+        HR(soRb->Map(0, nullptr, &p), "map stream output");
+        UINT64 filled = *static_cast<UINT64*>(p);
+        if (filled > kSoBytes) filled = kSoBytes;   // written as it came; past the buffer the rest is lost
+        FILE* fs = std::fopen((std::string(outPath) + ".so").c_str(), "wb");
+        if (!fs) throw std::runtime_error("cannot write the stream output");
+        std::fwrite(p, 1, 8, fs);
+        std::fwrite(static_cast<char*>(p) + 64, 1, (size_t)filled, fs);
+        std::fclose(fs);
+        soRb->Unmap(0, nullptr);
+        std::printf("[%s] stream output %llu bytes\n", warp ? "warp" : "hw", *static_cast<unsigned long long*>(p));
+    }
     std::printf("[%s] wrote %s\n", warp ? "warp" : "hw", outPath);
     return 0;
 }
@@ -960,6 +1032,33 @@ static int Diff(const char* a, const char* b) {
     }
     std::printf("pixels drawn %u (primitive 0/1/2: %u %u %u), of them hit %u; pixels differing %u\n", drawn,
                 prims[0], prims[1], prims[2], hits, bad);
+    // The stream output (0.102.0), when the first was written with it: its
+    // filled size, then every dword as a float.
+    auto readAll = [](const std::string& path, std::vector<char>* v) {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        char b[65536];
+        for (size_t n; (n = std::fread(b, 1, sizeof(b), f)) > 0;) v->insert(v->end(), b, b + n);
+        std::fclose(f);
+        return true;
+    };
+    std::vector<char> sa, sb;
+    if (readAll(std::string(a) + ".so", &sa)) {
+        if (!readAll(std::string(b) + ".so", &sb)) sb.clear();
+        UINT64 fa = 0, fb = 0;
+        if (sa.size() >= 8) std::memcpy(&fa, sa.data(), 8);
+        if (sb.size() >= 8) std::memcpy(&fb, sb.data(), 8);
+        UINT sbad = 0;
+        const size_t n = (std::min)(sa.size(), sb.size());
+        for (size_t i = 8; i + 4 <= n; i += 4) {
+            float x0, y0;
+            std::memcpy(&x0, &sa[i], 4); std::memcpy(&y0, &sb[i], 4);
+            if (!(std::fabs(x0 - y0) <= 1e-4f)) ++sbad;
+        }
+        std::printf("stream output %llu and %llu bytes, values differing %u\n", (unsigned long long)fa,
+                    (unsigned long long)fb, sbad);
+        if (fa != fb || sa.size() != sb.size() || sbad) ++bad;
+    }
     std::printf("RESULT: %s\n", bad ? "DIVERGE" : "MATCH");
     return bad ? 1 : 0;
 }
@@ -984,6 +1083,10 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--inst" && i + 1 < argc) g_inst = (UINT)std::atoi(argv[++i]);
             if (std::string(argv[i]) == "--indirect") g_indirect = true;
             if (std::string(argv[i]) == "--stream") g_stream = true;
+            if (std::string(argv[i]) == "--so") g_so = (std::max)(g_so, 1);
+            if (std::string(argv[i]) == "--sonoraster") g_so = 2;
+            if (std::string(argv[i]) == "--soextra") { g_so = (std::max)(g_so, 1); g_soExtra = true; }
+            if (std::string(argv[i]) == "--soprobe" && i + 1 < argc) g_soProbe = std::atoi(argv[++i]);
             if (std::string(argv[i]) == "--count") g_indirect = g_count = true;
             if (std::string(argv[i]) == "--indexed") g_indirect = g_indexed = true;
         }

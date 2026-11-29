@@ -110,13 +110,18 @@ struct Dxr11GfxState {
     bool  hasDepthBounds = false;  FLOAT depthMin = 0, depthMax = 1;
     bool  hasViewInstanceMask = false;  UINT viewInstanceMask = 0;
 
+    // Stream output targets (0.102.0): a RayQuery draw's split writes them in
+    // its last pass alone, and a list made at submit has none.
+    bool hasSO = false;
+    D3D12_STREAM_OUTPUT_BUFFER_VIEW so[D3D12_SO_BUFFER_SLOT_COUNT]{};
+
     void Retain();
     void ReleaseAll();
     void Replay(ID3D12GraphicsCommandList4* cl) const;
 
-    // NOT tracked, and nothing has needed it yet: stream output targets,
-    // predication, sample positions and shading rate. Each would be a few more
-    // fields here if an application turns out to set them across a split.
+    // NOT tracked, and nothing has needed it yet: predication, sample
+    // positions and shading rate. Each would be a few more fields here if an
+    // application turns out to set them across a split.
 };
 
 // A draw of a RayQuery pixel shader's pipeline (0.91.0, plan step 6): the

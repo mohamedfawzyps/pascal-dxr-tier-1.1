@@ -1,4 +1,4 @@
-﻿// The split at a query (0.84.0): split.py in phase5/rewriter says what this
+// The split at a query (0.84.0): split.py in phase5/rewriter says what this
 // does and why; this is its port, held byte-identical.
 #include "split.h"
 
@@ -1032,7 +1032,10 @@ int InRows(const std::string& text) {
 // A hull shader's output primitive (0.99.0), field 5 of its state (tag 3 of
 // its properties): 1 point, 2 line, 3 and 4 triangle (clockwise, counter); 0
 // if it has none.
-int HsOutputPrimitive(const std::string& text) {
+namespace {
+// A field of a hull shader's state (tag 3): {patch constant function, input
+// and output control points, domain, partitioning, output primitive, ...}.
+int HsState(const std::string& text, size_t field) {
     auto md = Md(text);
     const int ep = EntryId(text);
     if (ep < 0) return 0;
@@ -1042,10 +1045,14 @@ int HsOutputPrimitive(const std::string& text) {
     for (size_t k = 0; k + 1 < props.size(); k += 2)
         if (props[k] == "i32 3") {
             const auto st = llm::SplitArgs(md[std::stoi(props[k + 1].substr(1))]);
-            if (st.size() > 5) return std::stoi(Field2(st[5]));
+            if (st.size() > field) return std::stoi(Field2(st[field]));
         }
     return 0;
 }
+}  // namespace
+
+int HsOutputPrimitive(const std::string& text) { return HsState(text, 5); }
+int HsDomain(const std::string& text) { return HsState(text, 3); }
 
 const char* const kKeySemantic = "DXR_TIER11_KEY";
 const char* const kTessSemantic = "DXR_TIER11_TESS";   // a domain shader's (0.99.0): instance, u, v
@@ -1390,11 +1397,13 @@ bool DsTess(const std::string& text, int rowIn, int rowOut, std::string* out, st
 
 // split.py's tess_gs (0.99.0): the pass-through geometry shader the shim adds
 // behind tessellation when there is none, one invocation a tessellated
-// triangle (or line, `nv` 2, or point, 1), its vertices emitted in order as one strip, writing
-// what the pixel shader `ps` reads from the domain shader `ds`'s outputs of
-// the same semantic, and the key.
+// triangle (or line, `nv` 2, or point, 1), its vertices emitted as one strip
+// in the pipeline's own order (input vertex (i + nv - rot) % nv emitted i-th,
+// 0.102.0), writing what the pixel shader `ps` reads from the domain shader
+// `ds`'s outputs of the same semantic, and the key; with `allOutputs` (0.102.0)
+// every other output of the domain shader too, in rows after the key's.
 bool TessGs(const std::string& ds, const std::string& ps, int rowTess, int rowKey, int nv, std::string* out,
-            std::string* why) {
+            std::string* why, int rot, bool allOutputs) {
     (void)rowTess;   // the domain shader's DXR_TIER11_TESS is found by name
     auto dmd = Md(ds), pmd = Md(ps);
     const auto dentry = llm::SplitArgs(dmd[EntryId(ds)]);
@@ -1505,6 +1514,35 @@ bool TessGs(const std::string& ds, const std::string& ps, int rowTess, int rowKe
         outs.push_back(newNode("i32 " + std::to_string(kid + k) + ", !\"" + keyNames[k] + "\", i8 5, i8 0, !" +
                                std::to_string(zero) + ", i8 1, i32 1, i8 3, i32 " + std::to_string(rowKey + k) +
                                ", i8 0, !" + std::to_string(km)));
+    if (allOutputs) {
+        // Stream output declared (0.102.0): it may name any of them.
+        std::set<int> taken;
+        for (const auto& c : copies) taken.insert(c.did);
+        int row = rowKey + 3;
+        for (const auto& d : douts) {
+            const auto g = llm::SplitArgs(dmd[std::stoi(d.substr(1))]);
+            const int did = std::stoi(Field2(g[0]));
+            if (taken.count(did) || g[1] == std::string("!\"") + kTessSemantic + "\"") continue;
+            const int kind = std::stoi(Field2(g[3]));
+            const auto ov = kOv.find(Field2(g[2]));
+            if (!(kind == 0 || (kind >= 3 && kind <= 7)) || ov == kOv.end()) {
+                *why = "a domain shader output " + g[1] + " a geometry shader cannot pass on";
+                return false;
+            }
+            const int oid = (int)outs.size();
+            const int rows = std::stoi(Field2(g[6])), cols = std::stoi(Field2(g[7]));
+            const int mask = newNode("i32 3, i32 " + std::to_string((1 << cols) - 1));
+            const int sem = copy(dmd, std::stoi(g[4].substr(1)), 'd');
+            std::vector<std::string> el = { "i32 " + std::to_string(oid), g[1], g[2], g[3], "!" + std::to_string(sem) };
+            el.insert(el.end(), g.begin() + 5, g.begin() + 8);
+            el.push_back("i32 " + std::to_string(row));
+            el.push_back(g[9]);
+            el.push_back("!" + std::to_string(mask));
+            outs.push_back(newNode(JoinArgs(el)));
+            copies.push_back({ oid, did, rows, cols, ov->second });
+            row += rows;
+        }
+    }
     auto refs = [](const std::vector<int>& v) {
         std::vector<std::string> o;
         for (int x : v) o.push_back("!" + std::to_string(x));
@@ -1534,7 +1572,7 @@ bool TessGs(const std::string& ds, const std::string& ps, int rowTess, int rowKe
                                           std::to_string(r) + "." + std::to_string(col);
                     body.push_back("  " + x + " = call " + c.ov.second + " @dx.op.loadInput." + c.ov.first +
                                    "(i32 4, i32 " + std::to_string(c.did) + ", i32 " + std::to_string(r) + ", i8 " +
-                                   std::to_string(col) + ", i32 " + std::to_string(v) + ")  " + kLi);
+                                   std::to_string(col) + ", i32 " + std::to_string((v + nv - rot) % nv) + ")  " + kLi);
                     body.push_back("  call void @dx.op.storeOutput." + c.ov.first + "(i32 5, i32 " +
                                    std::to_string(c.oid) + ", i32 " + std::to_string(r) + ", i8 " +
                                    std::to_string(col) + ", " + c.ov.second + " " + x + ")  " + kSo);

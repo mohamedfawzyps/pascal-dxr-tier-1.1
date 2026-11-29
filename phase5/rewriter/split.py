@@ -548,16 +548,21 @@ _OV = {'9': ('f32', 'float'), '4': ('i32', 'i32'), '5': ('i32', 'i32'), '8': ('f
        '2': ('i16', 'i16'), '3': ('i16', 'i16')}
 
 
-def tess_gs(ds, ps, row_tess, row_key, prim):
+def tess_gs(ds, ps, row_tess, row_key, prim, rot=0, all_outputs=False):
     """The geometry shader the shim adds behind tessellation when there is
     none (0.99.0): a pass-through, one invocation a tessellated triangle (or
-    line or point, `prim` 'line' or 'point'), its vertices emitted in order as
-    one strip, so the
-    triangle, its winding and its leading vertex stay as they were. It writes
-    what the pixel shader `ps` reads, from the domain shader `ds`'s outputs
-    of the same semantic (SV_PrimitiveID, the patch's, from its own input),
-    and the key the split reads (DXR_TIER11_KEY at `row_key`, KEYA and KEYB
-    after it), the domain shader's DXR_TIER11_TESS at `row_tess` its input."""
+    line or point, `prim` 'line' or 'point'), its vertices emitted as one
+    strip in the order the pipeline has them without it, so the triangle, its
+    winding and its leading vertex stay as they were: input vertex
+    (i + n - rot) % n emitted i-th (0.102.0: the 1070 hands a geometry shader
+    every tessellated triangle rotated by one, `rot` 1, measured on the device
+    by the proxy). It writes what the pixel shader `ps` reads, from the domain
+    shader `ds`'s outputs of the same semantic (SV_PrimitiveID, the patch's,
+    from its own input), and the key the split reads (DXR_TIER11_KEY at
+    `row_key`, KEYA and KEYB after it), the domain shader's DXR_TIER11_TESS at
+    `row_tess` its input. With `all_outputs` (0.102.0, stream output declared:
+    it may name any of them) also every other output of the domain shader,
+    in rows after the key's."""
     dmd, _dep, dentry = _md(ds)
     pmd, _pep, pentry = _md(ps)
     dsig = split_args(dmd[int(dentry[2][1:])])
@@ -632,6 +637,25 @@ def tess_gs(ds, ps, row_tess, row_key, prim):
     for k, nm in enumerate((KEY_SEMANTIC, KEYA_SEMANTIC, KEYB_SEMANTIC)):
         outs.append(new('i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 3, i32 %d, i8 0, !%d'
                         % (kid + k, nm, zero, row_key + k, km)))
+    if all_outputs:
+        taken = set(c[1] for c in copies)
+        row = row_key + 3
+        for d in douts:
+            g = split_args(dmd[int(d[1:])])
+            did = int(g[0].split()[1])
+            if did in taken or g[1] == '!"%s"' % TESS_SEMANTIC:
+                continue
+            kind = int(g[3].split()[1])
+            if kind not in (0, 3, 4, 5, 6, 7) or g[2].split()[1] not in _OV:
+                raise Unsupported('a domain shader output %s a geometry shader cannot pass on' % g[1])
+            oid = len(outs)
+            rows, cols = int(g[6].split()[1]), int(g[7].split()[1])
+            mask = new('i32 3, i32 %d' % ((1 << cols) - 1))
+            sem = copy(dmd, int(g[4][1:]), 'd')
+            outs.append(new(', '.join(['i32 %d' % oid, g[1], g[2], g[3], '!%d' % sem] + g[5:8] +
+                                      ['i32 %d' % row, g[9], '!%d' % mask])))
+            copies.append((oid, did, rows, cols, _OV[g[2].split()[1]]))
+            row += rows
     n_in = new(', '.join('!%d' % x for x in ins))
     n_out = new(', '.join('!%d' % x for x in outs))
     n_sig = new('!%d, !%d, null' % (n_in, n_out))
@@ -652,7 +676,7 @@ def tess_gs(ds, ps, row_tess, row_key, prim):
                 for c in range(cols):
                     x = '%%sp.c%d.%d.%d.%d' % (v, oid, r, c)
                     body += ['  %s = call %s @dx.op.loadInput.%s(i32 4, i32 %d, i32 %d, i8 %d, i32 %d)  %s'
-                             % (x, ty, ov, did, r, c, v, li),
+                             % (x, ty, ov, did, r, c, (v + nv - rot) % nv, li),
                              '  call void @dx.op.storeOutput.%s(i32 5, i32 %d, i32 %d, i8 %d, %s %s)  %s'
                              % (ov, oid, r, c, ty, x, so)]
         if pid_out is not None:
