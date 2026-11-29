@@ -221,12 +221,14 @@ bool Dxr11DrawPso::RecordCommandCount(ID3D12GraphicsCommandList4* cl, ID3D12Devi
 struct DrawIn {
     ID3D12RootSignature* rs = nullptr;
     D3D12_SHADER_BYTECODE vs{}, ps{};
-    bool otherStage = false;
+    D3D12_SHADER_BYTECODE gs{};   // a geometry shader before the pixel shader (0.98.0)
+    bool otherStage = false;      // tessellation, mesh or amplification
     UINT soEntries = 0;
     UINT nodeMask = 0;
 };
 using DrawMake = std::function<HRESULT(int kind, ID3D12RootSignature* rs, const D3D12_SHADER_BYTECODE& vs,
-                                       const D3D12_SHADER_BYTECODE& ps, ID3D12PipelineState** out)>;
+                                       const D3D12_SHADER_BYTECODE& gs, const D3D12_SHADER_BYTECODE& ps,
+                                       ID3D12PipelineState** out)>;
 
 struct Dxr11DrawMaker {
 static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, const DrawMake& make,
@@ -237,7 +239,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     };
     if (!dev || !in.ps.pShaderBytecode) return fail("no pixel shader");
     if (in.otherStage)
-        return fail("behind a geometry or tessellation stage, whose SV_PrimitiveID is not the draw's");
+        return fail("behind a tessellation stage, whose SV_PrimitiveID is its patch's (the next part of plan step 6)");
     if (in.soEntries) return fail("with stream output, which would be written three times");
     std::string text, folded, err;
     if (!dxch::Disassemble(in.ps.pShaderBytecode, (size_t)in.ps.BytecodeLength, &text, &err))
@@ -251,12 +253,27 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     if (!dxch::Disassemble(in.vs.pShaderBytecode, (size_t)in.vs.BytecodeLength, &vsText, &err))
         return fail("its vertex shader could not be disassembled: " + err);
     vsText = llm::Normalize(vsText);
-    const rq::SplitResult s = rq::SplitAtQuery(folded, rq::VsOutputRows(vsText));
+    // A geometry shader between them (0.98.0): the vertex shader's instance
+    // goes in past its inputs too, and it writes the key the pixel shader
+    // reads, past its outputs.
+    std::string gsText;
+    if (in.gs.pShaderBytecode) {
+        if (!dxch::Disassemble(in.gs.pShaderBytecode, (size_t)in.gs.BytecodeLength, &gsText, &err))
+            return fail("its geometry shader could not be disassembled: " + err);
+        gsText = llm::Normalize(gsText);
+    }
+    const bool gsMode = !gsText.empty();
+    const int vsRow = gsMode ? (std::max)(rq::VsOutputRows(vsText), rq::InRows(gsText)) : 0;
+    const rq::SplitResult s = gsMode ? rq::SplitAtQuery(folded, rq::VsOutputRows(gsText), true)
+                                     : rq::SplitAtQuery(folded, rq::VsOutputRows(vsText));
     if (!s.ok) return fail(s.error);
     if (!s.pixel) return fail("the split did not take it for a pixel shader");
-    std::string vsOut;
-    if (!rq::InstanceVs(vsText, s.instRow, &vsOut, &err)) return fail(err);
-    std::vector<uint8_t> a, b, qb, vs, fpart;
+    std::string vsOut, gsOut;
+    if (!rq::InstanceVs(vsText, gsMode ? vsRow : s.instRow, &vsOut, &err)) return fail(err);
+    if (gsMode && !rq::GsKey(gsText, vsRow, s.instRow, &gsOut, &err)) return fail(err);
+    std::vector<uint8_t> a, b, qb, vs, fpart, gsb;
+    if (gsMode && !AssembleParts(gsOut, &gsb, &err))
+        return fail("the geometry shader writing the key does not assemble: " + err);
     if (!AssembleParts(s.a, &a, &err)) return fail("the part before the query does not assemble: " + err);
     if (!AssembleParts(s.b, &b, &err)) return fail("the part after the query does not assemble: " + err);
     if (s.loops && !AssembleParts(s.f, &fpart, &err))
@@ -289,24 +306,25 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     };
     const D3D12_SHADER_BYTECODE vsb{ vs.data(), vs.size() }, ab{ a.data(), a.size() }, bb{ b.data(), b.size() },
         fb{ fpart.data(), fpart.size() };
+    const D3D12_SHADER_BYTECODE gb = gsMode ? D3D12_SHADER_BYTECODE{ gsb.data(), gsb.size() } : in.gs;
     // Pass 1 (and 0): part A, nothing written but the nodes, nothing tested.
-    HRESULT hr = make(0, self->rs, vsb, ab, &self->pass1);
+    HRESULT hr = make(0, self->rs, vsb, gb, ab, &self->pass1);
     if (FAILED(hr)) return bail(hrText("its first pass", hr));
     self->loops = s.loops;
     if (s.loops) {
         // The query in a loop (0.95.0): B every round as A runs, nothing
         // written but the nodes, nothing tested.
-        hr = make(0, self->rs, vsb, bb, &self->passB);
+        hr = make(0, self->rs, vsb, gb, bb, &self->passB);
         if (FAILED(hr)) return bail(hrText("its rounds' second pass", hr));
     }
     // Pass 2: the draw as the application made it, part B; with the query in
     // a loop, part F.
-    hr = make(1, self->rs, vsb, s.loops ? fb : bb, &self->pass2);
+    hr = make(1, self->rs, vsb, gb, s.loops ? fb : bb, &self->pass2);
     if (FAILED(hr)) return bail(hrText("its second pass", hr));
     // What the application holds: its own pipeline without the pixel shader.
     // Never drawn with.
     ID3D12PipelineState* carrier = nullptr;
-    hr = make(2, in.rs, in.vs, D3D12_SHADER_BYTECODE{}, &carrier);
+    hr = make(2, in.rs, in.vs, in.gs, D3D12_SHADER_BYTECODE{}, &carrier);
     if (FAILED(hr) || !carrier) return bail(hrText("the carrier pipeline state", hr));
     {
         std::lock_guard<std::mutex> g(g_drawLock);
@@ -328,14 +346,17 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
     in.rs = desc->pRootSignature;
     in.vs = desc->VS;
     in.ps = desc->PS;
-    in.otherStage = desc->GS.pShaderBytecode || desc->HS.pShaderBytecode || desc->DS.pShaderBytecode;
+    in.gs = desc->GS;
+    in.otherStage = desc->HS.pShaderBytecode || desc->DS.pShaderBytecode;
     in.soEntries = desc->StreamOutput.NumEntries;
     in.nodeMask = desc->NodeMask;
     return Dxr11DrawMaker::TryCreateDraw(dev, in, [&](int kind, ID3D12RootSignature* rs, const D3D12_SHADER_BYTECODE& vs,
-                                      const D3D12_SHADER_BYTECODE& ps, ID3D12PipelineState** out) {
+                                      const D3D12_SHADER_BYTECODE& gs, const D3D12_SHADER_BYTECODE& ps,
+                                      ID3D12PipelineState** out) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d = *desc;
         d.pRootSignature = rs;
         d.VS = vs;
+        d.GS = gs;
         d.PS = ps;
         d.CachedPSO = {};
         if (kind == 0) {
@@ -369,13 +390,14 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateStream(ID3D12Device5* dev, const D3D
     in.rs = p.rootSignature;
     in.vs = p.Shader("vertex");
     in.ps = p.Shader("pixel");
-    in.otherStage = p.Shader("geometry").pShaderBytecode || p.Shader("hull").pShaderBytecode ||
-                    p.Shader("domain").pShaderBytecode || p.Shader("mesh").pShaderBytecode ||
-                    p.Shader("amplification").pShaderBytecode;
+    in.gs = p.Shader("geometry");
+    in.otherStage = p.Shader("hull").pShaderBytecode || p.Shader("domain").pShaderBytecode ||
+                    p.Shader("mesh").pShaderBytecode || p.Shader("amplification").pShaderBytecode;
     in.soEntries = p.soEntries;
     in.nodeMask = p.nodeMask;
     return Dxr11DrawMaker::TryCreateDraw(dev, in, [&](int kind, ID3D12RootSignature* rs, const D3D12_SHADER_BYTECODE& vs,
-                                      const D3D12_SHADER_BYTECODE& ps, ID3D12PipelineState** out) -> HRESULT {
+                                      const D3D12_SHADER_BYTECODE& gs, const D3D12_SHADER_BYTECODE& ps,
+                                      ID3D12PipelineState** out) -> HRESULT {
         psostream::Stream st;
         if (!psostream::Copy(desc, &st)) return E_INVALIDARG;
         // Changed in place first: an append moves the bytes.
@@ -384,6 +406,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateStream(ID3D12Device5* dev, const D3D
         else
             return E_INVALIDARG;   // a root signature only in the shaders: not seen created
         if (auto* v = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS))) *v = vs;
+        if (auto* g = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS))) *g = gs;
         auto* f = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS));
         if (f) *f = ps;
         if (auto* c = static_cast<D3D12_CACHED_PIPELINE_STATE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)))

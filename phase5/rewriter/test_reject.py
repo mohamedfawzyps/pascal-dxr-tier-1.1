@@ -233,17 +233,19 @@ def raygen_checks(f, path, fn='RayGen'):
     return good
 
 
-def instvs_checks(f, path, row):
+def instvs_checks(f, path, row, cmd='instvs', rows=None):
     """The vertex shader before a split pixel shader, passing the instance on
-    (0.92.0), in both rewriters: identical and valid."""
+    (0.92.0), in both rewriters: identical and valid. `cmd` gskey, a geometry
+    shader writing the key (0.98.0), `rows` its two rows."""
     import subprocess
     import tempfile
     d = tempfile.mkdtemp()
     py, cc = os.path.join(d, 'p.ll'), os.path.join(d, 'c.ll')
-    r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'instvs', path, py,
-                         str(row)], capture_output=True, text=True)
-    r2 = subprocess.run([DXRW, 'instvs', path, cc, str(row)], capture_output=True, text=True)
-    name = 'instance vs (%s)' % f
+    args = [str(r) for r in (rows if rows else [row])]
+    r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), cmd, path, py] + args,
+                        capture_output=True, text=True)
+    r2 = subprocess.run([DXRW, cmd, path, cc] + args, capture_output=True, text=True)
+    name = '%s (%s)' % ('instance vs' if cmd == 'instvs' else 'gs key', f)
     if r1.returncode or r2.returncode:
         print('  FAILED   %-34s %s %s' % (name, r1.stderr.strip()[:60], r2.stderr.strip()[:60]))
         return False
@@ -257,7 +259,7 @@ def instvs_checks(f, path, row):
     return good
 
 
-def split_checks(f, path, vsrows=None):
+def split_checks(f, path, vsrows=None, gs=False):
     """The split at a query (0.84.0) in both rewriters, compared; all three
     parts valid; the query part lowered by both and valid too. `vsrows`: a
     pixel shader's, the rows its vertex shader's outputs take (0.92.0)."""
@@ -267,7 +269,7 @@ def split_checks(f, path, vsrows=None):
     d = tempfile.mkdtemp()
     py = [os.path.join(d, 'p_%s.ll' % p) for p in 'aqb']
     cc = [os.path.join(d, 'c_%s.ll' % p) for p in 'aqb']
-    extra = [str(vsrows)] if vsrows is not None else []
+    extra = ([str(vsrows)] if vsrows is not None else []) + (['gs'] if gs else [])
     r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'split', path] + py +
                         extra, capture_output=True, text=True)
     r2 = subprocess.run([DXRW, 'split', path] + cc + extra, capture_output=True, text=True)
@@ -947,6 +949,16 @@ def main():
             ok.append(False)
             continue
         ok.append(instvs_checks(f, path, 3))
+    # 0.98.0: behind a geometry shader, the key it writes, the split reading it.
+    gsp = os.path.join('phase6', 'cases', 'gs', 'gs_dup.ll')
+    if os.path.isfile(gsp):
+        ok.append(instvs_checks('gs_dup', gsp, 0, 'gskey', (2, 2)))
+    else:
+        print('  FAILED   %-34s input missing (build_phase5.bat)' % 'gs_dup')
+        ok.append(False)
+    psg = os.path.join('phase6', 'cases', 'ps_gs.ll')
+    if os.path.isfile(psg):
+        ok.append(split_checks('ps_gs', psg, 2, True))
     # ps_deriv was refused from 0.91.0 to 0.93.0; helper nodes (0.94.0) take it.
     # An output before the query was refused from 0.91.0 to 0.95.0; 0.96.0
     # takes it (hand/ps_out, hand/ps_loop_out above).

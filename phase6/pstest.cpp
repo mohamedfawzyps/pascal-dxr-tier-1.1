@@ -268,6 +268,17 @@ static ComPtr<ID3D12Resource> Upload(Gpu& g, const void* data, size_t n) {
 }
 
 static std::string g_psFile;
+static std::string g_gsFile;   // --gs (0.98.0): a geometry shader between the VS and the PS
+
+static std::string ReadText(const std::string& path) {
+    std::string s;
+    FILE* fi = std::fopen(path.c_str(), "rb");
+    if (!fi) throw std::runtime_error("cannot read " + path);
+    char buf[4096];
+    for (size_t n; (n = std::fread(buf, 1, sizeof(buf), fi)) > 0;) s.append(buf, n);
+    std::fclose(fi);
+    return s;
+}
 
 static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     ComPtr<IDXGIFactory4> f;
@@ -306,8 +317,10 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5));
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
     g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7));
-    std::printf("[%s] RaytracingTier 0x%x, MeshShaderTier %d\n", warp ? "warp" : "hw",
-                (unsigned)o5.RaytracingTier, (int)o7.MeshShaderTier);
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3{};
+    g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof(o3));
+    std::printf("[%s] RaytracingTier 0x%x, MeshShaderTier %d, BarycentricsSupported %d\n", warp ? "warp" : "hw",
+                (unsigned)o5.RaytracingTier, (int)o7.MeshShaderTier, (int)o3.BarycentricsSupported);
 
     // The ray scene: one triangle at z = 0, as raytest's.
     std::vector<ComPtr<ID3D12Resource>> keep;
@@ -430,12 +443,15 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
 
     Dxc dxc; dxc.init();
     auto vs = dxc.compile(g_inst > 1 ? kVSInst : kVS, L"vs_6_5");
+    ComPtr<IDxcBlob> gs;
+    if (!g_gsFile.empty()) gs = dxc.compile(ReadText(g_gsFile), L"gs_6_5");
     D3D12_INPUT_ELEMENT_DESC ie{ "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,
                                  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
     auto pso = [&](ID3DBlob*, IDxcBlob* ps, bool colour, bool depthWrite) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = rs.Get();
         d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+        if (gs) d.GS = { gs->GetBufferPointer(), gs->GetBufferSize() };
         d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
         d.BlendState.RenderTarget[0].RenderTargetWriteMask = colour ? D3D12_COLOR_WRITE_ENABLE_ALL : 0;
         d.SampleMask = 0xFFFFFFFF;
@@ -469,6 +485,7 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
             ID3D12RootSignature* r = d.pRootSignature;
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, r);
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d.VS);
+            if (d.GS.pShaderBytecode) ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS);
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS);
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, d.InputLayout);
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, d.PrimitiveTopologyType);
@@ -633,6 +650,7 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--split") split = true;
             if (std::string(argv[i]) == "--nokey") nokey = true;
             if (std::string(argv[i]) == "--ps" && i + 1 < argc) g_psFile = argv[++i];
+            if (std::string(argv[i]) == "--gs" && i + 1 < argc) g_gsFile = argv[++i];
             if (std::string(argv[i]) == "--inst" && i + 1 < argc) g_inst = (UINT)std::atoi(argv[++i]);
             if (std::string(argv[i]) == "--indirect") g_indirect = true;
             if (std::string(argv[i]) == "--stream") g_stream = true;

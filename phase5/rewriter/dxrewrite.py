@@ -130,7 +130,24 @@ def cmd_instvs(src, dst, row):
     return 0
 
 
-def cmd_split(src, a, q, b, vsrows=0):
+def cmd_gskey(src, dst, row_in, row_out):
+    """The geometry shader before a split pixel shader, writing the key
+    (0.98.0): see split.gs_key."""
+    import split
+    text = normalize(io.open(src, encoding='utf-8').read())
+    try:
+        out = split.gs_key(text, row_in, row_out)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('key %s -> %s, the instance in at row %d, the key out at row %d (inputs %d rows, outputs %d)'
+          % (src, dst, row_in, row_out, split.in_rows(text), split.vs_rows(text)))
+    return 0
+
+
+def cmd_split(src, a, q, b, vsrows=0, gs=False):
     """A RayQuery compute shader beside groupshared memory, barriers or wave
     ops, split at its query (0.84.0): see split.py. `vsrows`: the rows the
     vertex shader's outputs take, for a pixel shader (0.92.0)."""
@@ -139,7 +156,7 @@ def cmd_split(src, a, q, b, vsrows=0):
     try:
         # Folded first, as the proxy does: the NVAPI fold and the stepping of
         # a query whose Proceed body the split must run in compute (0.90.0).
-        parts = split.split(nvapi.fold(text), vsrows=vsrows)
+        parts = split.split(nvapi.fold(text), vsrows=vsrows, gs=gs)
     except rayquery.Unsupported as e:
         sys.stderr.write('REFUSED: %s\n' % e)
         return 2
@@ -186,7 +203,10 @@ def main(argv):
     if len(argv) >= 6 and argv[1] == 'lowerraygen':
         return cmd_lowerraygen(argv[2], argv[3], argv[4], argv[5])
     if len(argv) >= 6 and argv[1] == 'split':
-        return cmd_split(argv[2], argv[3], argv[4], argv[5], int(argv[6]) if len(argv) >= 7 else 0)
+        return cmd_split(argv[2], argv[3], argv[4], argv[5], int(argv[6]) if len(argv) >= 7 else 0,
+                         len(argv) >= 8 and argv[7] == 'gs')
+    if len(argv) >= 6 and argv[1] == 'gskey':
+        return cmd_gskey(argv[2], argv[3], int(argv[4]), int(argv[5]))
     if len(argv) >= 5 and argv[1] == 'instvs':
         return cmd_instvs(argv[2], argv[3], int(argv[4]))
     if len(argv) >= 6 and argv[1] == 'pointraygen':

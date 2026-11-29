@@ -165,7 +165,8 @@ int main(int argc, char** argv) {
         }
         // [vsrows]: the rows the vertex shader's outputs take, for a pixel
         // shader (0.92.0).
-        auto s = rq::SplitAtQuery(folded, argc >= 7 ? std::atoi(argv[6]) : 0);
+        auto s = rq::SplitAtQuery(folded, argc >= 7 ? std::atoi(argv[6]) : 0,
+                                  argc >= 8 && std::string(argv[7]) == "gs");
         if (!s.ok) { std::fprintf(stderr, "REFUSED: %s\n", s.error.c_str()); return 2; }
         if (!WriteAll(argv[3], s.a) || !WriteAll(argv[4], s.q) || !WriteAll(argv[5], s.b) ||
             (!s.f.empty() && !WriteAll((std::string(argv[5]) + ".f").c_str(), s.f))) {
@@ -178,6 +179,23 @@ int main(int argc, char** argv) {
                     s.stored, s.G, saved.empty() ? "no groupshared saved" : saved.c_str(),
                     s.loops ? ", in a loop" : "",
                     s.pixel ? (", the instance at row " + std::to_string(s.instRow)).c_str() : "");
+        return 0;
+    }
+    if (argc >= 6 && std::string(argv[1]) == "gskey") {
+        // The geometry shader before a split pixel shader, writing the key
+        // (0.98.0): <in.ll> <out.ll> <rowIn> <rowOut>.
+        std::string raw;
+        if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
+        const std::string text = llm::Normalize(raw);
+        std::string out, why;
+        if (!rq::GsKey(text, std::atoi(argv[4]), std::atoi(argv[5]), &out, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        if (!WriteAll(argv[3], out)) { std::printf("cannot write %s\n", argv[3]); return 1; }
+        std::printf("key %s -> %s, the instance in at row %d, the key out at row %d (inputs %d rows, outputs %d)\n",
+                    argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]), rq::InRows(text),
+                    rq::VsOutputRows(text));
         return 0;
     }
     if (argc >= 5 && std::string(argv[1]) == "instvs") {

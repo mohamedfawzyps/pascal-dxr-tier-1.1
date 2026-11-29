@@ -24,6 +24,41 @@ not.
 
 ---
 
+## 0.98.0
+
+**Plan step 6 b, seventh part: a RayQuery pixel shader behind a geometry
+shader is drawn.** Refused by name since 0.91.0; tessellation still is.
+
+- **The geometry shader writes the key.** Its primitives overlap at a pixel
+  with one `SV_PrimitiveID`, and a pixel shader behind it may read
+  `SV_PrimitiveID` only if it writes it (measured: the debug layer refuses
+  the linkage otherwise), so the shim rewrites it for its own passes
+  (`gs_key` / `GsKey`, byte-identical): before every emit it writes a
+  nointerpolation `uint3 DXR_TIER11_KEY`, the instance of the draw (the
+  vertex shader's `DXR_TIER11_INSTANCE`, read through the geometry shader's
+  inputs), its input `SV_PrimitiveID` (added to its inputs when it does not
+  read it) and its GS instance and emit count (`instance << 16 | emits so
+  far`). The pixel shader's parts read it in place of `SV_PrimitiveID`, and
+  the node key grows a word for the emit (eight dwords now; 0 without a
+  geometry shader). Rows: the instance past the vertex shader's outputs and
+  the geometry shader's inputs, the key past the geometry shader's outputs
+  and the pixel shader's inputs.
+- **Measured first:** a triangle's nointerpolation values are its leading
+  vertex's, and triangle i of a strip leads with vertex i, on WARP and the
+  1070 alike, so no two triangles of one invocation share a key. The 1070
+  has no barycentrics (`BarycentricsSupported` 0, WARP 1), so a pixel shader
+  cannot read all three vertices of its triangle; the key has to come from
+  the stage before it.
+- **Refused by name:** a geometry shader writing a stream other than the
+  first; tessellation (`SV_PrimitiveID` is the patch's, shared by all its
+  triangles), the next part of step 6.
+- **Tests.** `pstest --gs` puts a geometry shader between the stages; new
+  `gs_dup` (instanced, a triangle and a strip of two emitted from each,
+  overlapping) and `ps_gs` (its ray from the coordinate the geometry shader
+  moves). Matches WARP drawn directly, as an indirect draw of instanced
+  commands, and in the stream form; `DXR_TIER11_SPLITPOISON=15` (the emit
+  left out of the key) diverges at 2390 pixels. Rewriter checks 146 of 146.
+
 ## 0.97.0
 
 **Plan step 6 b, sixth part: a RayQuery pixel shader in a pipeline made by

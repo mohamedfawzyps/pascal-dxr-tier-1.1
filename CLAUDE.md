@@ -165,6 +165,14 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.98.0: PLAN STEP 6 b, A RAYQUERY PIXEL SHADER BEHIND A GEOMETRY SHADER.**
+The shim rewrites the geometry shader to write the key before every emit
+(instance, input primitive, GS instance and emit count), since the pixel
+shader may read `SV_PrimitiveID` only if the geometry shader writes it.
+**Measured: strip triangle i leads with vertex i** (WARP and the 1070), so
+the key is exact; **the 1070 has no barycentrics.** `ps_gs` behind `gs_dup`
+matches WARP, poison 15 diverges. NEXT: step 6 b, tessellation.
+
 **0.97.0: PLAN STEP 6 b, THE STREAM FORM `CreatePipelineState` FOR A
 RAYQUERY PIXEL SHADER.** Each pass is made from a copy of the application's
 own stream, its root signature and shaders replaced, blend and depth state

@@ -30,7 +30,14 @@ struct SplitResult {
 
 // vsRows: for a pixel shader, the rows the vertex shader's outputs take
 // (VsOutputRows), so the instance input goes past them.
-SplitResult SplitAtQuery(const std::string& text, int vsRows = 0);
+// gsMode (0.98.0): the pixel shader sits behind a geometry shader, vsRows are
+// its outputs' rows, and the key is the geometry shader's DXR_TIER11_KEY.
+SplitResult SplitAtQuery(const std::string& text, int vsRows = 0, bool gsMode = false);
+
+// The geometry shader before a split pixel shader (0.98.0), writing the key:
+// split.py's gs_key. InRows: the rows a shader's inputs take.
+int InRows(const std::string& text);
+bool GsKey(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why);
 
 // The vertex shader before a split pixel shader (0.92.0), writing its
 // SV_InstanceID to a nointerpolation output DXR_TIER11_INSTANCE at `row`

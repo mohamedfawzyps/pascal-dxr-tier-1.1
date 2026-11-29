@@ -366,6 +366,12 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   depth state off for the passes that test nothing (appended where the
   stream leaves them at their defaults). Next: geometry and tessellation
   stages.
+- b. A geometry shader DONE 0.98.0: rewritten to write the key (instance,
+  input primitive, GS instance and emit) before every emit; the leading
+  vertex of strip triangle i is vertex i (measured), so the key is exact.
+  The 1070 has no barycentrics. Next: tessellation, whose triangles share
+  their patch's id: the domain shader's domain location, through a
+  geometry shader the shim adds, is the measured route to weigh first.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

@@ -1216,7 +1216,16 @@ else {
         @{ n = 'ps_deriv_sm66';  x = @('--stream', '--indirect', '--inst', '3'); p = @('7', '12', '14'); m = @{};
            d = 'the stream form, helper nodes, an indirect draw of instanced commands' },
         @{ n = 'hand\ps_out';    f = 'phase6\cases\hand\ps_out.dxil'; x = @('--stream'); p = @('13', '14'); m = @{};
-           d = 'the stream form, outputs before the query' })
+           d = 'the stream form, outputs before the query' },
+        # 0.98.0: behind a geometry shader (gs_dup: instanced, a triangle and
+        # a strip of two from each, overlapping), the key the shim has it
+        # write; =15 leaves its emit out of the key.
+        @{ n = 'ps_gs';          x = @('--gs', 'phase6\cases\gs\gs_dup.hlsl'); p = @('7', '8', '15'); m = @{};
+           d = 'behind a geometry shader' },
+        @{ n = 'ps_gs';          x = @('--gs', 'phase6\cases\gs\gs_dup.hlsl', '--indirect', '--inst', '3');
+           p = @('7', '15'); m = @{}; d = 'behind a geometry shader, an indirect draw of instanced commands' },
+        @{ n = 'ps_gs';          x = @('--gs', 'phase6\cases\gs\gs_dup.hlsl', '--stream'); p = @('14', '15'); m = @{};
+           d = 'behind a geometry shader, the stream form' })
     # 0.96.0: modules made by hand (phase6\cases\hand), DXIL DXC does not emit,
     # assembled and signed here; pstest takes the container on both sides.
     foreach ($h in Get-ChildItem phase6\cases\hand\*.ll) {
