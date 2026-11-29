@@ -86,6 +86,16 @@ for %%f in ("%~dp0phase6\cases\gs\*.hlsl") do (
     "%DXC%" -T gs_6_5 -E main -Fc "%~dp0phase6\cases\gs\%%~nf.ll" "%%f" >nul 2>&1
     if exist "%~dp0phase6\cases\gs\%%~nf.ll" (echo   ok  case phase6\gs\%%~nf ^(gs_6_5^))
 )
+rem The hull and domain shaders the split rewrites behind tessellation
+rem (0.99.0), told apart by their names.
+for %%f in ("%~dp0phase6\cases\tess\hs_*.hlsl") do (
+    "%DXC%" -T hs_6_5 -E main -Fc "%~dp0phase6\cases\tess\%%~nf.ll" "%%f" >nul 2>&1
+    if exist "%~dp0phase6\cases\tess\%%~nf.ll" (echo   ok  case phase6\tess\%%~nf ^(hs_6_5^))
+)
+for %%f in ("%~dp0phase6\cases\tess\ds_*.hlsl") do (
+    "%DXC%" -T ds_6_5 -E main -Fc "%~dp0phase6\cases\tess\%%~nf.ll" "%%f" >nul 2>&1
+    if exist "%~dp0phase6\cases\tess\%%~nf.ll" (echo   ok  case phase6\tess\%%~nf ^(ds_6_5^))
+)
 rem The vertex shaders the split rewrites to pass the instance on (0.92.0).
 for %%f in ("%~dp0phase6\cases\vs\*.hlsl") do (
     "%DXC%" -T vs_6_5 -E main -Fc "%~dp0phase6\cases\vs\%%~nf.ll" "%%f" >nul 2>&1

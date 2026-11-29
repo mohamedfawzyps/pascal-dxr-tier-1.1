@@ -166,7 +166,8 @@ int main(int argc, char** argv) {
         // [vsrows]: the rows the vertex shader's outputs take, for a pixel
         // shader (0.92.0).
         auto s = rq::SplitAtQuery(folded, argc >= 7 ? std::atoi(argv[6]) : 0,
-                                  argc >= 8 && std::string(argv[7]) == "gs");
+                                  argc >= 8 && std::string(argv[7]) == "gs",
+                                  argc >= 8 && std::string(argv[7]) == "tess");
         if (!s.ok) { std::fprintf(stderr, "REFUSED: %s\n", s.error.c_str()); return 2; }
         if (!WriteAll(argv[3], s.a) || !WriteAll(argv[4], s.q) || !WriteAll(argv[5], s.b) ||
             (!s.f.empty() && !WriteAll((std::string(argv[5]) + ".f").c_str(), s.f))) {
@@ -188,7 +189,8 @@ int main(int argc, char** argv) {
         if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
         const std::string text = llm::Normalize(raw);
         std::string out, why;
-        if (!rq::GsKey(text, std::atoi(argv[4]), std::atoi(argv[5]), &out, &why)) {
+        if (!rq::GsKey(text, std::atoi(argv[4]), std::atoi(argv[5]), &out, &why,
+                       argc >= 7 && std::string(argv[6]) == "tess")) {
             std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
             return 2;
         }
@@ -196,6 +198,39 @@ int main(int argc, char** argv) {
         std::printf("key %s -> %s, the instance in at row %d, the key out at row %d (inputs %d rows, outputs %d)\n",
                     argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]), rq::InRows(text),
                     rq::VsOutputRows(text));
+        return 0;
+    }
+    if (argc >= 6 && (std::string(argv[1]) == "hsinst" || std::string(argv[1]) == "dstess")) {
+        // A hull shader passing the instance on, or a domain shader writing
+        // its domain point (0.99.0): <in.ll> <out.ll> <rowIn> <rowOut>.
+        std::string raw;
+        if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
+        const std::string text = llm::Normalize(raw);
+        std::string out, why;
+        const bool hs = std::string(argv[1]) == "hsinst";
+        if (!(hs ? rq::HsInst : rq::DsTess)(text, std::atoi(argv[4]), std::atoi(argv[5]), &out, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        if (!WriteAll(argv[3], out)) { std::printf("cannot write %s\n", argv[3]); return 1; }
+        std::printf("%s %s -> %s, in at row %d, out at row %d\n", argv[1], argv[2], argv[3], std::atoi(argv[4]),
+                    std::atoi(argv[5]));
+        return 0;
+    }
+    if (argc >= 8 && std::string(argv[1]) == "tessgs") {
+        // The pass-through geometry shader the shim adds behind tessellation
+        // (0.99.0): <ds.ll> <ps.ll> <out.ll> <rowTess> <rowKey> <tri|line|point>.
+        std::string rd, rp;
+        if (!ReadAll(argv[2], rd) || !ReadAll(argv[3], rp)) { std::printf("cannot read the stages\n"); return 1; }
+        std::string out, why;
+        if (!rq::TessGs(llm::Normalize(rd), llm::Normalize(rp), std::atoi(argv[5]), std::atoi(argv[6]),
+                        std::string(argv[7]) == "line" ? 2 : std::string(argv[7]) == "point" ? 1 : 3, &out, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        if (!WriteAll(argv[4], out)) { std::printf("cannot write %s\n", argv[4]); return 1; }
+        std::printf("tessgs %s + %s -> %s, the domain point in at row %d, the key out at row %d\n", argv[2], argv[3],
+                    argv[4], std::atoi(argv[5]), std::atoi(argv[6]));
         return 0;
     }
     if (argc >= 5 && std::string(argv[1]) == "instvs") {

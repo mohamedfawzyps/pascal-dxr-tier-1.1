@@ -130,13 +130,47 @@ def cmd_instvs(src, dst, row):
     return 0
 
 
-def cmd_gskey(src, dst, row_in, row_out):
+def cmd_tessstage(kind, src, dst, row_in, row_out):
+    """A hull shader passing the instance on, or a domain shader writing its
+    domain point (0.99.0): see split.hs_inst and split.ds_tess."""
+    import split
+    text = normalize(io.open(src, encoding='utf-8').read())
+    try:
+        out = (split.hs_inst if kind == 'hsinst' else split.ds_tess)(text, row_in, row_out)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('%s %s -> %s, in at row %d, out at row %d' % (kind, src, dst, row_in, row_out))
+    return 0
+
+
+def cmd_tessgs(ds, ps, dst, row_tess, row_key, prim):
+    """The pass-through geometry shader the shim adds behind tessellation
+    (0.99.0): see split.tess_gs."""
+    import split
+    dtext = normalize(io.open(ds, encoding='utf-8').read())
+    ptext = normalize(io.open(ps, encoding='utf-8').read())
+    try:
+        out = split.tess_gs(dtext, ptext, row_tess, row_key, prim)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('tessgs %s + %s -> %s, the domain point in at row %d, the key out at row %d' % (ds, ps, dst, row_tess,
+                                                                                         row_key))
+    return 0
+
+
+def cmd_gskey(src, dst, row_in, row_out, tess=False):
     """The geometry shader before a split pixel shader, writing the key
     (0.98.0): see split.gs_key."""
     import split
     text = normalize(io.open(src, encoding='utf-8').read())
     try:
-        out = split.gs_key(text, row_in, row_out)
+        out = split.gs_key(text, row_in, row_out, tess)
     except rayquery.Unsupported as e:
         sys.stderr.write('REFUSED: %s\n' % e)
         return 2
@@ -147,7 +181,7 @@ def cmd_gskey(src, dst, row_in, row_out):
     return 0
 
 
-def cmd_split(src, a, q, b, vsrows=0, gs=False):
+def cmd_split(src, a, q, b, vsrows=0, gs=False, tess=False):
     """A RayQuery compute shader beside groupshared memory, barriers or wave
     ops, split at its query (0.84.0): see split.py. `vsrows`: the rows the
     vertex shader's outputs take, for a pixel shader (0.92.0)."""
@@ -156,7 +190,7 @@ def cmd_split(src, a, q, b, vsrows=0, gs=False):
     try:
         # Folded first, as the proxy does: the NVAPI fold and the stepping of
         # a query whose Proceed body the split must run in compute (0.90.0).
-        parts = split.split(nvapi.fold(text), vsrows=vsrows, gs=gs)
+        parts = split.split(nvapi.fold(text), vsrows=vsrows, gs=gs, tess=tess)
     except rayquery.Unsupported as e:
         sys.stderr.write('REFUSED: %s\n' % e)
         return 2
@@ -204,9 +238,13 @@ def main(argv):
         return cmd_lowerraygen(argv[2], argv[3], argv[4], argv[5])
     if len(argv) >= 6 and argv[1] == 'split':
         return cmd_split(argv[2], argv[3], argv[4], argv[5], int(argv[6]) if len(argv) >= 7 else 0,
-                         len(argv) >= 8 and argv[7] == 'gs')
+                         len(argv) >= 8 and argv[7] == 'gs', len(argv) >= 8 and argv[7] == 'tess')
     if len(argv) >= 6 and argv[1] == 'gskey':
-        return cmd_gskey(argv[2], argv[3], int(argv[4]), int(argv[5]))
+        return cmd_gskey(argv[2], argv[3], int(argv[4]), int(argv[5]), len(argv) >= 7 and argv[6] == 'tess')
+    if len(argv) >= 6 and argv[1] in ('hsinst', 'dstess'):
+        return cmd_tessstage(argv[1], argv[2], argv[3], int(argv[4]), int(argv[5]))
+    if len(argv) >= 8 and argv[1] == 'tessgs':
+        return cmd_tessgs(argv[2], argv[3], argv[4], int(argv[5]), int(argv[6]), argv[7])
     if len(argv) >= 5 and argv[1] == 'instvs':
         return cmd_instvs(argv[2], argv[3], int(argv[4]))
     if len(argv) >= 6 and argv[1] == 'pointraygen':

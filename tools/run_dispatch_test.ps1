@@ -1159,6 +1159,10 @@ else {
     # cannot show in this case, and why.
     $noInst = 'its ray does not depend on the instance'
     $noDraw = 'its ray is the same for every command at a pixel'
+    $noPatch = 'its domain points tell its patches apart at every pixel'
+    $tessTri = @('--hs', 'phase6\cases\tess\hs_tri.hlsl', '--ds', 'phase6\cases\tess\ds_fold.hlsl')
+    $tessLine = @('--hs', 'phase6\cases\tess\hs_line.hlsl', '--ds', 'phase6\cases\tess\ds_line.hlsl')
+    $replayGs = @('phase6\cases\tess\ps_gs_ctl.hlsl', 'phase6\cases\tess\ps_gs_replay.hlsl')
     $psCases = @(
         @{ n = 'ps_base';        x = @(); p = @('7', '8'); m = @{}; d = 'the ray from the pixel and SV_PrimitiveID' },
         @{ n = 'ps_noprim';      x = @(); p = @('7'); m = @{ '8' = 'its ray does not depend on the primitive' };
@@ -1225,7 +1229,43 @@ else {
         @{ n = 'ps_gs';          x = @('--gs', 'phase6\cases\gs\gs_dup.hlsl', '--indirect', '--inst', '3');
            p = @('7', '15'); m = @{}; d = 'behind a geometry shader, an indirect draw of instanced commands' },
         @{ n = 'ps_gs';          x = @('--gs', 'phase6\cases\gs\gs_dup.hlsl', '--stream'); p = @('14', '15'); m = @{};
-           d = 'behind a geometry shader, the stream form' })
+           d = 'behind a geometry shader, the stream form' },
+        # 0.99.0: behind tessellation (hs_tri + ds_fold: a patch a triangle,
+        # tessellated 4 ways and folded over itself, so one SV_PrimitiveID
+        # covers several triangles at a pixel), the key with the triangle's
+        # domain points; =16 leaves them out of it.
+        @{ n = 'ps_gs';          x = $tessTri; p = @('7', '8', '16'); m = @{};
+           d = 'behind tessellation, a pass-through geometry shader added' },
+        @{ n = 'ps_gs';          x = $tessTri + @('--indirect', '--inst', '3'); p = @('7', '9', '10', '16'); m = @{};
+           d = 'behind tessellation, an indirect draw of instanced commands' },
+        @{ n = 'ps_gs';          x = $tessTri + @('--stream'); p = @('14', '16'); m = @{};
+           d = 'behind tessellation, the stream form' },
+        @{ n = 'ps_inst';        x = $tessTri + @('--inst', '3'); p = @('7', '9', '16'); m = @{};
+           d = 'behind tessellation, instanced' },
+        @{ n = 'ps_base';        x = $tessTri; p = @('7', '8'); m = @{ '16' = 'its ray is the same for every triangle of a patch at a pixel' };
+           d = 'behind tessellation, SV_PrimitiveID (the patch''s) through the pass-through' },
+        @{ n = 'ps_deriv';       x = $tessTri; p = @('7', '12'); m = @{ '16' = 'its ray depends on the pixel alone' };
+           d = 'behind tessellation, helper nodes' },
+        @{ n = 'ps_loop';        x = $tessTri; p = @('6', '7', '16'); m = @{};
+           d = 'behind tessellation, the query in a loop' },
+        @{ n = 'ps_gs';          x = @('--hs', 'phase6\cases\tess\hs_point.hlsl', '--ds', 'phase6\cases\tess\ds_fold.hlsl');
+           p = @('7', '16'); m = @{ '8' = $noPatch }; d = 'behind tessellation into points' },
+        # The replay oracle (r: a query-free control drawn on the 1070, the
+        # query run on WARP for each pixel's winning fragment): WARP draws
+        # these as the 1070 does not (isolines: only each patch's horizontal
+        # line; gs_dup's strips behind tessellation: ties in depth, the
+        # tessellator's triangle order being the implementation's).
+        @{ n = 'ps_gs';          x = $tessLine; r = $replayGs; p = @('7', '16'); m = @{ '8' = $noPatch };
+           d = 'behind tessellation into isolines that cross' },
+        @{ n = 'ps_gs';          x = $tessLine + @('--indirect', '--inst', '3'); r = $replayGs; p = @('7', '9', '16');
+           m = @{ '10' = $noPatch }; d = 'isolines, an indirect draw of instanced commands' },
+        @{ n = 'ps_gs';          x = $tessTri + @('--gs', 'phase6\cases\gs\gs_dup.hlsl'); r = $replayGs;
+           p = @('7', '8', '15', '16'); m = @{}; d = 'behind tessellation and a geometry shader' },
+        @{ n = 'ps_gs';          x = $tessTri + @('--gs', 'phase6\cases\gs\gs_dup.hlsl', '--stream'); r = $replayGs;
+           p = @('14', '15', '16'); m = @{}; d = 'behind tessellation and a geometry shader, the stream form' },
+        @{ n = 'ps_gs';          x = $tessTri + @('--gs', 'phase6\cases\gs\gs_dup.hlsl', '--indirect', '--inst', '3');
+           r = $replayGs; p = @('7', '9', '10', '15', '16'); m = @{};
+           d = 'behind tessellation and a geometry shader, an indirect draw of instanced commands' })
     # 0.96.0: modules made by hand (phase6\cases\hand), DXIL DXC does not emit,
     # assembled and signed here; pstest takes the container on both sides.
     foreach ($h in Get-ChildItem phase6\cases\hand\*.ll) {
@@ -1238,7 +1278,13 @@ else {
         $a = "ps_${k}_a.bin"; $b = "ps_${k}_b.bin"
         $file = if ($c.f) { $c.f } else { "phase6\cases\$($c.n).hlsl" }
         $args6 = @('--ps', $file) + $c.x
-        & .\pstest.exe warp $a @args6 | Out-Null
+        if ($c.r) {
+            & .\pstest.exe hw "ps_${k}_c.bin" --ps $c.r[0] @($c.x) | Out-Null
+            & .\pstest.exe warp $a --replay "ps_${k}_c.bin" --cs $c.r[1] | Out-Null
+            Remove-Item "ps_${k}_c.bin" -ErrorAction SilentlyContinue
+        } else {
+            & .\pstest.exe warp $a @args6 | Out-Null
+        }
         & .\pstest.exe hw $b @args6 | Out-Null
         $diff = & .\pstest.exe diff $a $b 2>&1
         $line = ($diff | Select-String 'pixels drawn').Line

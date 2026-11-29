@@ -372,6 +372,12 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   The 1070 has no barycentrics. Next: tessellation, whose triangles share
   their patch's id: the domain shader's domain location, through a
   geometry shader the shim adds, is the measured route to weigh first.
+- b. Tessellation DONE 0.99.0: the key adds the primitive's domain points,
+  the domain shader writing its own, the application's geometry shader or a
+  pass-through the shim adds writing the key; triangles, isolines and
+  points. WARP draws isolines wrongly, so those are checked by replay (the
+  1070's own query-free image, the query run on WARP per pixel). Next:
+  mesh and amplification shaders (the 1070's `MeshShaderTier` is 0).
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

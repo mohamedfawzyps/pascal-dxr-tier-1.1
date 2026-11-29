@@ -259,21 +259,48 @@ def instvs_checks(f, path, row, cmd='instvs', rows=None):
     return good
 
 
+def stage_checks(name, cmd, inputs, args):
+    """A stage before a split pixel shader rewritten by both rewriters
+    (0.99.0: the hull and domain shaders, the pass-through geometry shader,
+    a geometry shader behind tessellation): identical and valid. The output
+    goes after the `inputs`, the `args` after it."""
+    import subprocess
+    import tempfile
+    d = tempfile.mkdtemp()
+    py, cc = os.path.join(d, 'p.ll'), os.path.join(d, 'c.ll')
+    r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), cmd] + inputs + [py] +
+                        args, capture_output=True, text=True)
+    r2 = subprocess.run([DXRW, cmd] + inputs + [cc] + args, capture_output=True, text=True)
+    if r1.returncode or r2.returncode:
+        print('  FAILED   %-34s %s %s' % (name, r1.stderr.strip()[:60], r2.stderr.strip()[:60]))
+        return False
+    same = io.open(py, encoding='utf-8').read() == io.open(cc, encoding='utf-8').read()
+    r = subprocess.run([os.path.join('phase5out', 'dxilrt.exe'), 'asm', py, py + '.dxil'], capture_output=True, text=True)
+    valid = 'validated and signed ok' in r.stdout + r.stderr
+    good = same and valid
+    print('  %s %-34s %s' % ('ok      ' if good else 'FAILED  ', name,
+                             'identical, valid' if good else 'identical=%s valid=%s' % (same, valid)))
+    return good, py
+
+
 def split_checks(f, path, vsrows=None, gs=False):
     """The split at a query (0.84.0) in both rewriters, compared; all three
     parts valid; the query part lowered by both and valid too. `vsrows`: a
-    pixel shader's, the rows its vertex shader's outputs take (0.92.0)."""
+    pixel shader's, the rows its vertex shader's outputs take (0.92.0). `gs`
+    True behind a geometry shader (0.98.0), 'tess' behind tessellation
+    (0.99.0)."""
     import subprocess
     import tempfile
     import rghost
     d = tempfile.mkdtemp()
     py = [os.path.join(d, 'p_%s.ll' % p) for p in 'aqb']
     cc = [os.path.join(d, 'c_%s.ll' % p) for p in 'aqb']
-    extra = ([str(vsrows)] if vsrows is not None else []) + (['gs'] if gs else [])
+    extra = ([str(vsrows)] if vsrows is not None else []) + ([gs if isinstance(gs, str) else 'gs'] if gs else [])
     r1 = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'split', path] + py +
                         extra, capture_output=True, text=True)
     r2 = subprocess.run([DXRW, 'split', path] + cc + extra, capture_output=True, text=True)
-    name = 'split (%s%s)' % (f, ', vs rows %d' % vsrows if vsrows is not None else '')
+    name = 'split (%s%s%s)' % (f, ', vs rows %d' % vsrows if vsrows is not None else '',
+                               ', tess' if gs == 'tess' else '')
     if r1.returncode or r2.returncode:
         print('  FAILED   %-34s %s %s' % (name, r1.stderr.strip()[:60], r2.stderr.strip()[:60]))
         return False
@@ -959,6 +986,27 @@ def main():
     psg = os.path.join('phase6', 'cases', 'ps_gs.ll')
     if os.path.isfile(psg):
         ok.append(split_checks('ps_gs', psg, 2, True))
+    # 0.99.0: behind tessellation. The hull shader passing the instance on,
+    # the domain shader writing its domain point, the pass-through geometry
+    # shader (triangles, lines and points), an application's geometry shader
+    # writing the key and the points, and the split reading them.
+    hsp = os.path.join('phase6', 'cases', 'tess', 'hs_tri.ll')
+    dsp = os.path.join('phase6', 'cases', 'tess', 'ds_fold.ll')
+    if os.path.isfile(hsp) and os.path.isfile(dsp) and os.path.isfile(psg) and os.path.isfile(gsp):
+        ok.append(stage_checks('hull shader (hs_tri)', 'hsinst', [hsp], ['2', '2'])[0])
+        good, dso = stage_checks('domain shader (ds_fold)', 'dstess', [dsp], ['2', '2'])
+        ok.append(good)
+        if good:
+            for prim in ('tri', 'line', 'point'):
+                ok.append(stage_checks('pass-through gs (%s)' % prim, 'tessgs', [dso, psg], ['2', '2', prim])[0])
+        ok.append(stage_checks('gs key, tess (gs_dup)', 'gskey', [gsp], ['2', '2', 'tess'])[0])
+        for f in ('ps_gs', 'ps_base', 'ps_deriv', 'ps_loop'):
+            path = os.path.join('phase6', 'cases', f + '.ll')
+            if os.path.isfile(path):
+                ok.append(split_checks(f, path, 2, 'tess'))
+    else:
+        print('  FAILED   %-34s input missing (build_phase5.bat)' % 'tess')
+        ok.append(False)
     # ps_deriv was refused from 0.91.0 to 0.93.0; helper nodes (0.94.0) take it.
     # An output before the query was refused from 0.91.0 to 0.95.0; 0.96.0
     # takes it (hand/ps_out, hand/ps_loop_out above).

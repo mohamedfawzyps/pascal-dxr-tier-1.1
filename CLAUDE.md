@@ -165,6 +165,17 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.99.0: PLAN STEP 6 b, A RAYQUERY PIXEL SHADER BEHIND TESSELLATION.** A
+patch's triangles share its `SV_PrimitiveID`, so the key adds the
+primitive's domain points: the domain shader writes its own, and the
+application's geometry shader, or a pass-through the shim adds, writes them
+with the key. Triangles, isolines and points. **WARP draws isolines
+wrongly** (only each patch's horizontal line), so those are checked by
+replay: the 1070's own query-free image, the query run on WARP for each
+pixel's fragment. **Helper nodes hashed a neighbour wrongly behind
+tessellation, in both rewriters alike**, found by `ps_deriv` (789 pixels).
+Poison 16 diverges. NEXT: step 6 b, mesh and amplification shaders.
+
 **0.98.0: PLAN STEP 6 b, A RAYQUERY PIXEL SHADER BEHIND A GEOMETRY SHADER.**
 The shim rewrites the geometry shader to write the key before every emit
 (instance, input primitive, GS instance and emit count), since the pixel

@@ -65,6 +65,7 @@ _PS_QUAD = {60, 61, 64, 81, 83, 84, 85, 86, 122, 123}
 # every command), the emit behind a geometry shader (0.98.0, see gs_key; 0
 # without one), next.
 _PS_KEY = 8
+_TESS_MUL = (40503, 92821, 69069, 1103515245, 134775813, 22695477)
 # Pure instructions a pixel shader's later part makes again from its inputs
 # rather than loading (0.91.0): what B computes from them a helper lane then
 # computes too, so derivatives of them stay right. No division: made again
@@ -349,12 +350,14 @@ def vs_rows(text):
     return _sig_rows(md, split_args(md[int(sig[1][1:])])) if sig[1] != 'null' else 0
 
 
-def _ps_prepare_gs(text, gsrows):
+def _ps_prepare_gs(text, gsrows, tess=False):
     """Behind a geometry shader (0.98.0): the key is its DXR_TIER11_KEY (see
     gs_key), added past the pixel shader's inputs and the geometry shader's
     outputs; SV_PrimitiveID is not added (the pixel shader may read it only
     if the geometry shader writes it). (text, SV_Position's element, the
-    key's, per sample, its row)."""
+    key's, per sample, its row, behind tessellation (0.99.0) the two
+    elements of the triangle's domain points, DXR_TIER11_KEYA and KEYB, in
+    the rows after it)."""
     md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
     ep = re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M)
     entry = split_args(md[int(ep.group(1))])
@@ -362,7 +365,7 @@ def _ps_prepare_gs(text, gsrows):
         raise Unsupported('a pixel shader with no signature')
     sig = split_args(md[int(entry[2][1:])])
     ins = split_args(md[int(sig[0][1:])]) if sig[0] != 'null' else []
-    pos = key = row = None
+    pos = key = row = keya = keyb = None
     per_sample = 'dx.op.sampleIndex' in text or 'dx.op.evalSampleIndex' in text
     for e in ins:
         f = split_args(md[int(e[1:])])
@@ -370,24 +373,35 @@ def _ps_prepare_gs(text, gsrows):
             pos = int(f[0].split()[1])
         if f[1] == '!"%s"' % KEY_SEMANTIC:
             key, row = int(f[0].split()[1]), int(f[8].split()[1])
+        if f[1] == '!"%s"' % KEYA_SEMANTIC:
+            keya = int(f[0].split()[1])
+        if f[1] == '!"%s"' % KEYB_SEMANTIC:
+            keyb = int(f[0].split()[1])
         if f[5].split()[1] in ('6', '7'):
             per_sample = True
     if pos is None:
         raise Unsupported('a pixel shader that does not read SV_Position')
     if key is None:
         row = max(_sig_rows(md, ins), gsrows)
-        if row > 31:
+        if row > (29 if tess else 31):
             raise Unsupported('a pixel shader whose stages pass 32 rows already')
         nxt = max(md) + 1
         key = len(ins)
-        add = ['!%d = !{i32 0}' % nxt, '!%d = !{i32 3, i32 7}' % (nxt + 1),
-               '!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 3, i32 %d, i8 0, !%d}'
-               % (nxt + 2, key, KEY_SEMANTIC, nxt, row, nxt + 1),
-               '!%d = !{%s}' % (nxt + 3, ', '.join(ins + ['!%d' % (nxt + 2)])),
-               '!%d = !{%s}' % (nxt + 4, ', '.join(['!%d' % (nxt + 3)] + sig[1:]))]
-        text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['!%d' % (nxt + 4)] + entry[3:]))
+        names = [KEY_SEMANTIC] + ([KEYA_SEMANTIC, KEYB_SEMANTIC] if tess else [])
+        add = ['!%d = !{i32 0}' % nxt, '!%d = !{i32 3, i32 7}' % (nxt + 1)]
+        new = []
+        for k, nm in enumerate(names):
+            add.append('!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 3, i32 %d, i8 0, !%d}'
+                       % (nxt + 2 + k, key + k, nm, nxt, row + k, nxt + 1))
+            new.append('!%d' % (nxt + 2 + k))
+        if tess:
+            keya, keyb = key + 1, key + 2
+        m = nxt + 2 + len(names)
+        add += ['!%d = !{%s}' % (m, ', '.join(ins + new)),
+                '!%d = !{%s}' % (m + 1, ', '.join(['!%d' % m] + sig[1:]))]
+        text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['!%d' % (m + 1)] + entry[3:]))
         text = text.rstrip('\n') + '\n' + '\n'.join(add) + '\n'
-    return text, pos, key, per_sample, row
+    return text, pos, key, per_sample, row, keya, keyb
 
 
 def _ps_prepare(text, vsrows=0):
@@ -458,7 +472,166 @@ def in_rows(text):
     return _sig_rows(md, split_args(md[int(sig[0][1:])])) if sig[0] != 'null' else 0
 
 
-def gs_key(text, row_in, row_out):
+def _tess_words(tid, nv):
+    """A geometry shader's three domain points (0.99.0), from its vertices'
+    DXR_TIER11_TESS (element `tid`): u and v of each, zeros past a line's two."""
+    o = []
+    for v in range(3):
+        for c, nm in ((1, 'gu'), (2, 'gv')):
+            if v < nv:
+                o.append('  %%sp.%s%d = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 %d, i32 %d)  '
+                         '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % (nm, v, tid, c, v))
+            else:
+                o.append('  %%sp.%s%d = add i32 0, 0' % (nm, v))
+    return o
+
+
+def _key_stores(kid, key, tess):
+    """The key a geometry shader writes before an emit (0.98.0): KEY at
+    element `kid`, behind tessellation (0.99.0) KEYA and KEYB after it."""
+    o = []
+    rows = [key] + ([('%sp.gu0', '%sp.gv0', '%sp.gu1'), ('%sp.gv1', '%sp.gu2', '%sp.gv2')] if tess else [])
+    for e, vals in enumerate(rows):
+        for c, v in enumerate(vals):
+            o.append('  call void @dx.op.storeOutput.i32(i32 5, i32 %d, i32 0, i8 %d, i32 %s)  '
+                     '; StoreOutput(outputSigId,rowIndex,colIndex,value)' % (kid + e, c, v))
+    return o
+
+
+_OV = {'9': ('f32', 'float'), '4': ('i32', 'i32'), '5': ('i32', 'i32'), '8': ('f16', 'half'),
+       '2': ('i16', 'i16'), '3': ('i16', 'i16')}
+
+
+def tess_gs(ds, ps, row_tess, row_key, prim):
+    """The geometry shader the shim adds behind tessellation when there is
+    none (0.99.0): a pass-through, one invocation a tessellated triangle (or
+    line or point, `prim` 'line' or 'point'), its vertices emitted in order as
+    one strip, so the
+    triangle, its winding and its leading vertex stay as they were. It writes
+    what the pixel shader `ps` reads, from the domain shader `ds`'s outputs
+    of the same semantic (SV_PrimitiveID, the patch's, from its own input),
+    and the key the split reads (DXR_TIER11_KEY at `row_key`, KEYA and KEYB
+    after it), the domain shader's DXR_TIER11_TESS at `row_tess` its input."""
+    dmd, _dep, dentry = _md(ds)
+    pmd, _pep, pentry = _md(ps)
+    dsig = split_args(dmd[int(dentry[2][1:])])
+    douts = split_args(dmd[int(dsig[1][1:])]) if dsig[1] != 'null' else []
+    psig = split_args(pmd[int(pentry[2][1:])])
+    pins = split_args(pmd[int(psig[0][1:])]) if psig[0] != 'null' else []
+    nv = {'line': 2, 'point': 1}.get(prim, 3)
+    nodes = []
+    memo = {}
+
+    def new(body):
+        nid = len(nodes)
+        nodes.append('!%d = !{%s}' % (nid, body))
+        return nid
+
+    def copy(md, n, src):
+        if (src, n) in memo:
+            return memo[(src, n)]
+        body = re.sub(r'!(\d+)', lambda m: '!%d' % copy(md, int(m.group(1)), src), md[n])
+        nid = new(body)
+        memo[(src, n)] = nid
+        return nid
+    vers = re.search(r'^!dx\.version = !\{!(\d+)\}', ds, re.M)
+    valv = re.search(r'^!dx\.valver = !\{!(\d+)\}', ds, re.M)
+    sm = re.search(r'^!\d+ = !\{!"ds", i32 (\d+), i32 (\d+)\}', ds, re.M)
+    n_ver = copy(dmd, int(vers.group(1)), 'd')
+    n_val = copy(dmd, int(valv.group(1)), 'd')
+    n_sm = new('!"gs", i32 %s, i32 %s' % (sm.group(1), sm.group(2)))
+    zero = new('i32 0')
+    ins, tid = [], None
+    for d in douts:
+        f = split_args(dmd[int(d[1:])])
+        if f[1] == '!"%s"' % TESS_SEMANTIC:
+            tid = int(f[0].split()[1])
+        ins.append(copy(dmd, int(d[1:]), 'd'))
+    if tid is None:
+        raise Unsupported('a domain shader without the shim\'s DXR_TIER11_TESS')
+    pid_in = len(ins)
+    ins.append(new('i32 %d, !"SV_PrimitiveID", i8 5, i8 10, !%d, i8 0, i32 1, i8 1, i32 -1, i8 -1, null'
+                   % (pid_in, zero)))
+    outs, copies, pid_out = [], [], None
+    for e in pins:
+        f = split_args(pmd[int(e[1:])])
+        kind = int(f[3].split()[1])
+        if kind in (12, 13, 14, 15):
+            continue   # made by the rasterizer: sample index, front face, coverage
+        if kind not in (0, 3, 4, 5, 6, 7, 10):
+            raise Unsupported('a pixel shader behind tessellation reading %s, which a geometry shader cannot write'
+                              % f[1])
+        oid = len(outs)
+        rows, cols = int(f[6].split()[1]), int(f[7].split()[1])
+        mask = new('i32 3, i32 %d' % ((1 << cols) - 1))
+        sem = copy(pmd, int(f[4][1:]), 'p')
+        outs.append(new(', '.join(['i32 %d' % oid, f[1], f[2], f[3], '!%d' % sem] + f[5:10] + ['!%d' % mask])))
+        if kind == 10:
+            pid_out = oid
+            continue
+        src = None
+        for d in douts:
+            g = split_args(dmd[int(d[1:])])
+            if g[1] == f[1] and dmd[int(g[4][1:])] == pmd[int(f[4][1:])]:
+                src = g
+        if src is None:
+            raise Unsupported('a pixel shader behind tessellation reading %s, which its domain shader does not '
+                              'write' % f[1])
+        if int(src[6].split()[1]) < rows or int(src[7].split()[1]) < cols or f[2].split()[1] not in _OV:
+            raise Unsupported('a pixel shader behind tessellation reading %s as its domain shader does not '
+                              'write it' % f[1])
+        copies.append((oid, int(src[0].split()[1]), rows, cols, _OV[f[2].split()[1]]))
+    kid = len(outs)
+    km = new('i32 3, i32 7')
+    for k, nm in enumerate((KEY_SEMANTIC, KEYA_SEMANTIC, KEYB_SEMANTIC)):
+        outs.append(new('i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 3, i32 %d, i8 0, !%d'
+                        % (kid + k, nm, zero, row_key + k, km)))
+    n_in = new(', '.join('!%d' % x for x in ins))
+    n_out = new(', '.join('!%d' % x for x in outs))
+    n_sig = new('!%d, !%d, null' % (n_in, n_out))
+    n_st = new('i32 %d, i32 %d, i32 1, i32 %d, i32 1' % (nv, nv, (1, 3, 5)[nv - 1]))
+    n_props = new('i32 0, i64 0, i32 1, !%d' % n_st)
+    n_ep = new('void ()* @main, !"main", !%d, null, !%d' % (n_sig, n_props))
+    li = '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)'
+    so = '; StoreOutput(outputSigId,rowIndex,colIndex,value)'
+    body = ['define void @main() {',
+            '  %sp.gp = call i32 @dx.op.primitiveID.i32(i32 108)  ; PrimitiveID()',
+            '  %%sp.gi = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 0)  %s' % (tid, li)]
+    body += _tess_words(tid, nv)
+    used = set([('i32', 'i32')])
+    for v in range(nv):
+        for oid, did, rows, cols, (ov, ty) in copies:
+            used.add((ov, ty))
+            for r in range(rows):
+                for c in range(cols):
+                    x = '%%sp.c%d.%d.%d.%d' % (v, oid, r, c)
+                    body += ['  %s = call %s @dx.op.loadInput.%s(i32 4, i32 %d, i32 %d, i8 %d, i32 %d)  %s'
+                             % (x, ty, ov, did, r, c, v, li),
+                             '  call void @dx.op.storeOutput.%s(i32 5, i32 %d, i32 %d, i8 %d, %s %s)  %s'
+                             % (ov, oid, r, c, ty, x, so)]
+        if pid_out is not None:
+            body.append('  call void @dx.op.storeOutput.i32(i32 5, i32 %d, i32 0, i8 0, i32 %%sp.gp)  %s'
+                        % (pid_out, so))
+        body += _key_stores(kid, ('%sp.gi', '%sp.gp', '%d' % v), True)
+        body.append('  call void @dx.op.emitStream(i32 97, i8 0)  ; EmitStream(streamId)')
+    body += ['  ret void', '}']
+    decls = []
+    for ov, ty in sorted(used):
+        decls += ['', '; Function Attrs: nounwind readnone',
+                  'declare %s @dx.op.loadInput.%s(i32, i32, i32, i8, i32) #0' % (ty, ov),
+                  '', '; Function Attrs: nounwind',
+                  'declare void @dx.op.storeOutput.%s(i32, i32, i32, i8, %s) #1' % (ov, ty)]
+    decls += ['', '; Function Attrs: nounwind readnone', 'declare i32 @dx.op.primitiveID.i32(i32) #0',
+              '', '; Function Attrs: nounwind', 'declare void @dx.op.emitStream(i32, i8) #1']
+    head = [l for l in ds.split('\n') if l.startswith('target ')]
+    return '\n'.join(head + [''] + body + decls + ['', 'attributes #0 = { nounwind readnone }',
+                                                    'attributes #1 = { nounwind }', '',
+                                                    '!dx.version = !{!%d}' % n_ver, '!dx.valver = !{!%d}' % n_val,
+                                                    '!dx.shaderModel = !{!%d}' % n_sm,
+                                                    '!dx.entryPoints = !{!%d}' % n_ep, ''] + nodes) + '\n'
+
+
+def gs_key(text, row_in, row_out, tess=False):
     """The geometry shader before a split pixel shader (0.98.0). Its
     primitives overlap at a pixel with one SV_PrimitiveID, and a pixel shader
     behind it can read SV_PrimitiveID only if it writes it, so it writes the
@@ -468,7 +641,10 @@ def gs_key(text, row_in, row_out):
     emit count (instance << 16 | emits so far), written before every emit. A
     triangle's nointerpolation values are its leading vertex's, triangle i of
     a strip's vertex i (measured, WARP and the 1070), so no two of its
-    triangles share a key."""
+    triangles share a key. Behind tessellation (0.99.0, `tess`) the instance
+    comes in the domain shader's DXR_TIER11_TESS at `row_in`, and the key goes
+    on with the triangle's three domain points in DXR_TIER11_KEYA and KEYB, the
+    rows after it: the patch's triangles share its SV_PrimitiveID."""
     if not re.search(r'^!\d+ = !\{!"gs", i32 \d+, i32 \d+\}', text, re.M):
         raise Unsupported('a geometry shader expected')
     md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
@@ -481,7 +657,7 @@ def gs_key(text, row_in, row_out):
     outs = split_args(md[int(sig[1][1:])]) if sig[1] != 'null' else []
     # Its state (tag 1 of its properties): input primitive, maximum vertices,
     # active streams, output topology, instances.
-    instances = 1
+    instances, nv = 1, 0
     if entry[4] != 'null':
         props = split_args(md[int(entry[4][1:])])
         for k in range(0, len(props) - 1, 2):
@@ -490,6 +666,9 @@ def gs_key(text, row_in, row_out):
                 if st[2] != 'i32 1':
                     raise Unsupported('a geometry shader writing a stream other than the first')
                 instances = int(st[4].split()[1])
+                nv = {'i32 1': 1, 'i32 2': 2, 'i32 3': 3}.get(st[0], 0)
+    if tess and not nv:
+        raise Unsupported('a geometry shader behind tessellation whose input is not a point, a line or a triangle')
     prim = None
     for e in ins:
         f = split_args(md[int(e[1:])])
@@ -498,20 +677,29 @@ def gs_key(text, row_in, row_out):
     nxt = max(md) + 1
     add = ['!%d = !{i32 0}' % nxt, '!%d = !{i32 3, i32 1}' % (nxt + 1), '!%d = !{i32 3, i32 7}' % (nxt + 2)]
     iid = len(ins)
-    add.append('!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 1, i32 %d, i8 0, !%d}'
-               % (nxt + 3, iid, INSTANCE_SEMANTIC, nxt, row_in, nxt + 1))
+    if tess:
+        add.append('!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 3, i32 %d, i8 0, !%d}'
+                   % (nxt + 3, iid, TESS_SEMANTIC, nxt, row_in, nxt + 2))
+    else:
+        add.append('!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 1, i32 %d, i8 0, !%d}'
+                   % (nxt + 3, iid, INSTANCE_SEMANTIC, nxt, row_in, nxt + 1))
     ins2 = ins + ['!%d' % (nxt + 3)]
     if prim is None:
         add.append('!%d = !{i32 %d, !"SV_PrimitiveID", i8 5, i8 10, !%d, i8 0, i32 1, i8 1, i32 -1, i8 -1, null}'
                    % (nxt + 4, iid + 1, nxt))
         ins2.append('!%d' % (nxt + 4))
     kid = len(outs)
-    add += ['!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 3, i32 %d, i8 0, !%d}'
-            % (nxt + 5, kid, KEY_SEMANTIC, nxt, row_out, nxt + 2),
-            '!%d = !{%s}' % (nxt + 6, ', '.join(ins2)),
-            '!%d = !{%s}' % (nxt + 7, ', '.join(outs + ['!%d' % (nxt + 5)])),
-            '!%d = !{%s}' % (nxt + 8, ', '.join(['!%d' % (nxt + 6), '!%d' % (nxt + 7)] + sig[2:]))]
-    text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['!%d' % (nxt + 8)] + entry[3:]))
+    names = [KEY_SEMANTIC] + ([KEYA_SEMANTIC, KEYB_SEMANTIC] if tess else [])
+    new = []
+    for k, nm in enumerate(names):
+        add.append('!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 3, i32 %d, i8 0, !%d}'
+                   % (nxt + 5 + k, kid + k, nm, nxt, row_out + k, nxt + 2))
+        new.append('!%d' % (nxt + 5 + k))
+    m = nxt + 5 + len(names)
+    add += ['!%d = !{%s}' % (m, ', '.join(ins2)),
+            '!%d = !{%s}' % (m + 1, ', '.join(outs + new)),
+            '!%d = !{%s}' % (m + 2, ', '.join(['!%d' % m, '!%d' % (m + 1)] + sig[2:]))]
+    text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['!%d' % (m + 2)] + entry[3:]))
     lines = [l for l in text.split('\n') if not l.startswith('!dx.viewIdState = ')]
     fi = next(k for k, l in enumerate(lines) if l.startswith('define void @'))
     at = fi + 1
@@ -525,15 +713,13 @@ def gs_key(text, row_in, row_out):
         '  %sp.gp = call i32 @dx.op.primitiveID.i32(i32 108)  ; PrimitiveID()',
         '  %sp.gg = call i32 @dx.op.gsInstanceID.i32(i32 100)  ; GSInstanceID()' if instances > 1
         else '  %sp.gg = add i32 0, 0',
-        '  %sp.gh = shl i32 %sp.gg, 16']
+        '  %sp.gh = shl i32 %sp.gg, 16'] + (_tess_words(iid, nv) if tess else [])
     out, n = [], 0
     for l in lines:
         if re.search(r'@dx\.op\.(emitStream|emitThenCutStream)\(i32 (97|99), ', l):
             out += ['  %%sp.gc%d = load i32, i32* %%sp.gc, align 4' % n,
                     '  %%sp.gs%d = or i32 %%sp.gh, %%sp.gc%d' % (n, n)]
-            for c, v in enumerate(('%sp.gi', '%sp.gp', '%%sp.gs%d' % n)):
-                out.append('  call void @dx.op.storeOutput.i32(i32 5, i32 %d, i32 0, i8 %d, i32 %s)  '
-                           '; StoreOutput(outputSigId,rowIndex,colIndex,value)' % (kid, c, v))
+            out += _key_stores(kid, ('%sp.gi', '%sp.gp', '%%sp.gs%d' % n), tess)
             out.append(l)
             out += ['  %%sp.gd%d = add i32 %%sp.gc%d, 1' % (n, n), '  store i32 %%sp.gd%d, i32* %%sp.gc, align 4' % n]
             n += 1
@@ -550,6 +736,117 @@ def gs_key(text, row_in, row_out):
             adds += ['', '; Function Attrs: ' + _ATTR_TEXT[d.rsplit(' ', 1)[1]], d]
     last = max(k for k, l in enumerate(lines) if l.startswith('declare ') or l == '}')
     lines[last + 1:last + 1] = adds
+    return _resolve_attrs('\n'.join(lines).rstrip('\n') + '\n' + '\n'.join(add) + '\n')
+
+
+TESS_SEMANTIC = 'DXR_TIER11_TESS'   # a domain shader's (0.99.0): instance, domain u and v
+KEYA_SEMANTIC = 'DXR_TIER11_KEYA'   # behind tessellation (0.99.0): the triangle's domain points
+KEYB_SEMANTIC = 'DXR_TIER11_KEYB'
+
+
+def _md(text):
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M)
+    return md, int(ep.group(1)), split_args(md[int(ep.group(1))])
+
+
+def _entry_name(entry):
+    return re.search(r'@("[^"]+"|[\w.$-]+)', entry[0]).group(0)
+
+
+def _insert_at_entry(lines, fname, new):
+    fi = next(k for k, l in enumerate(lines) if l.startswith('define void %s(' % fname))
+    at = fi + 1
+    if lines[at].endswith(':'):
+        at += 1
+    lines[at:at] = new
+
+
+def _declare(lines, decls):
+    adds = []
+    for key, d in decls:
+        used = any(key in l and not l.startswith('declare ') for l in lines)
+        if used and not any(l.startswith('declare ') and key in l for l in lines):
+            adds += ['', '; Function Attrs: ' + _ATTR_TEXT[d.rsplit(' ', 1)[1]], d]
+    last = max(k for k, l in enumerate(lines) if l.startswith('declare ') or l == '}')
+    lines[last + 1:last + 1] = adds
+
+
+def hs_inst(text, row_in, row_out):
+    """The hull shader before a split pixel shader (0.99.0): the draw's
+    instance through it, read from input control point 0 at `row_in` (the
+    vertex shader's DXR_TIER11_INSTANCE) and written to every output control
+    point at `row_out`, by its control point phase."""
+    if not re.search(r'^!\d+ = !\{!"hs", i32 \d+, i32 \d+\}', text, re.M):
+        raise Unsupported('a hull shader expected')
+    md, ep, entry = _md(text)
+    if entry[2] == 'null':
+        raise Unsupported('a hull shader with no signature')
+    sig = split_args(md[int(entry[2][1:])])
+    ins = split_args(md[int(sig[0][1:])]) if sig[0] != 'null' else []
+    outs = split_args(md[int(sig[1][1:])]) if sig[1] != 'null' else []
+    nxt = max(md) + 1
+    iid, oid = len(ins), len(outs)
+    add = ['!%d = !{i32 0}' % nxt, '!%d = !{i32 3, i32 1}' % (nxt + 1),
+           '!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 1, i32 %d, i8 0, !%d}'
+           % (nxt + 2, iid, INSTANCE_SEMANTIC, nxt, row_in, nxt + 1),
+           '!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 1, i32 %d, i8 0, !%d}'
+           % (nxt + 3, oid, INSTANCE_SEMANTIC, nxt, row_out, nxt + 1),
+           '!%d = !{%s}' % (nxt + 4, ', '.join(ins + ['!%d' % (nxt + 2)])),
+           '!%d = !{%s}' % (nxt + 5, ', '.join(outs + ['!%d' % (nxt + 3)])),
+           '!%d = !{%s}' % (nxt + 6, ', '.join(['!%d' % (nxt + 4), '!%d' % (nxt + 5)] + sig[2:]))]
+    text = _set_node(text, ep, ', '.join(entry[:2] + ['!%d' % (nxt + 6)] + entry[3:]))
+    lines = [l for l in text.split('\n') if not l.startswith('!dx.viewIdState = ')]
+    _insert_at_entry(lines, _entry_name(entry), [
+        '  %%sp.hi = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 0)  '
+        '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % iid,
+        '  call void @dx.op.storeOutput.i32(i32 5, i32 %d, i32 0, i8 0, i32 %%sp.hi)  '
+        '; StoreOutput(outputSigId,rowIndex,colIndex,value)' % oid])
+    _declare(lines, (('@dx.op.loadInput.i32(', 'declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #RQNONE'),
+                     ('@dx.op.storeOutput.i32(', 'declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) #RQNW')))
+    return _resolve_attrs('\n'.join(lines).rstrip('\n') + '\n' + '\n'.join(add) + '\n')
+
+
+def ds_tess(text, row_in, row_out):
+    """The domain shader before a split pixel shader (0.99.0): it writes a
+    uint3 DXR_TIER11_TESS at `row_out`, the draw's instance (control point
+    0's, the hull shader's at `row_in`) and its domain location's u and v as
+    bits. Every triangle of a patch has the patch's SV_PrimitiveID; its three
+    domain points tell it from the others (two triangles of one patch never
+    share all three), and (u, v) gives a point in every domain."""
+    if not re.search(r'^!\d+ = !\{!"ds", i32 \d+, i32 \d+\}', text, re.M):
+        raise Unsupported('a domain shader expected')
+    md, ep, entry = _md(text)
+    if entry[2] == 'null':
+        raise Unsupported('a domain shader with no signature')
+    sig = split_args(md[int(entry[2][1:])])
+    ins = split_args(md[int(sig[0][1:])]) if sig[0] != 'null' else []
+    outs = split_args(md[int(sig[1][1:])]) if sig[1] != 'null' else []
+    nxt = max(md) + 1
+    iid, oid = len(ins), len(outs)
+    add = ['!%d = !{i32 0}' % nxt, '!%d = !{i32 3, i32 1}' % (nxt + 1), '!%d = !{i32 3, i32 7}' % (nxt + 2),
+           '!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 1, i32 %d, i8 0, !%d}'
+           % (nxt + 3, iid, INSTANCE_SEMANTIC, nxt, row_in, nxt + 1),
+           '!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 3, i32 %d, i8 0, !%d}'
+           % (nxt + 4, oid, TESS_SEMANTIC, nxt, row_out, nxt + 2),
+           '!%d = !{%s}' % (nxt + 5, ', '.join(ins + ['!%d' % (nxt + 3)])),
+           '!%d = !{%s}' % (nxt + 6, ', '.join(outs + ['!%d' % (nxt + 4)])),
+           '!%d = !{%s}' % (nxt + 7, ', '.join(['!%d' % (nxt + 5), '!%d' % (nxt + 6)] + sig[2:]))]
+    text = _set_node(text, ep, ', '.join(entry[:2] + ['!%d' % (nxt + 7)] + entry[3:]))
+    lines = [l for l in text.split('\n') if not l.startswith('!dx.viewIdState = ')]
+    so = '; StoreOutput(outputSigId,rowIndex,colIndex,value)'
+    _insert_at_entry(lines, _entry_name(entry), [
+        '  %%sp.ti = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 0, i32 0)  '
+        '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % iid,
+        '  %sp.tu0 = call float @dx.op.domainLocation.f32(i32 105, i8 0)  ; DomainLocation(component)',
+        '  %sp.tv0 = call float @dx.op.domainLocation.f32(i32 105, i8 1)  ; DomainLocation(component)',
+        '  %sp.tu = bitcast float %sp.tu0 to i32', '  %sp.tv = bitcast float %sp.tv0 to i32',
+        '  call void @dx.op.storeOutput.i32(i32 5, i32 %d, i32 0, i8 0, i32 %%sp.ti)  %s' % (oid, so),
+        '  call void @dx.op.storeOutput.i32(i32 5, i32 %d, i32 0, i8 1, i32 %%sp.tu)  %s' % (oid, so),
+        '  call void @dx.op.storeOutput.i32(i32 5, i32 %d, i32 0, i8 2, i32 %%sp.tv)  %s' % (oid, so)])
+    _declare(lines, (('@dx.op.loadInput.i32(', 'declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #RQNONE'),
+                     ('@dx.op.storeOutput.i32(', 'declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) #RQNW'),
+                     ('@dx.op.domainLocation.f32(', 'declare float @dx.op.domainLocation.f32(i32, i8) #RQNONE')))
     return _resolve_attrs('\n'.join(lines).rstrip('\n') + '\n' + '\n'.join(add) + '\n')
 
 
@@ -646,11 +943,15 @@ def _ps_entry(text, outputs, cs_props=None):
     return text.rstrip('\n') + '\n' + '\n'.join(add) + '\n'
 
 
-def split(text, tightened=False, vsrows=0, gs=False):
-    if _pixel(text) and gs:
+def split(text, tightened=False, vsrows=0, gs=False, tess=False):
+    keyab = None
+    if _pixel(text) and (gs or tess):
         # Behind a geometry shader (0.98.0): `vsrows` are its outputs' rows.
-        text, pos_id, key_id, per_sample, inst_row = _ps_prepare_gs(text, vsrows)
+        # Behind tessellation (0.99.0) too: the triangle's domain points.
+        text, pos_id, key_id, per_sample, inst_row, ka, kb = _ps_prepare_gs(text, vsrows, tess)
         ps_inputs = (pos_id, None, None, key_id)
+        if tess:
+            keyab = (ka, kb)
     elif _pixel(text):
         text, pos_id, prim_id, inst_id, per_sample, inst_row = _ps_prepare(text, vsrows)
         ps_inputs = (pos_id, prim_id, inst_id, None)
@@ -662,6 +963,9 @@ def split(text, tightened=False, vsrows=0, gs=False):
     fn = m.functions[0]
     types = _type_names(text)
     ps = _pixel(text)
+    # The node's key dwords: behind tessellation (0.99.0) six more, the
+    # triangle's domain points.
+    pskey = _PS_KEY + (6 if keyab else 0)
     sm66 = _is_sm66(text) or (ps and re.search(r'^!\d+ = !\{!"ps", i32 6, i32 ([6-9])\}', text, re.M) is not None)
     # A pixel shader's query part runs in compute, 64 nodes a group.
     nt = (64, 1, 1) if ps else _numthreads(text)
@@ -687,10 +991,10 @@ def split(text, tightened=False, vsrows=0, gs=False):
         nothing."""
         t2 = None if tightened else _tighten(text)
         if t2 is not None and t2 != text:
-            return split(t2, True, vsrows, gs)
+            return split(t2, True, vsrows, gs, tess)
         t3 = _end_region(text)
         if t3 != text:
-            return split(t3, True, vsrows, gs)
+            return split(t3, True, vsrows, gs, tess)
         raise Unsupported(why)
     for l in qblocks:
         if S.label not in dom[l]:
@@ -783,7 +1087,7 @@ def split(text, tightened=False, vsrows=0, gs=False):
                 # Between the query's ops, not in its body: tightened (0.89.0).
                 t2 = None if tightened else _tighten(text)
                 if t2 is not None and t2 != text:
-                    return split(t2, True, vsrows, gs)
+                    return split(t2, True, vsrows, gs, tess)
                 raise Unsupported(bad)
 
     # What each part needs from before it: rebuilt, or stored and loaded.
@@ -1147,7 +1451,7 @@ def split(text, tightened=False, vsrows=0, gs=False):
         raw_load(o, '4', '%sp.cap')
         raw_load(o, '8', '%sp.mask')
         o += ['  %sp.m1 = shl i32 %sp.mask, 2', '  %%sp.nb = add i32 %%sp.m1, %d' % (_HDR + 4)]
-        stride = 4 * (K + _PS_KEY)
+        stride = 4 * (K + pskey)
         if which == 'Q':
             o.append('  %sp.tid = call i32 @dx.op.threadId.i32(i32 93, i32 0)  ; ThreadId(component)')
             o.append('  %sp.n1 = add i32 %sp.tid, 1')
@@ -1155,7 +1459,7 @@ def split(text, tightened=False, vsrows=0, gs=False):
             o += ['  %sp.q1 = icmp ult i32 %sp.n1, %sp.cnt', '  %sp.q2 = icmp ult i32 %sp.n1, %sp.cap',
                   '  %sp.q3 = and i1 %sp.q1, %sp.q2', '  %sp.n = select i1 %sp.q3, i32 %sp.n1, i32 0',
                   '  %%sp.s1 = mul i32 %%sp.n, %d' % stride, '  %sp.s2 = add i32 %sp.nb, %sp.s1',
-                  '  %%sp.tb = add i32 %%sp.s2, %d' % (4 * _PS_KEY)]
+                  '  %%sp.tb = add i32 %%sp.s2, %d' % (4 * pskey)]
             return
         if which == 'A':
             # Pass 0 counts the invocations, so the pool can be sized: the
@@ -1206,10 +1510,24 @@ def split(text, tightened=False, vsrows=0, gs=False):
               '  %sp.k3 = xor i32 %sp.k1, %sp.k2', '  %sp.k4 = xor i32 %sp.k3, %sp.kp',
               '  %sp.k6 = mul i32 %sp.ki, 83492791', '  %sp.k7 = xor i32 %sp.k4, %sp.k6',
               '  %sp.k8 = mul i32 %sp.kd, 50331653', '  %sp.k9 = xor i32 %sp.k7, %sp.k8',
-              '  %sp.k10 = mul i32 %sp.kq, 12582917', '  %sp.k11 = xor i32 %sp.k9, %sp.k10',
-              '  %sp.kh = and i32 %sp.k11, %sp.mask', '  %sp.k5 = shl i32 %sp.kh, 2',
-              '  %%sp.ho = add i32 %%sp.k5, %d' % _HDR]
+              '  %sp.k10 = mul i32 %sp.kq, 12582917', '  %sp.k11 = xor i32 %sp.k9, %sp.k10']
         keys = ('%sp.kx', '%sp.ky', '%sp.kp', '%sp.ks', '%sp.ki', '%sp.kd', '%sp.kq')
+        last = '%sp.k11'
+        if keyab:
+            # Behind tessellation (0.99.0): the triangle's domain points.
+            for t in range(6):
+                o.append('  %%sp.kt%d = call i32 @dx.op.loadInput.i32(i32 4, i32 %d, i32 0, i8 %d, i32 undef)  '
+                         '; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)' % (t, keyab[t // 3], t % 3))
+            # Their part of the hash apart (kw5), for helper nodes: a
+            # neighbour's hash is its own x and y with the rest as the lane's.
+            o += ['  %%sp.kz%d = mul i32 %%sp.kt%d, %d' % (t, t, _TESS_MUL[t]) for t in range(6)]
+            o.append('  %sp.kw1 = xor i32 %sp.kz0, %sp.kz1')
+            o += ['  %%sp.kw%d = xor i32 %%sp.kw%d, %%sp.kz%d' % (t, t - 1, t) for t in range(2, 6)]
+            o.append('  %sp.kwk = xor i32 %sp.k11, %sp.kw5')
+            last = '%sp.kwk'
+            keys = keys + tuple('%%sp.kt%d' % t for t in range(6))
+        o += ['  %%sp.kh = and i32 %s, %%sp.mask' % last, '  %sp.k5 = shl i32 %sp.kh, 2',
+              '  %%sp.ho = add i32 %%sp.k5, %d' % _HDR]
         if which == 'A':
             # A query in a loop (0.95.0): round 0 allocates the node, a later
             # round finds it by key, as B does, and resumes from it.
@@ -1221,7 +1539,7 @@ def split(text, tightened=False, vsrows=0, gs=False):
             atomic(o, '%sp.n0', 0, '0', '4' if helpers else '1')
             o += ['  %sp.ok = icmp ult i32 %sp.n0, %sp.cap', '  %sp.n = select i1 %sp.ok, i32 %sp.n0, i32 %sp.cap',
                   '  %%sp.s1 = mul i32 %%sp.n, %d' % stride, '  %sp.nd = add i32 %sp.nb, %sp.s1',
-                  '  %s = add i32 %%sp.nd, %d' % (tb, 4 * _PS_KEY)]
+                  '  %s = add i32 %%sp.nd, %d' % (tb, 4 * pskey)]
             for k, v in enumerate(keys):
                 a = fresh('a'); o.append('  %s = add i32 %%sp.nd, %d' % (a, 4 * k))
                 raw_store(o, a, v)
@@ -1260,15 +1578,18 @@ def split(text, tightened=False, vsrows=0, gs=False):
               '  %%%s = and i1 %%%s, %s' % (n('e3'), n('e2'), eqs[3]),
               '  %%%s = and i1 %%%s, %s' % (n('e4'), n('e3'), eqs[4]),
               '  %%%s = and i1 %%%s, %s' % (n('e5'), n('e4'), eqs[5]),
-              '  %%%s = and i1 %%%s, %s' % (n('e6'), n('e5'), eqs[6]),
-              '  br i1 %%%s, label %%%s, label %%%s' % (n('e6'), n('bz'), n('bc')), '', '%s:' % n('bc')]
+              '  %%%s = and i1 %%%s, %s' % (n('e6'), n('e5'), eqs[6])]
+        for k in range(7, len(keys)):
+            o.append('  %%%s = and i1 %%%s, %s' % (n('e%d' % k), n('e%d' % (k - 1)), eqs[k]))
+        o += ['  br i1 %%%s, label %%%s, label %%%s' % (n('e%d' % (len(keys) - 1)), n('bz'), n('bc')), '',
+              '%s:' % n('bc')]
         a = fresh('a'); o.append('  %s = add i32 %%%s, %d' % (a, n('nd'), 4 * len(keys)))
         raw_load(o, a, '%' + n('bx'))
         o += ['  br label %%%s' % n('bl'), '', '%s:' % n('bz'),
               '  %%%s = phi i32 [ 0, %%%s ], [ %%%s, %%%s ]' % (n('bf'), n('bl'), n('bn'), n('bk')),
               '  %%%s = mul i32 %%%s, %d' % (n('s3'), n('bf'), stride),
               '  %%%s = add i32 %%sp.nb, %%%s' % (n('s4'), n('s3')),
-              '  %%%s = add i32 %%%s, %d' % (n('tb'), n('s4'), 4 * _PS_KEY)]
+              '  %%%s = add i32 %%%s, %d' % (n('tb'), n('s4'), 4 * pskey)]
 
     def prologue(o, which='A'):
         if ps:
@@ -1520,7 +1841,7 @@ def split(text, tightened=False, vsrows=0, gs=False):
                 '[ %s, %%%s ]' % (hblocks.get(p, {}).get(w, '0'), p) for p in preds)))
         for w in words:
             put(o, w, '%%sp.hw%d' % w)
-        stride = 4 * (K + _PS_KEY)
+        stride = 4 * (K + pskey)
         for j in (1, 2, 3):
             q, h = j - 1, '%%sp.hn%d' % j
             o += ['  %sx = call float @dx.op.quadOp.f32(i32 123, float %%sp.px, i8 %d)  ; QuadOp(value,op)' % (h, q),
@@ -1529,13 +1850,18 @@ def split(text, tightened=False, vsrows=0, gs=False):
                   '  %s1 = mul i32 %skx, 73856093' % (h, h), '  %s2 = mul i32 %sky, 19349663' % (h, h),
                   '  %s3 = xor i32 %s1, %s2' % (h, h, h), '  %s4 = xor i32 %s3, %%sp.kp' % (h, h),
                   '  %s7 = xor i32 %s4, %%sp.k6' % (h, h), '  %s9 = xor i32 %s7, %%sp.k8' % (h, h),
-                  '  %sb = xor i32 %s9, %%sp.k10' % (h, h),
-                  '  %sh = and i32 %sb, %%sp.mask' % (h, h), '  %s5 = shl i32 %sh, 2' % (h, h),
+                  '  %sb = xor i32 %s9, %%sp.k10' % (h, h)]
+            hl = '%sb' % h
+            if keyab:
+                o += ['  %sw = xor i32 %s, %%sp.kw5' % (h, hl)]
+                hl = '%sw' % h
+            o += ['  %sh = and i32 %s, %%sp.mask' % (h, hl), '  %s5 = shl i32 %sh, 2' % (h, h),
                   '  %so = add i32 %s5, %d' % (h, h, _HDR), '  %sm = add i32 %%sp.n0, %d' % (h, j),
                   '  %sok = icmp ult i32 %sm, %%sp.cap' % (h, h),
                   '  %sn = select i1 %sok, i32 %sm, i32 %%sp.cap' % (h, h, h),
                   '  %ss = mul i32 %sn, %d' % (h, h, stride), '  %sd = add i32 %%sp.nb, %ss' % (h, h)]
-            keys = ('%skx' % h, '%sky' % h, '%sp.kp', '%sp.ks', '%sp.ki', '%sp.kd', '%sp.kq')
+            keys = ('%skx' % h, '%sky' % h, '%sp.kp', '%sp.ks', '%sp.ki', '%sp.kd', '%sp.kq') + (
+                tuple('%%sp.kt%d' % t for t in range(6)) if keyab else ())
             for k, v in enumerate(keys):
                 a = fresh('a'); o.append('  %s = add i32 %sd, %d' % (a, h, 4 * k))
                 raw_store(o, a, v)
@@ -1543,7 +1869,7 @@ def split(text, tightened=False, vsrows=0, gs=False):
             atomic(o, '%sp' % h, 8, '%sl' % h, '%sn' % h)
             a = fresh('a'); o.append('  %s = add i32 %sd, %d' % (a, h, 4 * len(keys)))
             raw_store(o, a, '%sp' % h)
-            o.append('  %st = add i32 %sd, %d' % (h, h, 4 * _PS_KEY))
+            o.append('  %st = add i32 %sd, %d' % (h, h, 4 * pskey))
             for w in words:
                 v = '%sw%d' % (h, w)
                 o.append('  %s = call i32 @dx.op.quadOp.i32(i32 123, i32 %%sp.hw%d, i8 %d)  ; QuadOp(value,op)'

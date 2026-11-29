@@ -269,6 +269,15 @@ static ComPtr<ID3D12Resource> Upload(Gpu& g, const void* data, size_t n) {
 
 static std::string g_psFile;
 static std::string g_gsFile;   // --gs (0.98.0): a geometry shader between the VS and the PS
+// --hs, --ds (0.99.0): tessellation between them, each triangle of the draw a
+// patch of three control points.
+static std::string g_hsFile, g_dsFile;
+// --replay ctl.bin --cs f.hlsl (0.99.0): an oracle for what WARP cannot draw
+// as the 1070 does (isolines: WARP drew only the horizontal line of each
+// patch). ctl.bin is the 1070's own image of a query-free pixel shader that
+// writes what the RayQuery one reads (each pixel's winning fragment); the
+// compute shader runs the query for every drawn pixel of it, in place.
+static std::string g_replayIn, g_csFile;
 
 static std::string ReadText(const std::string& path) {
     std::string s;
@@ -442,9 +451,51 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     HR(g.dev->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs)), "rs");
 
     Dxc dxc; dxc.init();
+    if (!g_replayIn.empty()) {
+        std::vector<char> img(kW * kH * 16);
+        FILE* fi = std::fopen(g_replayIn.c_str(), "rb");
+        if (!fi || std::fread(img.data(), 1, img.size(), fi) != img.size())
+            throw std::runtime_error("cannot read " + g_replayIn);
+        std::fclose(fi);
+        auto up = Upload(g, img.data(), img.size());
+        auto buf = Buffer(g.dev.Get(), img.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        g.list->CopyBufferRegion(buf.Get(), 0, up.Get(), 0, img.size());
+        Barrier(g.list.Get(), buf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        auto cs = dxc.compile(ReadText(g_csFile), L"cs_6_5");
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+        cd.pRootSignature = rs.Get();
+        cd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+        ComPtr<ID3D12PipelineState> pc;
+        HR(g.dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pc)), "CreateComputePipelineState (replay)");
+        const UINT wh2[2] = { kW, kH };
+        g.list->SetPipelineState(pc.Get());
+        g.list->SetComputeRootSignature(rs.Get());
+        g.list->SetComputeRootShaderResourceView(0, tlas->GetGPUVirtualAddress());
+        g.list->SetComputeRootUnorderedAccessView(1, buf->GetGPUVirtualAddress());
+        g.list->SetComputeRoot32BitConstants(2, 2, wh2, 0);
+        g.list->Dispatch((kW * kH + 63) / 64, 1, 1);
+        Barrier(g.list.Get(), buf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        auto rb = Buffer(g.dev.Get(), img.size(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        g.list->CopyBufferRegion(rb.Get(), 0, buf.Get(), 0, img.size());
+        g.flush();
+        void* p = nullptr;
+        HR(rb->Map(0, nullptr, &p), "map replay");
+        FILE* fo = std::fopen(outPath, "wb");
+        if (!fo) throw std::runtime_error("cannot write the output");
+        std::fwrite(p, 1, img.size(), fo);
+        std::fclose(fo);
+        rb->Unmap(0, nullptr);
+        std::printf("[%s] replayed %s through %s into %s\n", warp ? "warp" : "hw", g_replayIn.c_str(),
+                    g_csFile.c_str(), outPath);
+        return 0;
+    }
     auto vs = dxc.compile(g_inst > 1 ? kVSInst : kVS, L"vs_6_5");
     ComPtr<IDxcBlob> gs;
     if (!g_gsFile.empty()) gs = dxc.compile(ReadText(g_gsFile), L"gs_6_5");
+    ComPtr<IDxcBlob> hs, dsh;
+    if (!g_hsFile.empty()) hs = dxc.compile(ReadText(g_hsFile), L"hs_6_5");
+    if (!g_dsFile.empty()) dsh = dxc.compile(ReadText(g_dsFile), L"ds_6_5");
     D3D12_INPUT_ELEMENT_DESC ie{ "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,
                                  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
     auto pso = [&](ID3DBlob*, IDxcBlob* ps, bool colour, bool depthWrite) {
@@ -452,6 +503,8 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         d.pRootSignature = rs.Get();
         d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
         if (gs) d.GS = { gs->GetBufferPointer(), gs->GetBufferSize() };
+        if (hs) d.HS = { hs->GetBufferPointer(), hs->GetBufferSize() };
+        if (dsh) d.DS = { dsh->GetBufferPointer(), dsh->GetBufferSize() };
         d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
         d.BlendState.RenderTarget[0].RenderTargetWriteMask = colour ? D3D12_COLOR_WRITE_ENABLE_ALL : 0;
         d.SampleMask = 0xFFFFFFFF;
@@ -462,7 +515,7 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         d.DepthStencilState.DepthWriteMask = depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
         d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
         d.InputLayout = { &ie, 1 };
-        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.PrimitiveTopologyType = hs ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.NumRenderTargets = 1;
         d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
         d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
@@ -485,6 +538,8 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
             ID3D12RootSignature* r = d.pRootSignature;
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, r);
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d.VS);
+            if (d.HS.pShaderBytecode) ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, d.HS);
+            if (d.DS.pShaderBytecode) ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, d.DS);
             if (d.GS.pShaderBytecode) ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS);
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS);
             ADD(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, d.InputLayout);
@@ -544,7 +599,8 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         g.list->OMSetRenderTargets(1, &rtvh, FALSE, &dsvh);
         g.list->RSSetViewports(1, &vp);
         g.list->RSSetScissorRects(1, &sc);
-        g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g.list->IASetPrimitiveTopology(hs ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST
+                                          : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         g.list->IASetVertexBuffers(0, 1, &vbv);
         if (g_indirect) {
             if (g_indexed) g.list->IASetIndexBuffer(&ibv);
@@ -651,6 +707,10 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--nokey") nokey = true;
             if (std::string(argv[i]) == "--ps" && i + 1 < argc) g_psFile = argv[++i];
             if (std::string(argv[i]) == "--gs" && i + 1 < argc) g_gsFile = argv[++i];
+            if (std::string(argv[i]) == "--hs" && i + 1 < argc) g_hsFile = argv[++i];
+            if (std::string(argv[i]) == "--ds" && i + 1 < argc) g_dsFile = argv[++i];
+            if (std::string(argv[i]) == "--replay" && i + 1 < argc) g_replayIn = argv[++i];
+            if (std::string(argv[i]) == "--cs" && i + 1 < argc) g_csFile = argv[++i];
             if (std::string(argv[i]) == "--inst" && i + 1 < argc) g_inst = (UINT)std::atoi(argv[++i]);
             if (std::string(argv[i]) == "--indirect") g_indirect = true;
             if (std::string(argv[i]) == "--stream") g_stream = true;

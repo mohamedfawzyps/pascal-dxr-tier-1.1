@@ -71,3 +71,4 @@ phase6/cases/vs/*.ll
 phase6/cases/*.dxil
 phase6/cases/hand/*.dxil
 phase6/cases/gs/*.ll
+phase6/cases/tess/*.ll

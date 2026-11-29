@@ -1,4 +1,4 @@
-// The split at a query (0.84.0): split.py in phase5/rewriter says what this
+﻿// The split at a query (0.84.0): split.py in phase5/rewriter says what this
 // does and why; this is its port, held byte-identical.
 #include "split.h"
 
@@ -699,10 +699,10 @@ std::string EndRegion(const std::string& text) {
     return Join(out);
 }
 
-SplitResult SplitAtQueryImpl(const std::string& text, bool tightened, int vsRows, bool gsMode);
+SplitResult SplitAtQueryImpl(const std::string& text, bool tightened, int vsRows, bool gsMode, bool tess);
 
-SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode) {
-    return SplitAtQueryImpl(text, false, vsRows, gsMode);
+SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool tess) {
+    return SplitAtQueryImpl(text, false, vsRows, gsMode, tess);
 }
 
 namespace {
@@ -784,7 +784,8 @@ int SigRows(std::map<int, std::string>& md, const std::vector<std::string>& elem
 // split.py's _ps_prepare_gs (0.98.0): behind a geometry shader the key is its
 // DXR_TIER11_KEY, added past the pixel shader's inputs and the geometry
 // shader's outputs (`gsRows`); SV_PrimitiveID is not added.
-bool PsPrepareGs(std::string& text, int gsRows, int* pos, int* key, int* row, bool* perSample, std::string* why) {
+bool PsPrepareGs(std::string& text, int gsRows, int* pos, int* key, int* row, bool* perSample, std::string* why,
+                 bool tess = false, int* keya = nullptr, int* keyb = nullptr) {
     auto md = Md(text);
     const int ep = EntryId(text);
     const auto entry = llm::SplitArgs(md[ep]);
@@ -800,28 +801,37 @@ bool PsPrepareGs(std::string& text, int gsRows, int* pos, int* key, int* row, bo
         const auto f = llm::SplitArgs(md[std::stoi(e.substr(1))]);
         if (f[1] == "!\"SV_Position\"") *pos = std::stoi(Field2(f[0]));
         if (f[1] == keyName) { *key = std::stoi(Field2(f[0])); *row = std::stoi(Field2(f[8])); }
+        if (keya && f[1] == "!\"DXR_TIER11_KEYA\"") *keya = std::stoi(Field2(f[0]));
+        if (keyb && f[1] == "!\"DXR_TIER11_KEYB\"") *keyb = std::stoi(Field2(f[0]));
         const std::string interp = Field2(f[5]);
         if (interp == "6" || interp == "7") *perSample = true;
     }
     if (*pos < 0) { *why = "a pixel shader that does not read SV_Position"; return false; }
     if (*key < 0) {
         const int r = (std::max)(SigRows(md, ins), gsRows);
-        if (r > 31) { *why = "a pixel shader whose stages pass 32 rows already"; return false; }
+        if (r > (tess ? 29 : 31)) { *why = "a pixel shader whose stages pass 32 rows already"; return false; }
         *row = r;
         const int nxt = md.rbegin()->first + 1;
         auto n = [](int v) { return "!" + std::to_string(v); };
         *key = (int)ins.size();
+        std::vector<std::string> names = { "DXR_TIER11_KEY" };
+        if (tess) { names.push_back("DXR_TIER11_KEYA"); names.push_back("DXR_TIER11_KEYB"); }
+        std::vector<std::string> add = { n(nxt) + " = !{i32 0}", n(nxt + 1) + " = !{i32 3, i32 7}" };
         std::vector<std::string> in2 = ins;
-        in2.push_back(n(nxt + 2));
-        std::vector<std::string> sig2 = { n(nxt + 3) };
+        for (size_t k = 0; k < names.size(); ++k) {
+            add.push_back(n(nxt + 2 + (int)k) + " = !{i32 " + std::to_string(*key + (int)k) + ", !\"" + names[k] +
+                          "\", i8 5, i8 0, " + n(nxt) + ", i8 1, i32 1, i8 3, i32 " + std::to_string(r + (int)k) +
+                          ", i8 0, " + n(nxt + 1) + "}");
+            in2.push_back(n(nxt + 2 + (int)k));
+        }
+        if (tess) { *keya = *key + 1; *keyb = *key + 2; }
+        const int m = nxt + 2 + (int)names.size();
+        std::vector<std::string> sig2 = { n(m) };
         sig2.insert(sig2.end(), sig.begin() + 1, sig.end());
-        const std::vector<std::string> add = {
-            n(nxt) + " = !{i32 0}", n(nxt + 1) + " = !{i32 3, i32 7}",
-            n(nxt + 2) + " = !{i32 " + std::to_string(*key) + ", !\"DXR_TIER11_KEY\", i8 5, i8 0, " + n(nxt) +
-                ", i8 1, i32 1, i8 3, i32 " + std::to_string(r) + ", i8 0, " + n(nxt + 1) + "}",
-            n(nxt + 3) + " = !{" + JoinArgs(in2) + "}", n(nxt + 4) + " = !{" + JoinArgs(sig2) + "}" };
+        add.push_back(n(m) + " = !{" + JoinArgs(in2) + "}");
+        add.push_back(n(m + 1) + " = !{" + JoinArgs(sig2) + "}");
         std::vector<std::string> entry2(entry.begin(), entry.begin() + 2);
-        entry2.push_back(n(nxt + 4));
+        entry2.push_back(n(m + 1));
         entry2.insert(entry2.end(), entry.begin() + 3, entry.end());
         text = RStripNl(SetNode(text, ep, JoinArgs(entry2))) + "\n" + Join(add) + "\n";
     }
@@ -960,13 +970,123 @@ int InRows(const std::string& text) {
     return SigRows(md, llm::SplitArgs(md[std::stoi(sig[0].substr(1))]));
 }
 
+// A hull shader's output primitive (0.99.0), field 5 of its state (tag 3 of
+// its properties): 1 point, 2 line, 3 and 4 triangle (clockwise, counter); 0
+// if it has none.
+int HsOutputPrimitive(const std::string& text) {
+    auto md = Md(text);
+    const int ep = EntryId(text);
+    if (ep < 0) return 0;
+    const auto entry = llm::SplitArgs(md[ep]);
+    if (entry.size() < 5 || entry[4] == "null") return 0;
+    const auto props = llm::SplitArgs(md[std::stoi(entry[4].substr(1))]);
+    for (size_t k = 0; k + 1 < props.size(); k += 2)
+        if (props[k] == "i32 3") {
+            const auto st = llm::SplitArgs(md[std::stoi(props[k + 1].substr(1))]);
+            if (st.size() > 5) return std::stoi(Field2(st[5]));
+        }
+    return 0;
+}
+
 const char* const kKeySemantic = "DXR_TIER11_KEY";
+const char* const kTessSemantic = "DXR_TIER11_TESS";   // a domain shader's (0.99.0): instance, u, v
+const char* const kKeyASemantic = "DXR_TIER11_KEYA";   // behind tessellation (0.99.0): domain points
+const char* const kKeyBSemantic = "DXR_TIER11_KEYB";
+const char* const kLi = "; LoadInput(inputSigId,rowIndex,colIndex,gsVertexAxis)";
+const char* const kSo = "; StoreOutput(outputSigId,rowIndex,colIndex,value)";
+
+namespace {
+
+// split.py's _tess_words: a geometry shader's three domain points (0.99.0),
+// from its vertices' DXR_TIER11_TESS (element `tid`), zeros past a line's two.
+std::vector<std::string> TessWords(int tid, int nv) {
+    std::vector<std::string> o;
+    for (int v = 0; v < 3; ++v)
+        for (int c = 1; c <= 2; ++c) {
+            const std::string x = std::string("  %sp.") + (c == 1 ? "gu" : "gv") + std::to_string(v);
+            if (v < nv)
+                o.push_back(x + " = call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(tid) + ", i32 0, i8 " +
+                            std::to_string(c) + ", i32 " + std::to_string(v) + ")  " + kLi);
+            else
+                o.push_back(x + " = add i32 0, 0");
+        }
+    return o;
+}
+
+// split.py's _key_stores: KEY at element `kid`, behind tessellation KEYA and
+// KEYB after it.
+std::vector<std::string> KeyStores(int kid, const std::vector<std::string>& key, bool tess) {
+    std::vector<std::vector<std::string>> rows = { key };
+    if (tess) {
+        rows.push_back({ "%sp.gu0", "%sp.gv0", "%sp.gu1" });
+        rows.push_back({ "%sp.gv1", "%sp.gu2", "%sp.gv2" });
+    }
+    std::vector<std::string> o;
+    for (size_t e = 0; e < rows.size(); ++e)
+        for (size_t c = 0; c < rows[e].size(); ++c)
+            o.push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(kid + (int)e) +
+                        ", i32 0, i8 " + std::to_string(c) + ", i32 " + rows[e][c] + ")  " + kSo);
+    return o;
+}
+
+// split.py's _declare: the declarations a rewrite uses and the module lacks.
+void Declare(std::vector<std::string>& lines, const std::vector<std::pair<std::string, std::string>>& decls) {
+    std::vector<std::string> adds;
+    for (const auto& kd : decls) {
+        bool used = false, declared = false;
+        for (const auto& l : lines) {
+            if (l.find(kd.first) == std::string::npos) continue;
+            if (StartsWith(l, "declare ")) declared = true;
+            else used = true;
+        }
+        if (used && !declared) {
+            adds.push_back("");
+            adds.push_back("; Function Attrs: " + AttrText(kd.second.substr(kd.second.rfind(' ') + 1)));
+            adds.push_back(kd.second);
+        }
+    }
+    size_t last = 0;
+    for (size_t k = 0; k < lines.size(); ++k)
+        if (StartsWith(lines[k], "declare ") || lines[k] == "}") last = k;
+    lines.insert(lines.begin() + last + 1, adds.begin(), adds.end());
+}
+
+bool HasShaderModel(const std::string& text, const char* kind) {
+    const std::regex re(std::string(R"RX(^!\d+ = !\{!")RX") + kind + R"RX(", i32 \d+, i32 \d+\})RX");
+    for (const auto& l : llm::SplitLines(text))
+        if (std::regex_search(l, re)) return true;
+    return false;
+}
+
+// split.py's _entry_name and _insert_at_entry.
+bool InsertAtEntry(std::vector<std::string>& lines, const std::string& entry0, const std::vector<std::string>& add) {
+    static const std::regex kName(R"RX(@("[^"]+"|[\w.$-]+))RX");
+    std::smatch m;
+    if (!std::regex_search(entry0, m, kName)) return false;
+    const std::string pre = "define void " + m[0].str() + "(";
+    size_t fi = 0;
+    while (fi < lines.size() && !StartsWith(lines[fi], pre)) ++fi;
+    if (fi == lines.size()) return false;
+    size_t at = fi + 1;
+    if (at < lines.size() && !lines[at].empty() && lines[at].back() == ':') ++at;
+    lines.insert(lines.begin() + at, add.begin(), add.end());
+    return true;
+}
+
+std::vector<std::string> SigList(std::map<int, std::string>& md, const std::string& ref) {
+    if (ref == "null") return {};
+    return llm::SplitArgs(md[std::stoi(ref.substr(1))]);
+}
+
+}  // namespace
 
 // split.py's gs_key (0.98.0): the geometry shader before a split pixel
 // shader, writing DXR_TIER11_KEY (instance, input primitive, GS instance <<
 // 16 | emits so far) at `rowOut` before every emit, the instance read from
-// the vertex shader's DXR_TIER11_INSTANCE at `rowIn`.
-bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, std::string* why) {
+// the vertex shader's DXR_TIER11_INSTANCE at `rowIn`. Behind tessellation
+// (0.99.0) the instance comes in the domain shader's DXR_TIER11_TESS, and the
+// key goes on with the triangle's domain points in KEYA and KEYB.
+bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, std::string* why, bool tess) {
     static const std::regex kGs(R"RX(^!\d+ = !\{!"gs", i32 \d+, i32 \d+\})RX");
     bool gs = false;
     for (const auto& l : llm::SplitLines(text0))
@@ -980,7 +1100,7 @@ bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, st
     std::vector<std::string> ins, outs;
     if (sig[0] != "null") ins = llm::SplitArgs(md[std::stoi(sig[0].substr(1))]);
     if (sig[1] != "null") outs = llm::SplitArgs(md[std::stoi(sig[1].substr(1))]);
-    int instances = 1;
+    int instances = 1, nv = 0;
     if (entry[4] != "null") {
         const auto props = llm::SplitArgs(md[std::stoi(entry[4].substr(1))]);
         for (size_t k = 0; k + 1 < props.size(); k += 2)
@@ -988,7 +1108,12 @@ bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, st
                 const auto st = llm::SplitArgs(md[std::stoi(props[k + 1].substr(1))]);
                 if (st[2] != "i32 1") { *why = "a geometry shader writing a stream other than the first"; return false; }
                 instances = std::stoi(Field2(st[4]));
+                nv = st[0] == "i32 1" ? 1 : st[0] == "i32 2" ? 2 : st[0] == "i32 3" ? 3 : 0;
             }
+    }
+    if (tess && !nv) {
+        *why = "a geometry shader behind tessellation whose input is not a point, a line or a triangle";
+        return false;
     }
     int prim = -1;
     for (const auto& e : ins) {
@@ -1000,8 +1125,13 @@ bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, st
     std::vector<std::string> add = { n(nxt) + " = !{i32 0}", n(nxt + 1) + " = !{i32 3, i32 1}",
                                      n(nxt + 2) + " = !{i32 3, i32 7}" };
     const int iid = (int)ins.size();
-    add.push_back(n(nxt + 3) + " = !{i32 " + std::to_string(iid) + ", !\"" + kInstanceSemantic + "\", i8 5, i8 0, " +
-                  n(nxt) + ", i8 1, i32 1, i8 1, i32 " + std::to_string(rowIn) + ", i8 0, " + n(nxt + 1) + "}");
+    if (tess)
+        add.push_back(n(nxt + 3) + " = !{i32 " + std::to_string(iid) + ", !\"" + kTessSemantic + "\", i8 5, i8 0, " +
+                      n(nxt) + ", i8 1, i32 1, i8 3, i32 " + std::to_string(rowIn) + ", i8 0, " + n(nxt + 2) + "}");
+    else
+        add.push_back(n(nxt + 3) + " = !{i32 " + std::to_string(iid) + ", !\"" + kInstanceSemantic +
+                      "\", i8 5, i8 0, " + n(nxt) + ", i8 1, i32 1, i8 1, i32 " + std::to_string(rowIn) + ", i8 0, " +
+                      n(nxt + 1) + "}");
     std::vector<std::string> ins2 = ins;
     ins2.push_back(n(nxt + 3));
     if (prim < 0) {
@@ -1010,17 +1140,23 @@ bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, st
         ins2.push_back(n(nxt + 4));
     }
     const int kid = (int)outs.size();
+    std::vector<std::string> names = { kKeySemantic };
+    if (tess) { names.push_back(kKeyASemantic); names.push_back(kKeyBSemantic); }
     std::vector<std::string> outs2 = outs;
-    outs2.push_back(n(nxt + 5));
-    std::vector<std::string> sig2 = { n(nxt + 6), n(nxt + 7) };
+    for (size_t k = 0; k < names.size(); ++k) {
+        add.push_back(n(nxt + 5 + (int)k) + " = !{i32 " + std::to_string(kid + (int)k) + ", !\"" + names[k] +
+                      "\", i8 5, i8 0, " + n(nxt) + ", i8 1, i32 1, i8 3, i32 " + std::to_string(rowOut + (int)k) +
+                      ", i8 0, " + n(nxt + 2) + "}");
+        outs2.push_back(n(nxt + 5 + (int)k));
+    }
+    const int m = nxt + 5 + (int)names.size();
+    std::vector<std::string> sig2 = { n(m), n(m + 1) };
     sig2.insert(sig2.end(), sig.begin() + 2, sig.end());
-    add.push_back(n(nxt + 5) + " = !{i32 " + std::to_string(kid) + ", !\"" + kKeySemantic + "\", i8 5, i8 0, " +
-                  n(nxt) + ", i8 1, i32 1, i8 3, i32 " + std::to_string(rowOut) + ", i8 0, " + n(nxt + 2) + "}");
-    add.push_back(n(nxt + 6) + " = !{" + JoinArgs(ins2) + "}");
-    add.push_back(n(nxt + 7) + " = !{" + JoinArgs(outs2) + "}");
-    add.push_back(n(nxt + 8) + " = !{" + JoinArgs(sig2) + "}");
+    add.push_back(n(m) + " = !{" + JoinArgs(ins2) + "}");
+    add.push_back(n(m + 1) + " = !{" + JoinArgs(outs2) + "}");
+    add.push_back(n(m + 2) + " = !{" + JoinArgs(sig2) + "}");
     std::vector<std::string> entry2(entry.begin(), entry.begin() + 2);
-    entry2.push_back(n(nxt + 8));
+    entry2.push_back(n(m + 2));
     entry2.insert(entry2.end(), entry.begin() + 3, entry.end());
     std::vector<std::string> lines;
     for (const auto& l : llm::SplitLines(SetNode(text0, ep, JoinArgs(entry2))))
@@ -1030,7 +1166,7 @@ bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, st
     if (fi == lines.size()) { *why = "a geometry shader with no function"; return false; }
     size_t at = fi + 1;
     if (at < lines.size() && !lines[at].empty() && lines[at].back() == ':') ++at;
-    lines.insert(lines.begin() + at, {
+    std::vector<std::string> init = {
         "  %sp.gc = alloca i32, align 4",
         "  store i32 0, i32* %sp.gc, align 4",
         "  %sp.gi = call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(iid) +
@@ -1038,7 +1174,9 @@ bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, st
         "  %sp.gp = call i32 @dx.op.primitiveID.i32(i32 108)  ; PrimitiveID()",
         instances > 1 ? "  %sp.gg = call i32 @dx.op.gsInstanceID.i32(i32 100)  ; GSInstanceID()"
                       : "  %sp.gg = add i32 0, 0",
-        "  %sp.gh = shl i32 %sp.gg, 16" });
+        "  %sp.gh = shl i32 %sp.gg, 16" };
+    if (tess) for (const auto& l : TessWords(iid, nv)) init.push_back(l);
+    lines.insert(lines.begin() + at, init.begin(), init.end());
     static const std::regex kEmit(R"RX(@dx\.op\.(emitStream|emitThenCutStream)\(i32 (97|99), )RX");
     std::vector<std::string> o2;
     int ne = 0;
@@ -1047,10 +1185,7 @@ bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, st
             const std::string k = std::to_string(ne);
             o2.push_back("  %sp.gc" + k + " = load i32, i32* %sp.gc, align 4");
             o2.push_back("  %sp.gs" + k + " = or i32 %sp.gh, %sp.gc" + k);
-            const std::string vals[3] = { "%sp.gi", "%sp.gp", "%sp.gs" + k };
-            for (int c = 0; c < 3; ++c)
-                o2.push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(kid) + ", i32 0, i8 " +
-                             std::to_string(c) + ", i32 " + vals[c] + ")  ; StoreOutput(outputSigId,rowIndex,colIndex,value)");
+            for (const auto& st : KeyStores(kid, { "%sp.gi", "%sp.gp", "%sp.gs" + k }, tess)) o2.push_back(st);
             o2.push_back(l);
             o2.push_back("  %sp.gd" + k + " = add i32 %sp.gc" + k + ", 1");
             o2.push_back("  store i32 %sp.gd" + k + ", i32* %sp.gc, align 4");
@@ -1087,6 +1222,292 @@ bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, st
     std::string err;
     *out = ResolveAttrs(RStripNl(Join(lines)) + "\n" + Join(add) + "\n", &err);
     if (!err.empty()) { *why = err; return false; }
+    return true;
+}
+
+// split.py's hs_inst (0.99.0): the hull shader before a split pixel shader,
+// the draw's instance through it, from input control point 0 at `rowIn` to
+// every output control point at `rowOut`.
+bool HsInst(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why) {
+    if (!HasShaderModel(text, "hs")) { *why = "a hull shader expected"; return false; }
+    auto md = Md(text);
+    const int ep = EntryId(text);
+    const auto entry = llm::SplitArgs(md[ep]);
+    if (entry[2] == "null") { *why = "a hull shader with no signature"; return false; }
+    const auto sig = llm::SplitArgs(md[std::stoi(entry[2].substr(1))]);
+    const auto ins = SigList(md, sig[0]), outs = SigList(md, sig[1]);
+    const int nxt = md.rbegin()->first + 1;
+    auto n = [](int v) { return "!" + std::to_string(v); };
+    const int iid = (int)ins.size(), oid = (int)outs.size();
+    auto ins2 = ins, outs2 = outs;
+    ins2.push_back(n(nxt + 2));
+    outs2.push_back(n(nxt + 3));
+    std::vector<std::string> sig2 = { n(nxt + 4), n(nxt + 5) };
+    sig2.insert(sig2.end(), sig.begin() + 2, sig.end());
+    const std::vector<std::string> add = {
+        n(nxt) + " = !{i32 0}", n(nxt + 1) + " = !{i32 3, i32 1}",
+        n(nxt + 2) + " = !{i32 " + std::to_string(iid) + ", !\"" + kInstanceSemantic + "\", i8 5, i8 0, " + n(nxt) +
+            ", i8 1, i32 1, i8 1, i32 " + std::to_string(rowIn) + ", i8 0, " + n(nxt + 1) + "}",
+        n(nxt + 3) + " = !{i32 " + std::to_string(oid) + ", !\"" + kInstanceSemantic + "\", i8 5, i8 0, " + n(nxt) +
+            ", i8 1, i32 1, i8 1, i32 " + std::to_string(rowOut) + ", i8 0, " + n(nxt + 1) + "}",
+        n(nxt + 4) + " = !{" + JoinArgs(ins2) + "}", n(nxt + 5) + " = !{" + JoinArgs(outs2) + "}",
+        n(nxt + 6) + " = !{" + JoinArgs(sig2) + "}" };
+    std::vector<std::string> entry2(entry.begin(), entry.begin() + 2);
+    entry2.push_back(n(nxt + 6));
+    entry2.insert(entry2.end(), entry.begin() + 3, entry.end());
+    std::vector<std::string> lines;
+    for (const auto& l : llm::SplitLines(SetNode(text, ep, JoinArgs(entry2))))
+        if (!StartsWith(l, "!dx.viewIdState = ")) lines.push_back(l);
+    if (!InsertAtEntry(lines, entry[0], {
+            "  %sp.hi = call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(iid) + ", i32 0, i8 0, i32 0)  " +
+                kLi,
+            "  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(oid) + ", i32 0, i8 0, i32 %sp.hi)  " +
+                kSo })) {
+        *why = "a hull shader whose entry function is not found";
+        return false;
+    }
+    Declare(lines, { { "@dx.op.loadInput.i32(", "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #RQNONE" },
+                     { "@dx.op.storeOutput.i32(", "declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) #RQNW" } });
+    std::string err;
+    *out = ResolveAttrs(RStripNl(Join(lines)) + "\n" + Join(add) + "\n", &err);
+    if (!err.empty()) { *why = err; return false; }
+    return true;
+}
+
+// split.py's ds_tess (0.99.0): the domain shader before a split pixel shader,
+// writing a uint3 DXR_TIER11_TESS at `rowOut`: the draw's instance (the hull
+// shader's at `rowIn`) and its domain location's u and v as bits.
+bool DsTess(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why) {
+    if (!HasShaderModel(text, "ds")) { *why = "a domain shader expected"; return false; }
+    auto md = Md(text);
+    const int ep = EntryId(text);
+    const auto entry = llm::SplitArgs(md[ep]);
+    if (entry[2] == "null") { *why = "a domain shader with no signature"; return false; }
+    const auto sig = llm::SplitArgs(md[std::stoi(entry[2].substr(1))]);
+    const auto ins = SigList(md, sig[0]), outs = SigList(md, sig[1]);
+    const int nxt = md.rbegin()->first + 1;
+    auto n = [](int v) { return "!" + std::to_string(v); };
+    const int iid = (int)ins.size(), oid = (int)outs.size();
+    auto ins2 = ins, outs2 = outs;
+    ins2.push_back(n(nxt + 3));
+    outs2.push_back(n(nxt + 4));
+    std::vector<std::string> sig2 = { n(nxt + 5), n(nxt + 6) };
+    sig2.insert(sig2.end(), sig.begin() + 2, sig.end());
+    const std::vector<std::string> add = {
+        n(nxt) + " = !{i32 0}", n(nxt + 1) + " = !{i32 3, i32 1}", n(nxt + 2) + " = !{i32 3, i32 7}",
+        n(nxt + 3) + " = !{i32 " + std::to_string(iid) + ", !\"" + kInstanceSemantic + "\", i8 5, i8 0, " + n(nxt) +
+            ", i8 1, i32 1, i8 1, i32 " + std::to_string(rowIn) + ", i8 0, " + n(nxt + 1) + "}",
+        n(nxt + 4) + " = !{i32 " + std::to_string(oid) + ", !\"" + kTessSemantic + "\", i8 5, i8 0, " + n(nxt) +
+            ", i8 1, i32 1, i8 3, i32 " + std::to_string(rowOut) + ", i8 0, " + n(nxt + 2) + "}",
+        n(nxt + 5) + " = !{" + JoinArgs(ins2) + "}", n(nxt + 6) + " = !{" + JoinArgs(outs2) + "}",
+        n(nxt + 7) + " = !{" + JoinArgs(sig2) + "}" };
+    std::vector<std::string> entry2(entry.begin(), entry.begin() + 2);
+    entry2.push_back(n(nxt + 7));
+    entry2.insert(entry2.end(), entry.begin() + 3, entry.end());
+    std::vector<std::string> lines;
+    for (const auto& l : llm::SplitLines(SetNode(text, ep, JoinArgs(entry2))))
+        if (!StartsWith(l, "!dx.viewIdState = ")) lines.push_back(l);
+    const std::string o = std::to_string(oid);
+    if (!InsertAtEntry(lines, entry[0], {
+            "  %sp.ti = call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(iid) + ", i32 0, i8 0, i32 0)  " +
+                kLi,
+            "  %sp.tu0 = call float @dx.op.domainLocation.f32(i32 105, i8 0)  ; DomainLocation(component)",
+            "  %sp.tv0 = call float @dx.op.domainLocation.f32(i32 105, i8 1)  ; DomainLocation(component)",
+            "  %sp.tu = bitcast float %sp.tu0 to i32", "  %sp.tv = bitcast float %sp.tv0 to i32",
+            "  call void @dx.op.storeOutput.i32(i32 5, i32 " + o + ", i32 0, i8 0, i32 %sp.ti)  " + kSo,
+            "  call void @dx.op.storeOutput.i32(i32 5, i32 " + o + ", i32 0, i8 1, i32 %sp.tu)  " + kSo,
+            "  call void @dx.op.storeOutput.i32(i32 5, i32 " + o + ", i32 0, i8 2, i32 %sp.tv)  " + kSo })) {
+        *why = "a domain shader whose entry function is not found";
+        return false;
+    }
+    Declare(lines, { { "@dx.op.loadInput.i32(", "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #RQNONE" },
+                     { "@dx.op.storeOutput.i32(", "declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) #RQNW" },
+                     { "@dx.op.domainLocation.f32(", "declare float @dx.op.domainLocation.f32(i32, i8) #RQNONE" } });
+    std::string err;
+    *out = ResolveAttrs(RStripNl(Join(lines)) + "\n" + Join(add) + "\n", &err);
+    if (!err.empty()) { *why = err; return false; }
+    return true;
+}
+
+// split.py's tess_gs (0.99.0): the pass-through geometry shader the shim adds
+// behind tessellation when there is none, one invocation a tessellated
+// triangle (or line, `nv` 2, or point, 1), its vertices emitted in order as one strip, writing
+// what the pixel shader `ps` reads from the domain shader `ds`'s outputs of
+// the same semantic, and the key.
+bool TessGs(const std::string& ds, const std::string& ps, int rowTess, int rowKey, int nv, std::string* out,
+            std::string* why) {
+    (void)rowTess;   // the domain shader's DXR_TIER11_TESS is found by name
+    auto dmd = Md(ds), pmd = Md(ps);
+    const auto dentry = llm::SplitArgs(dmd[EntryId(ds)]);
+    const auto pentry = llm::SplitArgs(pmd[EntryId(ps)]);
+    if (dentry[2] == "null" || pentry[2] == "null") { *why = "a stage behind tessellation with no signature"; return false; }
+    const auto dsig = llm::SplitArgs(dmd[std::stoi(dentry[2].substr(1))]);
+    const auto douts = SigList(dmd, dsig[1]);
+    const auto psig = llm::SplitArgs(pmd[std::stoi(pentry[2].substr(1))]);
+    const auto pins = SigList(pmd, psig[0]);
+    std::vector<std::string> nodes;
+    std::map<std::pair<char, int>, int> memo;
+    auto newNode = [&](const std::string& body) {
+        nodes.push_back("!" + std::to_string(nodes.size()) + " = !{" + body + "}");
+        return (int)nodes.size() - 1;
+    };
+    std::function<int(std::map<int, std::string>&, int, char)> copy = [&](std::map<int, std::string>& md, int nid,
+                                                                          char src) -> int {
+        auto it = memo.find({ src, nid });
+        if (it != memo.end()) return it->second;
+        static const std::regex kRef(R"(!(\d+))");
+        const std::string b = md[nid];
+        std::string body;
+        size_t pos = 0;
+        for (std::sregex_iterator r(b.begin(), b.end(), kRef), e; r != e; ++r) {
+            body += b.substr(pos, r->position() - pos);
+            body += "!" + std::to_string(copy(md, std::stoi((*r)[1].str()), src));
+            pos = r->position() + r->length();
+        }
+        body += b.substr(pos);
+        const int id = newNode(body);
+        memo[{ src, nid }] = id;
+        return id;
+    };
+    static const std::regex kVer(R"(^!dx\.version = !\{!(\d+)\})"), kVal(R"(^!dx\.valver = !\{!(\d+)\})");
+    static const std::regex kSm(R"RX(^!\d+ = !\{!"ds", i32 (\d+), i32 (\d+)\})RX");
+    int ver = -1, val = -1;
+    std::string smMaj, smMin;
+    std::vector<std::string> head;
+    for (const auto& l : llm::SplitLines(ds)) {
+        std::smatch m;
+        if (std::regex_search(l, m, kVer)) ver = std::stoi(m[1].str());
+        if (std::regex_search(l, m, kVal)) val = std::stoi(m[1].str());
+        if (smMaj.empty() && std::regex_search(l, m, kSm)) { smMaj = m[1].str(); smMin = m[2].str(); }
+        if (StartsWith(l, "target ")) head.push_back(l);
+    }
+    if (ver < 0 || val < 0 || smMaj.empty()) { *why = "a domain shader expected"; return false; }
+    const int nVer = copy(dmd, ver, 'd');
+    const int nVal = copy(dmd, val, 'd');
+    const int nSm = newNode("!\"gs\", i32 " + smMaj + ", i32 " + smMin);
+    const int zero = newNode("i32 0");
+    std::vector<int> ins;
+    int tid = -1;
+    for (const auto& d : douts) {
+        const auto f = llm::SplitArgs(dmd[std::stoi(d.substr(1))]);
+        if (f[1] == std::string("!\"") + kTessSemantic + "\"") tid = std::stoi(Field2(f[0]));
+        ins.push_back(copy(dmd, std::stoi(d.substr(1)), 'd'));
+    }
+    if (tid < 0) { *why = "a domain shader without the shim's DXR_TIER11_TESS"; return false; }
+    const int pidIn = (int)ins.size();
+    ins.push_back(newNode("i32 " + std::to_string(pidIn) + ", !\"SV_PrimitiveID\", i8 5, i8 10, !" +
+                          std::to_string(zero) + ", i8 0, i32 1, i8 1, i32 -1, i8 -1, null"));
+    static const std::map<std::string, std::pair<std::string, std::string>> kOv = {
+        { "9", { "f32", "float" } }, { "4", { "i32", "i32" } }, { "5", { "i32", "i32" } },
+        { "8", { "f16", "half" } }, { "2", { "i16", "i16" } }, { "3", { "i16", "i16" } } };
+    struct Copy { int oid, did, rows, cols; std::pair<std::string, std::string> ov; };
+    std::vector<int> outs;
+    std::vector<Copy> copies;
+    int pidOut = -1;
+    for (const auto& e : pins) {
+        const auto f = llm::SplitArgs(pmd[std::stoi(e.substr(1))]);
+        const int kind = std::stoi(Field2(f[3]));
+        if (kind >= 12 && kind <= 15) continue;   // made by the rasterizer
+        if (!(kind == 0 || (kind >= 3 && kind <= 7) || kind == 10)) {
+            *why = "a pixel shader behind tessellation reading " + f[1] + ", which a geometry shader cannot write";
+            return false;
+        }
+        const int oid = (int)outs.size();
+        const int rows = std::stoi(Field2(f[6])), cols = std::stoi(Field2(f[7]));
+        const int mask = newNode("i32 3, i32 " + std::to_string((1 << cols) - 1));
+        const int sem = copy(pmd, std::stoi(f[4].substr(1)), 'p');
+        std::vector<std::string> el = { "i32 " + std::to_string(oid), f[1], f[2], f[3], "!" + std::to_string(sem) };
+        el.insert(el.end(), f.begin() + 5, f.begin() + 10);
+        el.push_back("!" + std::to_string(mask));
+        outs.push_back(newNode(JoinArgs(el)));
+        if (kind == 10) { pidOut = oid; continue; }
+        const std::vector<std::string>* src = nullptr;
+        std::vector<std::string> g, found;
+        for (const auto& d : douts) {
+            g = llm::SplitArgs(dmd[std::stoi(d.substr(1))]);
+            if (g[1] == f[1] && dmd[std::stoi(g[4].substr(1))] == pmd[std::stoi(f[4].substr(1))]) found = g;
+        }
+        if (!found.empty()) src = &found;
+        if (!src) {
+            *why = "a pixel shader behind tessellation reading " + f[1] + ", which its domain shader does not write";
+            return false;
+        }
+        const auto ov = kOv.find(Field2(f[2]));
+        if (std::stoi(Field2(found[6])) < rows || std::stoi(Field2(found[7])) < cols || ov == kOv.end()) {
+            *why = "a pixel shader behind tessellation reading " + f[1] + " as its domain shader does not write it";
+            return false;
+        }
+        copies.push_back({ oid, std::stoi(Field2(found[0])), rows, cols, ov->second });
+    }
+    const int kid = (int)outs.size();
+    const int km = newNode("i32 3, i32 7");
+    const char* const keyNames[3] = { kKeySemantic, kKeyASemantic, kKeyBSemantic };
+    for (int k = 0; k < 3; ++k)
+        outs.push_back(newNode("i32 " + std::to_string(kid + k) + ", !\"" + keyNames[k] + "\", i8 5, i8 0, !" +
+                               std::to_string(zero) + ", i8 1, i32 1, i8 3, i32 " + std::to_string(rowKey + k) +
+                               ", i8 0, !" + std::to_string(km)));
+    auto refs = [](const std::vector<int>& v) {
+        std::vector<std::string> o;
+        for (int x : v) o.push_back("!" + std::to_string(x));
+        return JoinArgs(o);
+    };
+    const int nIn = newNode(refs(ins));
+    const int nOut = newNode(refs(outs));
+    const int nSig = newNode("!" + std::to_string(nIn) + ", !" + std::to_string(nOut) + ", null");
+    if (nv < 1 || nv > 3) { *why = "a tessellated primitive that is not a point, a line or a triangle"; return false; }
+    const int nSt = newNode("i32 " + std::to_string(nv) + ", i32 " + std::to_string(nv) + ", i32 1, i32 " +
+                            std::to_string(nv == 1 ? 1 : nv == 2 ? 3 : 5) + ", i32 1");
+    const int nProps = newNode("i32 0, i64 0, i32 1, !" + std::to_string(nSt));
+    const int nEp = newNode("void ()* @main, !\"main\", !" + std::to_string(nSig) + ", null, !" +
+                            std::to_string(nProps));
+    std::vector<std::string> body = {
+        "define void @main() {", "  %sp.gp = call i32 @dx.op.primitiveID.i32(i32 108)  ; PrimitiveID()",
+        "  %sp.gi = call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(tid) + ", i32 0, i8 0, i32 0)  " +
+            kLi };
+    for (const auto& l : TessWords(tid, nv)) body.push_back(l);
+    std::set<std::pair<std::string, std::string>> used = { { "i32", "i32" } };
+    for (int v = 0; v < nv; ++v) {
+        for (const auto& c : copies) {
+            used.insert(c.ov);
+            for (int r = 0; r < c.rows; ++r)
+                for (int col = 0; col < c.cols; ++col) {
+                    const std::string x = "%sp.c" + std::to_string(v) + "." + std::to_string(c.oid) + "." +
+                                          std::to_string(r) + "." + std::to_string(col);
+                    body.push_back("  " + x + " = call " + c.ov.second + " @dx.op.loadInput." + c.ov.first +
+                                   "(i32 4, i32 " + std::to_string(c.did) + ", i32 " + std::to_string(r) + ", i8 " +
+                                   std::to_string(col) + ", i32 " + std::to_string(v) + ")  " + kLi);
+                    body.push_back("  call void @dx.op.storeOutput." + c.ov.first + "(i32 5, i32 " +
+                                   std::to_string(c.oid) + ", i32 " + std::to_string(r) + ", i8 " +
+                                   std::to_string(col) + ", " + c.ov.second + " " + x + ")  " + kSo);
+                }
+        }
+        if (pidOut >= 0)
+            body.push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(pidOut) +
+                           ", i32 0, i8 0, i32 %sp.gp)  " + kSo);
+        for (const auto& l : KeyStores(kid, { "%sp.gi", "%sp.gp", std::to_string(v) }, true)) body.push_back(l);
+        body.push_back("  call void @dx.op.emitStream(i32 97, i8 0)  ; EmitStream(streamId)");
+    }
+    body.push_back("  ret void");
+    body.push_back("}");
+    std::vector<std::string> all = head;
+    all.push_back("");
+    all.insert(all.end(), body.begin(), body.end());
+    for (const auto& u : used) {
+        all.insert(all.end(), { "", "; Function Attrs: nounwind readnone",
+                                "declare " + u.second + " @dx.op.loadInput." + u.first + "(i32, i32, i32, i8, i32) #0",
+                                "", "; Function Attrs: nounwind",
+                                "declare void @dx.op.storeOutput." + u.first + "(i32, i32, i32, i8, " + u.second +
+                                    ") #1" });
+    }
+    all.insert(all.end(), { "", "; Function Attrs: nounwind readnone", "declare i32 @dx.op.primitiveID.i32(i32) #0",
+                            "", "; Function Attrs: nounwind", "declare void @dx.op.emitStream(i32, i8) #1", "",
+                            "attributes #0 = { nounwind readnone }", "attributes #1 = { nounwind }", "",
+                            "!dx.version = !{!" + std::to_string(nVer) + "}",
+                            "!dx.valver = !{!" + std::to_string(nVal) + "}",
+                            "!dx.shaderModel = !{!" + std::to_string(nSm) + "}",
+                            "!dx.entryPoints = !{!" + std::to_string(nEp) + "}", "" });
+    all.insert(all.end(), nodes.begin(), nodes.end());
+    *out = Join(all) + "\n";
     return true;
 }
 
@@ -1173,14 +1594,16 @@ bool InstanceVs(const std::string& text, int row, std::string* out, std::string*
     return true;
 }
 
-SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRows, bool gsMode) {
+SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRows, bool gsMode, bool tess) {
     SplitResult res;
     std::string text = text0;
-    int psPos = -1, psPrim = -1, psInst = -1, instRow = 0, psKey = -1;
+    int psPos = -1, psPrim = -1, psInst = -1, instRow = 0, psKey = -1, keyA = -1, keyB = -1;
     bool perSample = false;
-    // Behind a geometry shader (0.98.0) `vsRows` are its outputs' rows.
-    if (Pixel(text) && gsMode) {
-        if (!PsPrepareGs(text, vsRows, &psPos, &psKey, &instRow, &perSample, &res.error)) return res;
+    // Behind a geometry shader (0.98.0) `vsRows` are its outputs' rows; behind
+    // tessellation (0.99.0) the key has the triangle's domain points too.
+    if (Pixel(text) && (gsMode || tess)) {
+        if (!PsPrepareGs(text, vsRows, &psPos, &psKey, &instRow, &perSample, &res.error, tess, &keyA, &keyB))
+            return res;
     } else if (Pixel(text) &&
                !PsPrepare(text, vsRows, &psPos, &psPrim, &psInst, &instRow, &perSample, &res.error)) {
         return res;
@@ -1191,6 +1614,9 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     const llm::Function& fn = m.functions[0];
     const auto types = SplitTypeNames(text);
     const bool ps = Pixel(text);
+    // The node's key dwords: behind tessellation (0.99.0) six more, the
+    // triangle's domain points.
+    const unsigned pskey = kPsKey + (tess ? 6u : 0u);
     static const std::regex kPs66(R"RX(^!\d+ = !\{!"ps", i32 6, i32 ([6-9])\})RX");
     bool ps66 = false;
     if (ps)
@@ -1235,10 +1661,10 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     auto retry = [&](const std::string& why) {
         if (!tightened) {
             const std::string t2 = Tighten(text);
-            if (t2 != text) return SplitAtQueryImpl(t2, true, vsRows, gsMode);
+            if (t2 != text) return SplitAtQueryImpl(t2, true, vsRows, gsMode, tess);
         }
         const std::string t3 = EndRegion(text);
-        if (t3 != text) return SplitAtQueryImpl(t3, true, vsRows, gsMode);
+        if (t3 != text) return SplitAtQueryImpl(t3, true, vsRows, gsMode, tess);
         SplitResult r;
         r.error = why;
         return r;
@@ -1346,7 +1772,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                 // Between the query's ops, not in its body: tightened (0.89.0).
                 if (!tightened) {
                     const std::string t2 = Tighten(text);
-                    if (t2 != text) return SplitAtQueryImpl(t2, true, vsRows, gsMode);
+                    if (t2 != text) return SplitAtQueryImpl(t2, true, vsRows, gsMode, tess);
                 }
                 res.error = bad;
                 return res;
@@ -1831,13 +2257,16 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     const bool poison10 = pz && std::atoi(pz) == 10;
     // =15 (0.98.0): the same for the emit behind a geometry shader.
     const bool poison15 = pz && std::atoi(pz) == 15;
+    // =16 (0.99.0): the same for the triangle's domain points behind
+    // tessellation, so a triangle can take another of its patch's nodes.
+    const bool poison16 = pz && std::atoi(pz) == 16;
     // A pixel shader's node (0.91.0), split.py's ps_prologue.
     auto psPrologue = [&](std::vector<std::string>& o, char which) {
         rawLoad(o, "4", "%sp.cap");
         rawLoad(o, "8", "%sp.mask");
         push(o, { "  %sp.m1 = shl i32 %sp.mask, 2", "  %sp.nb = add i32 %sp.m1, " + std::to_string(kHdr + 4) });
-        const std::string stride = std::to_string(4 * (K + kPsKey));
-        const std::string kf = std::to_string(4 * kPsKey);
+        const std::string stride = std::to_string(4 * (K + pskey));
+        const std::string kf = std::to_string(4 * pskey);
         if (which == 'Q') {
             o.push_back("  %sp.tid = call i32 @dx.op.threadId.i32(i32 93, i32 0)  ; ThreadId(component)");
             o.push_back("  %sp.n1 = add i32 %sp.tid, 1");
@@ -1906,11 +2335,34 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                   poison10 ? "  %sp.k8 = mul i32 0, 50331653" : "  %sp.k8 = mul i32 %sp.kd, 50331653",
                   "  %sp.k9 = xor i32 %sp.k7, %sp.k8",
                   poison15 ? "  %sp.k10 = mul i32 0, 12582917" : "  %sp.k10 = mul i32 %sp.kq, 12582917",
-                  "  %sp.k11 = xor i32 %sp.k9, %sp.k10",
-                  "  %sp.kh = and i32 %sp.k11, %sp.mask", "  %sp.k5 = shl i32 %sp.kh, 2",
+                  "  %sp.k11 = xor i32 %sp.k9, %sp.k10" });
+        std::vector<std::string> keys = { "%sp.kx", "%sp.ky", "%sp.kp", "%sp.ks", "%sp.ki", "%sp.kd", "%sp.kq" };
+        std::string last = "%sp.k11";
+        if (tess) {
+            // Behind tessellation (0.99.0): the triangle's domain points.
+            static const unsigned kMul[6] = { 40503u, 92821u, 69069u, 1103515245u, 134775813u, 22695477u };
+            for (int t = 0; t < 6; ++t)
+                o.push_back("  %sp.kt" + std::to_string(t) + " = call i32 @dx.op.loadInput.i32(i32 4, i32 " +
+                            std::to_string(t < 3 ? keyA : keyB) + ", i32 0, i8 " + std::to_string(t % 3) +
+                            ", i32 undef)" + li);
+            // Their part of the hash apart (kw5), for helper nodes: a
+            // neighbour's hash is its own x and y with the rest as the lane's.
+            for (int t = 0; t < 6; ++t) {
+                const std::string ts = std::to_string(t);
+                o.push_back("  %sp.kz" + ts + " = mul i32 " + (poison16 ? std::string("0") : "%sp.kt" + ts) + ", " +
+                            std::to_string(kMul[t]));
+            }
+            o.push_back("  %sp.kw1 = xor i32 %sp.kz0, %sp.kz1");
+            for (int t = 2; t < 6; ++t)
+                o.push_back("  %sp.kw" + std::to_string(t) + " = xor i32 %sp.kw" + std::to_string(t - 1) + ", %sp.kz" +
+                            std::to_string(t));
+            o.push_back("  %sp.kwk = xor i32 %sp.k11, %sp.kw5");
+            last = "%sp.kwk";
+            for (int t = 0; t < 6; ++t) keys.push_back("%sp.kt" + std::to_string(t));
+        }
+        push(o, { "  %sp.kh = and i32 " + last + ", %sp.mask", "  %sp.k5 = shl i32 %sp.kh, 2",
                   "  %sp.ho = add i32 %sp.k5, " + std::to_string(kHdr) });
-        static const char* keys[] = { "%sp.kx", "%sp.ky", "%sp.kp", "%sp.ks", "%sp.ki", "%sp.kd", "%sp.kq" };
-        const int nkeys = 7;
+        const int nkeys = (int)keys.size();
         const std::string nextOff = std::to_string(4 * nkeys);
         // The lookup, its names through `n` (0.95.0): B's are sp.bl, sp.tb and so
         // on; a later round's A finds its node the same way.
@@ -1942,8 +2394,12 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                       "  %" + n("e3") + " = and i1 %" + n("e2") + ", " + eqs[3],
                       "  %" + n("e4") + " = and i1 %" + n("e3") + ", " + instEq,
                       "  %" + n("e5") + " = and i1 %" + n("e4") + ", " + drawEq,
-                      "  %" + n("e6") + " = and i1 %" + n("e5") + ", " + emitEq,
-                      "  br i1 %" + n("e6") + ", label %" + n("bz") + ", label %" + n("bc"), "", n("bc") + ":" });
+                      "  %" + n("e6") + " = and i1 %" + n("e5") + ", " + emitEq });
+            for (int k = 7; k < nkeys; ++k)
+                o.push_back("  %" + n(("e" + std::to_string(k)).c_str()) + " = and i1 %" +
+                            n(("e" + std::to_string(k - 1)).c_str()) + ", " + (poison16 ? std::string("true") : eqs[k]));
+            push(o, { "  br i1 %" + n(("e" + std::to_string(nkeys - 1)).c_str()) + ", label %" + n("bz") +
+                          ", label %" + n("bc"), "", n("bc") + ":" });
             const std::string a = fresh("a");
             o.push_back("  " + a + " = add i32 %" + n("nd") + ", " + nextOff);
             rawLoad(o, a, "%" + n("bx"));
@@ -2506,7 +2962,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             o.push_back("  %sp.hw" + std::to_string(w) + " = phi i32 " + ins);
         }
         for (unsigned w : words) put(o, w, "%sp.hw" + std::to_string(w));
-        const std::string stride = std::to_string(4 * (K + kPsKey));
+        const std::string stride = std::to_string(4 * (K + pskey));
         // DXR_TIER11_SPLITPOISON=12, for the suite: no helper nodes written,
         // so a helper lane finds none, as before 0.94.0.
         const bool poison12 = pz && std::atoi(pz) == 12;
@@ -2521,16 +2977,24 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                      "  " + h + "3 = xor i32 " + h + "1, " + h + "2",
                      "  " + h + "4 = xor i32 " + h + "3, " + (poison8 ? std::string("0") : std::string("%sp.kp")),
                      "  " + h + "7 = xor i32 " + h + "4, %sp.k6", "  " + h + "9 = xor i32 " + h + "7, %sp.k8",
-                     "  " + h + "b = xor i32 " + h + "9, %sp.k10",
-                     "  " + h + "h = and i32 " + h + "b, %sp.mask", "  " + h + "5 = shl i32 " + h + "h, 2",
+                     "  " + h + "b = xor i32 " + h + "9, %sp.k10" })
+                o.push_back(l);
+            std::string hl = h + "b";
+            if (tess) {
+                o.push_back("  " + h + "w = xor i32 " + hl + ", %sp.kw5");
+                hl = h + "w";
+            }
+            for (const std::string& l : {
+                     "  " + h + "h = and i32 " + hl + ", %sp.mask", "  " + h + "5 = shl i32 " + h + "h, 2",
                      "  " + h + "o = add i32 " + h + "5, " + std::to_string(kHdr),
                      "  " + h + "m = add i32 %sp.n0, " + std::to_string(j),
                      "  " + h + "ok = icmp ult i32 " + h + "m, %sp.cap",
                      "  " + h + "n = select i1 " + h + "ok, i32 " + h + "m, i32 %sp.cap",
                      "  " + h + "s = mul i32 " + h + "n, " + stride, "  " + h + "d = add i32 %sp.nb, " + h + "s" })
                 o.push_back(l);
-            const std::string keys[] = { h + "kx", h + "ky", "%sp.kp", "%sp.ks", "%sp.ki", "%sp.kd", "%sp.kq" };
-            for (int k = 0; k < 7; ++k) {
+            std::vector<std::string> keys = { h + "kx", h + "ky", "%sp.kp", "%sp.ks", "%sp.ki", "%sp.kd", "%sp.kq" };
+            if (tess) for (int t = 0; t < 6; ++t) keys.push_back("%sp.kt" + std::to_string(t));
+            for (size_t k = 0; k < keys.size(); ++k) {
                 const std::string a = fresh("a");
                 o.push_back("  " + a + " = add i32 " + h + "d, " + std::to_string(4 * k));
                 rawStore(o, a, keys[k]);
@@ -2538,9 +3002,9 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             o.push_back("  " + h + "l = select i1 " + h + "ok, i32 " + h + "o, i32 20");
             atomic(o, h + "p", 8, h + "l", h + "n");
             const std::string a = fresh("a");
-            o.push_back("  " + a + " = add i32 " + h + "d, " + std::to_string(4 * 7));
+            o.push_back("  " + a + " = add i32 " + h + "d, " + std::to_string(4 * keys.size()));
             rawStore(o, a, h + "p");
-            o.push_back("  " + h + "t = add i32 " + h + "d, " + std::to_string(4 * kPsKey));
+            o.push_back("  " + h + "t = add i32 " + h + "d, " + std::to_string(4 * pskey));
             for (unsigned w : words) {
                 const std::string v = h + "w" + std::to_string(w);
                 o.push_back("  " + v + " = call i32 @dx.op.quadOp.i32(i32 123, i32 %sp.hw" + std::to_string(w) +
@@ -2783,7 +3247,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     if (!F.empty() && !MakeModule(text, fn, F, sm66, &res.f, &res.error)) return res;
     if (ps) {
         res.pixel = true;
-        res.nodeKey = kPsKey;
+        res.nodeKey = pskey;
         res.a = PsEntry(res.a, false, false);
         res.q = PsEntry(res.q, true, true);
         // B writes no output in a loop: it goes without them, as A does.

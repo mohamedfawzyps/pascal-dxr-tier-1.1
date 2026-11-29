@@ -24,6 +24,67 @@ not.
 
 ---
 
+## 0.99.0
+
+**Plan step 6 b, eighth part: a RayQuery pixel shader behind tessellation
+is drawn.** Refused by name since 0.91.0; mesh pipelines still are.
+
+- **The key has the triangle's domain points.** Every triangle of a patch
+  has the patch's `SV_PrimitiveID`, so behind tessellation the key adds the
+  primitive's domain points, u and v of each as bits (a line's two and a
+  zero, a point's one and zeros): two primitives of one patch never share
+  them. The hull shader passes the instance on (`hs_inst` / `HsInst`), the
+  domain shader writes a nointerpolation `uint3 DXR_TIER11_TESS` (instance,
+  u, v; `ds_tess` / `DsTess`), and the geometry shader writes the key and
+  the points (`DXR_TIER11_KEY`, `KEYA`, `KEYB`) from its input vertices:
+  the application's (`gs_key` / `GsKey` in a tessellation mode), or, when
+  there is none, a pass-through the shim adds (`tess_gs` / `TessGs`): one
+  invocation a triangle, line or point (the hull shader's output
+  primitive), its vertices emitted in order as one strip, so the primitive,
+  its winding and its leading vertex stay as they were; it writes what the
+  pixel shader reads from the domain shader's output of the same semantic,
+  and `SV_PrimitiveID` from its own input. All byte-identical. The node key
+  is 14 dwords behind tessellation (8 otherwise). Rows: the instance past
+  the vertex shader's outputs and the hull shader's inputs, again past the
+  hull shader's outputs and the domain shader's inputs, `DXR_TIER11_TESS`
+  past the domain shader's outputs and the geometry shader's inputs, the key
+  past the pixel shader's inputs and the geometry shader's outputs.
+- **A bug found building it, before it shipped:** helper nodes xored a
+  neighbour's hash with the lane's whole hash, its own pixel included, in
+  place of the domain points' part alone, so a helper lane's node went into
+  another list: `ps_deriv` behind tessellation was 789 pixels off. Both
+  rewriters had it identically. The points' part is a chain of its own now.
+- **Measured: WARP is not the oracle for every tessellated draw.** A
+  query-free control told each apart from the shim: a `sin()` fold placed
+  vertices apart (36 pixels); a smooth crease made slivers, interpolated
+  apart; a triangle the clipper cut was interpolated apart; layers of a fold
+  tying in depth came out in different orders (the tessellator's order
+  within a patch is the implementation's). `ds_fold` is built so none of
+  that happens: exact products, the crease on a line of the tessellation,
+  inside the viewport, the depth from both domain coordinates and parallel
+  to no triangle's y. Isolines WARP draws wrongly, only each patch's
+  horizontal line; the 1070 draws the crossing fan as written. For those,
+  and for `gs_dup`'s strips behind tessellation, `pstest --replay`: the
+  1070's own image of a query-free control (`ps_gs_ctl`) gives each pixel's
+  winning fragment, and WARP runs the query for exactly that fragment in a
+  compute shader (`ps_gs_replay`).
+- **Refused by name:** a hull shader without a domain shader or the reverse;
+  a hull shader with no output primitive; an application geometry shader
+  behind tessellation whose input is not a point, line or triangle; mesh and
+  amplification pipelines, the next part of step 6.
+- **Tests.** `pstest --hs` / `--ds` (each triangle of the draw a patch of
+  three control points); new `hs_tri`, `hs_point` (16 ways, into points),
+  `hs_line` (four isolines of eight segments), `ds_fold`, `ds_line` (lines
+  of a patch crossing at its centre). Against WARP: `ps_gs` drawn directly,
+  as an indirect draw of instanced commands and in the stream form,
+  `ps_inst` instanced, `ps_base` (the patch's `SV_PrimitiveID` through the
+  pass-through), `ps_deriv` (helper nodes), `ps_loop` (rounds), points. By
+  replay: isolines directly and indirect instanced, and behind tessellation
+  and `gs_dup` directly, in the stream form and indirect instanced.
+  `DXR_TIER11_SPLITPOISON=16` (the domain points out of the key) diverges in
+  every case where it can show. Rewriter checks 156 of 156, dispatch suite
+  236 of 236, Escher 845 of 845 byte-identical.
+
 ## 0.98.0
 
 **Plan step 6 b, seventh part: a RayQuery pixel shader behind a geometry
@@ -4027,7 +4088,7 @@ Both fixed in both implementations, byte-identical.
 ### The test
 
 `rayquery_phi.hlsl` has real control flow in the loop body, with `[branch]` to
-stop DXC flattening it into a `select` — which would produce no phi and test
+stop DXC flattening it into a `select` â€” which would produce no phi and test
 nothing. That one shader carries both bugs: the phi and the `distinct` node
 beside it. 10618 hits, bit-exact against WARP.
 
@@ -4114,7 +4175,7 @@ undefined; no other `dx.op`, the same rule the opcode whitelist follows.
 reaching the loop body through ordinary arithmetic, `fcmp float %bary,
 %thresh`, was invisible to it. So the isolation check never saw those values,
 the generated hit shader referenced ones it never defined, and the ASSEMBLER
-reported it as "use of undefined value" — loud, but nowhere near the cause.
+reported it as "use of undefined value" â€” loud, but nowhere near the cause.
 
 That is almost certainly what the 6 assembler failures in Unreal's log were.
 

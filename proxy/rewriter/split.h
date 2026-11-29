@@ -32,12 +32,26 @@ struct SplitResult {
 // (VsOutputRows), so the instance input goes past them.
 // gsMode (0.98.0): the pixel shader sits behind a geometry shader, vsRows are
 // its outputs' rows, and the key is the geometry shader's DXR_TIER11_KEY.
-SplitResult SplitAtQuery(const std::string& text, int vsRows = 0, bool gsMode = false);
+// tess (0.99.0): behind tessellation, the key also has the triangle's three
+// domain points, DXR_TIER11_KEYA and KEYB in the rows after DXR_TIER11_KEY.
+SplitResult SplitAtQuery(const std::string& text, int vsRows = 0, bool gsMode = false, bool tess = false);
 
 // The geometry shader before a split pixel shader (0.98.0), writing the key:
 // split.py's gs_key. InRows: the rows a shader's inputs take.
 int InRows(const std::string& text);
-bool GsKey(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why);
+bool GsKey(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why, bool tess = false);
+
+// Behind tessellation (0.99.0): the hull shader passing the instance on, the
+// domain shader writing DXR_TIER11_TESS (instance, domain u and v), and the
+// pass-through geometry shader the shim adds when there is none, writing
+// what the pixel shader reads and the key (split.py's hs_inst, ds_tess,
+// tess_gs).
+bool HsInst(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why);
+// 1 point, 2 line, 3 and 4 triangle; 0 if it has none.
+int HsOutputPrimitive(const std::string& text);
+bool DsTess(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why);
+bool TessGs(const std::string& ds, const std::string& ps, int rowTess, int rowKey, int nv, std::string* out,
+            std::string* why);
 
 // The vertex shader before a split pixel shader (0.92.0), writing its
 // SV_InstanceID to a nointerpolation output DXR_TIER11_INSTANCE at `row`
