@@ -24,6 +24,56 @@ not.
 
 ---
 
+## 0.107.0
+
+**Plan step 6 d: an indirect DispatchMesh of a RayQuery mesh shader is
+drawn.** Refused by name since 0.104.0.
+
+- **The group counts exist only on the GPU, and so does a count buffer's
+  count.** Both are captured as an indirect compute dispatch's are (0.39.0),
+  never touching the application's buffers:
+  - every command of the application's `ExecuteIndirect` is replayed alone,
+    with the application's signature, buffer and offset, on a copy of its
+    mesh pipeline whose mesh shader is the shim's capture
+    (`proxy/group_count_ms.hlsl`: no output, the groups on each axis record
+    `SV_GroupID + 1` with an atomic max) and whose pixel shader is dropped;
+  - a count buffer is read by the shim's own `ExecuteIndirect` with it as
+    its count, as an indirect draw's is (0.93.0).
+  - All of it runs outside the application's queries.
+- **Each command is then queued to submit**, as a direct one with its query
+  in a loop is (0.106.0), with its groups read back there; a command a
+  count buffer held back, or one of no groups, runs nothing. Without a loop
+  the submit runs A, the query and then the mesh pipeline with B; with one,
+  the rounds and part F. Each command's last part is counted in the
+  application's queries open at the call.
+- **Found by the debug layer:** the first build freed the capture's buffer
+  at record time, while the list still wrote it. WARP removed its device on
+  about 1 run in 3; the pending dispatch now holds it.
+- **Refused by name:** a green (324 cases, 348 poisons diverge)ATCH_MESH signature that also sets root
+  arguments, which A and the query would need per command. Still refused
+  from 0.105.0: outputs before the query on both arms of an if-else, with
+  the query not in a loop. Then the rest of step 6:
+  - a RayQuery pixel shader behind a mesh shader;
+  - an amplification shader.
+- **Tests:**
+  - `pstest --ms --indirect`: commands of 8x8, 0x1x1 and 16x16 groups,
+    stride 16, in a default-heap buffer, so every command's groups start at
+    0 again and the third draws what the first did not. `--count` adds a
+    count buffer of 2.
+  - `ms_base`, `ms_gs`, `ms_alpha`, `ms_base_sm66`, `ms_outprim`, `ms_loop`,
+    `ms_loop_sm66` and `ms_loopprim` match WARP's native run through the
+    shim, with pipeline statistics and an occlusion query around them too.
+  - Poisons diverge: 31 (every command reads command 0's groups), 11 (the
+    count buffer ignored), 6 and 30 for the loop, 25 (not counted in the
+    query). 2 is no poison here: part B then reads a scratch buffer nothing
+    wrote, and WARP removes its device.
+  - **The suite runs a poisoned mesh run again when it crashed** (up to 3
+    times): a poison writes outputs no thread computed, and WARP's mesh
+    rasterizer sometimes faults on them, which left no image and read as a
+    poison not seen (poison 29: 1 run in 12, on 0.106.0 as well).
+  - The debug layer is silent. Rewriter checks 191 of 191 (no rewriter
+    change). Dispatch suite green (324 cases, 348 poisons diverge), Escher 845 of 845 byte-identical.
+
 ## 0.106.0
 
 **Plan step 6 d: a RayQuery mesh shader with its query in a loop is drawn.**

@@ -597,14 +597,19 @@ void Dxr11CommandList::DispatchMeshSplit(UINT x, UINT y, UINT z) {
 // B until no thread goes round, which only the GPU knows, so all of it runs
 // at submit, as a compute split in a loop does; then part F, the
 // application's DispatchMesh with F, counted in the queries open now.
-void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z) {
+// A command of an indirect DispatchMesh (0.107.0), with a loop or without:
+// the same at submit, its groups read back first (`readback`, command `cmd`;
+// `counted`: skipped past what a count buffer let run), and without a loop A,
+// the query, then the mesh pipeline with B.
+void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback, UINT cmd, bool counted,
+                                     ID3D12Resource* counts) {
     Dxr11DrawPso* dp = m_drawPso;
     ID3D12Device5* dev = RealDevice();
     auto refuse = [](const char* why) {
         dstats::Add(dstats::kRefusedSplit);
         static LONG once = 0;
         if (InterlockedCompareExchange(&once, 1, 0) == 0)
-            ProxyLog("[dxr-tier-11-proxy-log] split RayQuery mesh dispatch in a loop REFUSED: %s. Nothing is drawn "
+            ProxyLog("[dxr-tier-11-proxy-log] split RayQuery mesh dispatch at submit REFUSED: %s. Nothing is drawn "
                      "for it.\n", why);
     };
     if (!dev || !m_allocator || !dp->meshSplit) return refuse("no device or allocator (was Reset called?)");
@@ -637,8 +642,13 @@ void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z) {
         pd.rqBuilds.push_back(astrack::LatestBuild(sc));
         if (!pd.rqBuilds.back()) return refuse("its scene was never seen being built");
     }
-    pd.rqDirect = true;
+    pd.rqDirect = !readback;
     pd.rqGroups[0] = x; pd.rqGroups[1] = y; pd.rqGroups[2] = z;
+    pd.readback = readback;
+    pd.counts = counts;   // the capture's UAV, alive until the segment has run
+    pd.meshIndirect = readback != nullptr;
+    pd.meshCmd = cmd;
+    pd.meshCounted = counted;
     pd.meshF = fin;
     pd.bindings = qb;
     pd.bindings.Retain();
@@ -777,12 +787,18 @@ void Dxr11CommandList::DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UI
 // command's nodes at once, would need the values each command sets.
 void Dxr11CommandList::DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args,
                                          UINT64 argOffset, ID3D12Resource* countBuf, UINT64 countOffset) {
-    if (m_drawPso->mesh)
-        return RefuseDraw("an indirect DispatchMesh of a RayQuery mesh shader (the next part of plan step 6)");
     UINT stride = 0;
-    bool rootArgs = false;
-    if (!Dxr11DrawPso::DrawSignature(sig, &stride, &rootArgs))
+    bool rootArgs = false, mesh = false;
+    if (!Dxr11DrawPso::DrawSignature(sig, &stride, &rootArgs, &mesh))
         return RefuseDraw("an ExecuteIndirect whose signature is not a draw signature this shim saw created");
+    // An indirect DispatchMesh (0.107.0).
+    if (m_drawPso->mesh != mesh)
+        return RefuseDraw(mesh ? "a DispatchMesh signature on a pipeline without a mesh shader (the runtime's error)"
+                               : "a draw signature on a mesh pipeline (the runtime's error)");
+    if (mesh && rootArgs)
+        return RefuseDraw("an indirect DispatchMesh whose signature sets root arguments, which A and the query "
+                          "would need per command (the next part of plan step 6)");
+    if (mesh) return MeshSplitIndirect(sig, maxCount, args, argOffset, countBuf, countOffset, stride);
     if (rootArgs)
         return RefuseDraw("an ExecuteIndirect whose signature sets root arguments, which the query part would "
                           "need per command (the next part of plan step 6)");
@@ -801,7 +817,38 @@ void Dxr11CommandList::DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     DrawSplitCommon(pend);
 }
 
-// Pass 0 (0.91.0): part A in its count mode over the 64-byte counter, read
+// An indirect DispatchMesh of a RayQuery mesh shader (0.107.0). Every command's
+// group counts are captured now (Dxr11DrawPso::RecordMeshCounts, outside the
+// application's queries: the capture draws nothing but runs mesh shader
+// groups), and each command is queued to submit as a direct one in a loop is,
+// its groups read back there.
+void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args,
+                                         UINT64 argOffset, ID3D12Resource* countBuf, UINT64 countOffset,
+                                         UINT stride) {
+    Dxr11DrawPso* dp = m_drawPso;
+    ID3D12Device5* dev = RealDevice();
+    if (!maxCount || !args) return;
+    if (!dev || !m_allocator || !m_real6 || !dp->meshSplit)
+        return RefuseDraw("an indirect DispatchMesh with no device or allocator (was Reset called?)");
+    if (maxCount > (1u << 20)) return RefuseDraw("an indirect DispatchMesh of more than 1048576 commands");
+    if (!stride) stride = (UINT)sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
+    Microsoft::WRL::ComPtr<ID3D12Resource> counts, readback;
+    std::string why;
+    SuspendQueries(m_real);
+    const bool ok = dp->RecordMeshCounts(m_real, dev, sig, maxCount, args, argOffset, stride, countBuf, countOffset,
+                                         &counts, &readback, &why);
+    ResumeQueries(m_real);
+    if (countBuf) RestoreComputeAfterCapture();
+    m_gfx.Replay(m_real);
+    if (!ok) return RefuseDraw(("an indirect DispatchMesh: " + why).c_str());
+    for (UINT k = 0; k < maxCount; ++k) QueueMeshLoop(0, 0, 0, readback.Get(), k, countBuf != nullptr, counts.Get());
+    static LONG once = 0;
+    if (InterlockedCompareExchange(&once, 1, 0) == 0)
+        ProxyLog("[dxr-tier-11-proxy-log] indirect DispatchMesh of a RayQuery mesh shader: %u commands%s, their "
+                 "groups captured, split at submit\n", maxCount, countBuf ? " (a count buffer)" : "");
+}
+
+// A draw of a RayQuery pixel shader (0.91.0, plan step 6), Dxr11DrawPso in over the 64-byte counter, read
 // back (an indirect draw's ExecuteIndirect whole: counting needs no key;
 // dword 8 receives the commands a count buffer lets run). A vertex shader
 // (plan step 6 c): how many times pass 1 runs it is the hardware's (the 1070
@@ -2600,6 +2647,26 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                     }
                     groups[0] = (drawCount + 63) / 64; groups[1] = 1; groups[2] = 1;
                 }
+                // A command of an indirect DispatchMesh (0.107.0): its groups,
+                // and whether a count buffer let it run. DXR_TIER11_SPLITPOISON=31,
+                // for the suite: every command reads command 0's groups; =11:
+                // the count buffer ignored.
+                if (pend.meshIndirect) {
+                    const UINT cmd = SplitPoison() == 31 ? 0 : pend.meshCmd;
+                    const UINT end = 16 + 12 * (cmd + 1);
+                    UINT ran = 0xFFFFFFFFu;
+                    void* mp = nullptr;
+                    D3D12_RANGE rr{ 0, end };
+                    if (!pend.readback || FAILED(pend.readback->Map(0, &rr, &mp)) || !mp) continue;
+                    std::memcpy(groups, static_cast<const char*>(mp) + 16 + 12 * cmd, 12);
+                    if (pend.meshCounted && SplitPoison() != 11) std::memcpy(&ran, mp, 4);
+                    D3D12_RANGE nw{ 0, 0 };
+                    pend.readback->Unmap(0, &nw);
+                    if (pend.meshCmd >= ran) continue;
+                    pend.rqDirect = true;
+                    std::memcpy(pend.rqGroups, groups, sizeof(groups));
+                    for (int k = 0; k < 3; ++k) pend.meshF->args[k] = groups[k];
+                }
                 if ((!pend.rqDirect && !groupcount::Read(cap, groups)) ||
                     !groups[0] || !groups[1] || !groups[2]) {
                     dstats::Add(dstats::kIndirectEmpty);
@@ -2856,7 +2923,7 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&again))))
                     again.Reset();
             }
-            if (sp && scratch)
+            if (sp && scratch && sp->b)
                 SplitAfter(slot->list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], slot->list.Get());
             if (pend.rqDraw) DrawAfter(slot->list.Get(), *pend.rqDraw, pool, slot->list.Get());
             if (rounds && again) copyAgain(slot->list.Get(), scratch);
@@ -2934,8 +3001,9 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             // A mesh shader's query in a loop (0.106.0): part F, the
             // application's DispatchMesh with F, writing the mesh ops the
             // rounds logged, inside its queries' parts. Ordered after the last
-            // round on the queue.
-            if (pend.meshF && rounds) {
+            // round on the queue. Without a loop, an indirect DispatchMesh's
+            // command (0.107.0): B, after A and the query.
+            if (pend.meshF && sp && scratch) {
                 const int fi = takeSlot();
                 Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList6> l6;
                 if (fi >= 0 && SUCCEEDED(m_dispatchPool[fi].list.As(&l6))) {
@@ -2964,8 +3032,10 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                     }
                     static LONG onceMesh = 0;
                     if (InterlockedCompareExchange(&onceMesh, 1, 0) == 0)
-                        ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh dispatch in a loop: rounds and part F "
-                                 "issued at submit, %ux%ux%u groups\n", d.args[0], d.args[1], d.args[2]);
+                        ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh dispatch at submit%s: %s issued, %ux%ux%u "
+                                 "groups\n", pend.meshIndirect ? " (an indirect command)" : "",
+                                 sp->loops ? "rounds and part F" : "A, the query and B", d.args[0], d.args[1],
+                                 d.args[2]);
                 }
             }
             // The last pass of a draw's query in a loop (0.95.0): part F, the
@@ -2994,7 +3064,7 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                 if (InterlockedCompareExchange(&onceDraw, 1, 0) == 0)
                     ProxyLog("[dxr-tier-11-proxy-log] draw of a RayQuery pixel shader split: %u invocations "
                              "counted, pass 1, the query and pass 2 issued at submit\n", drawCount);
-            } else if (pend.rq) {
+            } else if (pend.rq && !pend.meshF) {
                 if (InterlockedCompareExchange(&onceRq, 1, 0) == 0)
                     ProxyLog("[dxr-tier-11-proxy-log] ExecuteIndirect(DISPATCH) on a lowered "
                              "RayQuery pipeline -> DispatchRays, %ux%ux%u groups read back "

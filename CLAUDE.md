@@ -165,6 +165,15 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.107.0: PLAN STEP 6 d, AN INDIRECT DispatchMesh.** Every command's group
+counts are captured by replaying it alone on a copy of the mesh pipeline
+with the shim's capture mesh shader (`group_count_ms.hlsl`), a count buffer
+by the shim's own `ExecuteIndirect`; each command is then split at submit,
+as 0.106.0's loop is (without a loop A, the query, B). **The debug layer
+found the capture's buffer freed at record time** (WARP removed its device
+1 run in 3). Refused by name: a signature that also sets root arguments.
+NEXT: a RayQuery pixel shader behind a mesh shader, an amplification shader.
+
 **0.106.0: PLAN STEP 6 d, A MESH SHADER'S QUERY IN A LOOP.** Threads of
 one group leave the loop in different rounds, and a mesh shader's outputs
 are its group's, so A, Q and B all run in compute in rounds at submit (as

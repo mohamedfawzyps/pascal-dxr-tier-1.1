@@ -3,6 +3,7 @@
 // assembly and root signature extension).
 
 #include "draw_count_cs.h"
+#include "group_count_ms.h"
 #include "pso_stream.h"
 #include "tess_order.h"
 #include <functional>
@@ -50,6 +51,8 @@ Dxr11DrawPso::~Dxr11DrawPso() {
     if (m_countSig) m_countSig->Release();
     if (m_countPso) m_countPso->Release();
     if (m_countRs) m_countRs->Release();
+    if (meshCount) meshCount->Release();
+    if (meshCountRs) meshCountRs->Release();
     if (pass1) pass1->Release();
     if (pass2) pass2->Release();
     if (passB) passB->Release();
@@ -134,32 +137,89 @@ static const GUID kDrawSignatureTag =
 struct DrawSigTag {
     UINT stride;
     UINT rootArgs;
+    UINT mesh;   // a DISPATCH_MESH signature (0.107.0)
 };
 
 void Dxr11DrawPso::TagSignature(ID3D12CommandSignature* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                 ID3D12RootSignature* rootSig) {
     if (!sig || !desc) return;
-    bool draw = false, roots = false;
+    bool draw = false, roots = false, mesh = false;
     for (UINT i = 0; i < desc->NumArgumentDescs; ++i)
         switch (desc->pArgumentDescs[i].Type) {
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: draw = true; break;
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: draw = mesh = true; break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
         case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: break;   // the vertex stage's input only
         default: roots = true; break;   // constants or a root view: the pipeline's root arguments
         }
     if (!draw) return;
-    DrawSigTag t{ desc->ByteStride, (roots || rootSig) ? 1u : 0u };
+    DrawSigTag t{ desc->ByteStride, (roots || rootSig) ? 1u : 0u, mesh ? 1u : 0u };
     sig->SetPrivateData(kDrawSignatureTag, sizeof(t), &t);
 }
 
-bool Dxr11DrawPso::DrawSignature(ID3D12CommandSignature* sig, UINT* stride, bool* rootArgs) {
+bool Dxr11DrawPso::DrawSignature(ID3D12CommandSignature* sig, UINT* stride, bool* rootArgs, bool* mesh) {
     if (!sig) return false;
     DrawSigTag t{};
     UINT size = sizeof(t);
     if (FAILED(sig->GetPrivateData(kDrawSignatureTag, &size, &t)) || size != sizeof(t)) return false;
     *stride = t.stride;
     *rootArgs = t.rootArgs != 0;
+    if (mesh) *mesh = t.mesh != 0;
+    return true;
+}
+
+// An indirect DispatchMesh (0.107.0): every command's group counts, captured
+// as an indirect compute dispatch's are (proxy/group_count.h), never touching
+// the application's argument buffer: each command of the application's
+// ExecuteIndirect replayed alone, the application's signature, buffer and
+// offset, on `meshCount` (its mesh pipeline with the capture mesh shader,
+// proxy/group_count_ms.hlsl), into bytes 16 + 12 k; dword 0 the commands a
+// count buffer lets run. All of it into `*counts` and, copied, `*readback`.
+// Replaces the graphics root signature and pipeline, and with a count buffer
+// the compute ones: the caller restores them.
+bool Dxr11DrawPso::RecordMeshCounts(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, ID3D12CommandSignature* sig,
+                                    UINT maxCount, ID3D12Resource* args, UINT64 argOffset, UINT stride,
+                                    ID3D12Resource* countBuf, UINT64 countOffset,
+                                    Microsoft::WRL::ComPtr<ID3D12Resource>* counts,
+                                    Microsoft::WRL::ComPtr<ID3D12Resource>* readback, std::string* why) {
+    if (!meshCount || !meshCountRs) {
+        *why = "its group count capture pipeline was not created";
+        return false;
+    }
+    const UINT64 bytes = 16 + 12ull * maxCount;
+    // Created zeroed, which the atomic max relies on (a command of no groups
+    // reads back as zeros), in the UAV state.
+    counts->Attach(DrawBuffer(dev, bytes, D3D12_HEAP_TYPE_DEFAULT));
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = bytes;
+    rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (!*counts || FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                        nullptr, IID_PPV_ARGS(readback->ReleaseAndGetAddressOf())))) {
+        *why = "its group count buffers could not be created";
+        return false;
+    }
+    const D3D12_GPU_VIRTUAL_ADDRESS base = (*counts)->GetGPUVirtualAddress();
+    cl->SetGraphicsRootSignature(meshCountRs);
+    cl->SetPipelineState(meshCount);
+    for (UINT k = 0; k < maxCount; ++k) {
+        cl->SetGraphicsRootUnorderedAccessView(0, base + 16 + 12ull * k);
+        cl->ExecuteIndirect(sig, 1, args, argOffset + (UINT64)k * stride, nullptr, 0);
+    }
+    if (countBuf && !RecordCommandCount(cl, dev, maxCount, countBuf, countOffset, base, why)) return false;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = counts->Get();
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    cl->ResourceBarrier(1, &b);
+    cl->CopyBufferRegion(readback->Get(), 0, counts->Get(), 0, bytes);
     return true;
 }
 
@@ -903,6 +963,18 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         sp->loops = true;
         self->meshSplit = sp;
         b = fb;
+    } else {
+        // Without a loop, the parts an indirect DispatchMesh runs at submit
+        // (0.107.0): A and the query, then the mesh pipeline with B; no B
+        // compute shader.
+        auto sp = std::make_shared<Dxr11RayQueryPso::SplitParts>();
+        sp->a = self->pass1; sp->a->AddRef();
+        sp->rs = self->rs; sp->rs->AddRef();
+        sp->param = self->param;
+        sp->K = s.K;
+        sp->G = s.G;
+        sp->NT = self->NT;
+        self->meshSplit = sp;
     }
     // Part B: the application's stream, its mesh shader and root signature
     // replaced, its cached blob dropped.
@@ -921,6 +993,26 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     };
     hr = makeB(&self->pass2);
     if (FAILED(hr)) return bail("the driver did not create its part after the query");
+    // An indirect DispatchMesh's group count capture (0.107.0): the
+    // application's stream again, its mesh shader the capture's, its pixel
+    // shader dropped, on the capture's root signature.
+    hr = dev->CreateRootSignature(0, g_groupCountMS, sizeof(g_groupCountMS), IID_PPV_ARGS(&self->meshCountRs));
+    if (FAILED(hr)) return bail("the driver did not create its group count capture's root signature");
+    {
+        psostream::Stream st;
+        if (!psostream::Copy(desc, &st)) return bail("its group count capture's stream could not be copied");
+        auto* r = static_cast<ID3D12RootSignature**>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE));
+        auto* m = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS));
+        if (!r || !m) return bail("its group count capture's stream has no root signature or mesh shader");
+        *r = self->meshCountRs;
+        *m = D3D12_SHADER_BYTECODE{ g_groupCountMS, sizeof(g_groupCountMS) };
+        if (auto* ps = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS))) *ps = {};
+        if (auto* c = static_cast<D3D12_CACHED_PIPELINE_STATE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)))
+            *c = {};
+        D3D12_PIPELINE_STATE_STREAM_DESC sd = st.Desc();
+        hr = dev2->CreatePipelineState(&sd, IID_PPV_ARGS(&self->meshCount));
+        if (FAILED(hr)) return bail("the driver did not create its group count capture's pipeline");
+    }
     // What the application holds: part B's pipeline again, never drawn with.
     ID3D12PipelineState* carrier = nullptr;
     hr = makeB(&carrier);

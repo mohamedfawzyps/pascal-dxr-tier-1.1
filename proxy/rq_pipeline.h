@@ -18,6 +18,7 @@
 #pragma once
 
 #include <d3d12.h>
+#include <wrl/client.h>
 
 #include <array>
 #include <cstdint>
@@ -417,6 +418,12 @@ public:
     // application's mesh pipeline with F as its mesh shader (pass2), writing
     // the mesh ops the rounds logged.
     std::shared_ptr<Dxr11RayQueryPso::SplitParts> meshSplit;
+    // Without a loop meshSplit is A alone (no b), for an indirect DispatchMesh
+    // (0.107.0), whose split runs at submit: A, the query, then pass2. And its
+    // group count capture: the application's mesh pipeline with the capture
+    // mesh shader, no pixel shader (RecordMeshCounts).
+    ID3D12PipelineState* meshCount = nullptr;
+    ID3D12RootSignature* meshCountRs = nullptr;
     // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): this
     // object is the pixel stage, its vertex shader the vertex stage's part B
     // (or F), and `vsStage` the vertex stage (passes 0 and 1, Q, B's rounds;
@@ -440,7 +447,12 @@ public:
     // arguments, whether they draw indexed.
     static void TagSignature(ID3D12CommandSignature* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                              ID3D12RootSignature* rootSig);
-    static bool DrawSignature(ID3D12CommandSignature* sig, UINT* stride, bool* rootArgs);
+    static bool DrawSignature(ID3D12CommandSignature* sig, UINT* stride, bool* rootArgs, bool* mesh = nullptr);
+    bool RecordMeshCounts(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, ID3D12CommandSignature* sig,
+                          UINT maxCount, ID3D12Resource* args, UINT64 argOffset, UINT stride,
+                          ID3D12Resource* countBuf, UINT64 countOffset,
+                          Microsoft::WRL::ComPtr<ID3D12Resource>* counts,
+                          Microsoft::WRL::ComPtr<ID3D12Resource>* readback, std::string* why);
     // The number of commands a count buffer lets run, read without touching
     // the buffer's state: an ExecuteIndirect of the shim's own, {k + 1, one
     // group} a command, with the application's count buffer as its count,

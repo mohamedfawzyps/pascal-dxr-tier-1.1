@@ -206,6 +206,14 @@ struct Dxr11PendingDispatch {
     // meshF->dp, then part F, a DispatchMesh of args[0..2] groups on meshF's
     // graphics state, counted in its query parts.
     std::shared_ptr<Dxr11DrawPend>               meshF;
+    // An indirect DispatchMesh (0.107.0), with or without a loop: command
+    // `meshCmd` of it, its groups read at submit from `readback` (bytes
+    // 16 + 12 meshCmd), skipped when a count buffer (meshCounted, dword 0) let
+    // fewer run. Without a loop meshF's pipeline runs B, after A and the
+    // query, no rounds.
+    bool                                         meshIndirect = false;
+    bool                                         meshCounted = false;
+    UINT                                         meshCmd = 0;
     // An indirect DispatchRays of a GeometryIndex() pipeline: the scene it
     // traces, resolved when recorded, for the shim's table at submit.
     bool                                         giScenesSet = false;
@@ -478,7 +486,12 @@ private:
     // A RayQuery mesh shader's split (0.104.0): A and the query part, then
     // the application's DispatchMesh with part B.
     void DispatchMeshSplit(UINT x, UINT y, UINT z);
-    void QueueMeshLoop(UINT x, UINT y, UINT z);   // 0.106.0
+    // 0.106.0; an indirect DispatchMesh's command (0.107.0): `readback` its
+    // groups, read at submit.
+    void QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback = nullptr, UINT cmd = 0,
+                       bool counted = false, ID3D12Resource* counts = nullptr);
+    void MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset,
+                           ID3D12Resource* countBuf, UINT64 countOffset, UINT stride);   // 0.107.0
     // A draw with a RayQuery pixel shader's pipeline bound (0.91.0).
     void DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e);
     // The same for an ExecuteIndirect of draws (0.93.0).

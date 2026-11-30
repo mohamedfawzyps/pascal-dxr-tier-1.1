@@ -539,7 +539,7 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     ComPtr<ID3D12Resource> argBuf, countBuf, ib;
     D3D12_INDEX_BUFFER_VIEW ibv{};
     UINT commands = 0;
-    if (g_indirect) {
+    if (g_indirect && g_msFile.empty()) {
         commands = g_count ? 4 : 3;
         D3D12_INDIRECT_ARGUMENT_DESC ad{};
         ad.Type = g_indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
@@ -968,6 +968,8 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         if (g_queryOuter) issue();
     };
     std::vector<ComPtr<ID3D12PipelineState>> live;   // held until the list has run
+    ComPtr<ID3D12CommandSignature> msSig;            // an indirect DispatchMesh's (0.107.0), likewise
+    ComPtr<ID3D12Resource> msArgs, msCount;
     if (!g_msFile.empty()) {
         D3D12_FEATURE_DATA_D3D12_OPTIONS7 m7{};
         g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &m7, sizeof(m7));
@@ -1036,8 +1038,37 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         g.list->OMSetRenderTargets(1, &rtvh, FALSE, &dsvh);
         g.list->RSSetViewports(1, &vp);
         g.list->RSSetScissorRects(1, &sc);
+        // --indirect (0.107.0): an ExecuteIndirect of DISPATCH_MESH commands,
+        // stride 16, from a default-heap buffer: 8x8 groups, none (0x1x1),
+        // then 16x16, so every command's groups start at 0 again and the last
+        // draws what the first did not (behind the first's depth, the rest);
+        // --count adds a count buffer of 2, which holds the 16x16 back.
+        if (g_indirect) {
+            D3D12_INDIRECT_ARGUMENT_DESC ad{};
+            ad.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+            D3D12_COMMAND_SIGNATURE_DESC sd{ 16, 1, &ad, 0 };
+            HR(g.dev->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&msSig)), "CreateCommandSignature (mesh)");
+            const UINT n = asb ? 4 : 16, h = n / 2;
+            const UINT a[12] = { h, h, 1, 0, 0, 1, 1, 0, n, n, 1, 0 };
+            auto put = [&](const void* data, size_t bytes) {
+                auto up = Upload(g, data, bytes);
+                auto r = Buffer(g.dev.Get(), bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+                g.list->CopyBufferRegion(r.Get(), 0, up.Get(), 0, bytes);
+                Barrier(g.list.Get(), r.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                held.push_back(up);
+                return r;
+            };
+            msArgs = put(a, sizeof(a));
+            if (g_count) {
+                const UINT c[4] = { 0, 2, 0, 0 };   // the count at offset 4
+                msCount = put(c, sizeof(c));
+            }
+        }
         if (g_query) g.list->BeginQuery(qHeap.Get(), qType, 0);
-        l6->DispatchMesh(asb ? 4 : 16, asb ? 4 : 16, 1);
+        if (g_indirect)
+            g.list->ExecuteIndirect(msSig.Get(), 3, msArgs.Get(), 0, msCount.Get(), msCount ? 4 : 0);
+        else
+            l6->DispatchMesh(asb ? 4 : 16, asb ? 4 : 16, 1);
         if (g_query) {
             g.list->EndQuery(qHeap.Get(), qType, 0);
             g.list->ResolveQueryData(qHeap.Get(), qType, 0, 1, qRb.Get(), 0);

@@ -1519,7 +1519,23 @@ else {
         @{ f = 'ms_loop_sm66'; x = @(); p = @('6'); d = 'the same at Shader Model 6.6' },
         @{ f = 'ms_loopprim';  x = @(); p = @('6', '30'); d = 'indices before the loop in an if-then, SV_CullPrimitive after it' },
         @{ f = 'ms_loop';      x = @('--query', 'stats'); p = @('25'); d = 'pipeline statistics around it' },
-        @{ f = 'ms_loopprim';  x = @('--query', 'occ'); p = @('25'); d = 'an occlusion query around it' })
+        @{ f = 'ms_loopprim';  x = @('--query', 'occ'); p = @('25'); d = 'an occlusion query around it' },
+        # 0.107.0: an indirect DispatchMesh (pstest --indirect: commands of 8x8,
+        # 0x1x1 and 16x16 groups, stride 16; --count: a count buffer of 2),
+        # every command's groups captured, each split at submit; =31 reads
+        # every command's groups as command 0's, =11 ignores the count buffer.
+        # (=2 is no poison here: part B then reads a scratch buffer nothing
+        # wrote, and WARP removes its device.)
+        @{ f = 'ms_base';      x = @('--indirect'); p = @('31'); d = 'an indirect DispatchMesh, three commands' },
+        @{ f = 'ms_base';      x = @('--count'); p = @('11'); d = 'the same with a count buffer' },
+        @{ f = 'ms_gs';        x = @('--indirect'); p = @('31'); d = 'groupshared memory, indirect' },
+        @{ f = 'ms_base_sm66'; x = @('--indirect'); p = @('31'); d = 'Shader Model 6.6, indirect' },
+        @{ f = 'ms_outprim';   x = @('--indirect'); p = @('31'); d = 'outputs before the query, indirect' },
+        @{ f = 'ms_loop';      x = @('--indirect'); p = @('31', '6', '30'); d = 'the query in a loop, indirect' },
+        @{ f = 'ms_loop';      x = @('--count'); p = @('11'); d = 'the query in a loop, a count buffer' },
+        @{ f = 'ms_loopprim';  x = @('--indirect'); p = @('31', '30'); d = 'indices before the loop, indirect' },
+        @{ f = 'ms_gs';        x = @('--indirect', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around an indirect one' },
+        @{ f = 'ms_base';      x = @('--count', '--query', 'occ'); p = @('25'); d = 'an occlusion query around one with a count buffer' })
     $k = 0
     foreach ($c in $msCases) {
         $k++
@@ -1541,8 +1557,15 @@ else {
         else { Write-Host "  $name (WARP through the shim) : FAIL ($($c.d)): $line"; $failed++ }
         foreach ($p in $c.p) {
             $env:DXR_TIER11_SPLITPOISON = $p
-            Remove-Item $b, "$b.q" -ErrorAction SilentlyContinue
-            & .\pstest.exe warp $b @args6 | Out-Null
+            # A poison writes outputs no thread computed, and WARP's mesh
+            # rasterizer sometimes faults on them (0.107.0: poison 29, 1 run
+            # in 12 on 0.106.0 too): that run left no image, so it is run
+            # again, up to 3 times.
+            for ($t = 0; $t -lt 3; $t++) {
+                Remove-Item $b, "$b.q" -ErrorAction SilentlyContinue
+                & .\pstest.exe warp $b @args6 | Out-Null
+                if (Test-Path $b) { break }
+            }
             Remove-Item env:DXR_TIER11_SPLITPOISON
             $diff = & .\pstest.exe diff $a $b 2>&1
             if ($diff -match 'RESULT: DIVERGE') { Write-Host "  $name, DXR_TIER11_SPLITPOISON=${p}: diverges" }

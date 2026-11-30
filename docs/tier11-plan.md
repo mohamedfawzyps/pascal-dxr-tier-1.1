@@ -427,6 +427,12 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   through groupshared memory). Refused by name: an output inside a loop. The
   log also serves 0.105.0's if-else refusal. Next: an indirect DispatchMesh,
   a RayQuery pixel shader behind a mesh shader, an amplification shader.
+- d. Indirect DispatchMesh DONE 0.107.0: each command's groups captured by
+  replaying it alone with a capture mesh shader, a count buffer by the shim's
+  own ExecuteIndirect; each command split at submit (rounds and F in a loop;
+  A, the query, B without). Refused by name: a signature setting root
+  arguments. Next: a RayQuery pixel shader behind a mesh shader, an
+  amplification shader.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 
