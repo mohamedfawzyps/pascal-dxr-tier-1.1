@@ -1568,7 +1568,21 @@ else {
         @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl', '--indirect'); p = @('32', '33'); d = 'an indirect DispatchMesh' },
         @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl', '--count'); p = @('11', '32'); d = 'with a count buffer' },
         @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around it' },
-        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around it' })
+        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around it' },
+        # 0.109.0: a RayQuery mesh shader beside a RayQuery pixel shader, the
+        # mesh stage's split at submit, its last list drawing the pixel stage's
+        # pass 0 over its scratch buffer (u1); =28 runs no query part of the
+        # mesh stage, =32 and =33 collide the pixel stage's keys, =6 and =30
+        # break the mesh stage's rounds.
+        @{ f = 'ms_rq';         x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('28', '7', '32', '33'); d = 'a RayQuery mesh shader beside a RayQuery pixel shader' },
+        @{ f = 'ms_rq_sm66';    x = @('--ps', 'phase6\cases\ms\ps_msq_sm66.hlsl'); p = @('28', '33'); d = 'the same at Shader Model 6.6' },
+        @{ f = 'ms_rq_loop';    x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('6', '30', '28', '33'); d = 'the mesh shader''s query in a loop' },
+        @{ f = 'ms_rq';         x = @('--ps', 'phase6\cases\ms\ps_ms_loop.hlsl'); p = @('28', '6'); d = 'the pixel shader''s query in a loop' },
+        @{ f = 'ms_rq';         x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '33'); d = 'an indirect DispatchMesh of both' },
+        @{ f = 'ms_rq';         x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
+        @{ f = 'ms_rq_loop';    x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31'); d = 'indirect, the mesh shader''s query in a loop' },
+        @{ f = 'ms_rq';         x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around both' },
+        @{ f = 'ms_rq_loop';    x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around both' })
     $k = 0
     foreach ($c in $msCases) {
         $k++

@@ -603,7 +603,13 @@ void Dxr11CommandList::DispatchMeshSplit(UINT x, UINT y, UINT z) {
 // the query, then the mesh pipeline with B.
 void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback, UINT cmd, bool counted,
                                      ID3D12Resource* counts) {
-    Dxr11DrawPso* dp = m_drawPso;
+    // A RayQuery mesh shader beside a RayQuery pixel shader (0.109.0): the
+    // pipeline bound is the pixel stage, the mesh stage under it. The mesh
+    // stage's last list then draws the pixel stage's pass 0 instead of B (or
+    // F), over the mesh stage's scratch buffer; the pixel stage's passes
+    // follow it, as after a vertex stage (0.101.0).
+    Dxr11DrawPso* const pixelStage = (m_drawPso->vsStage && m_drawPso->vsStage->mesh) ? m_drawPso : nullptr;
+    Dxr11DrawPso* dp = pixelStage ? m_drawPso->vsStage : m_drawPso;
     ID3D12Device5* dev = RealDevice();
     auto refuse = [](const char* why) {
         dstats::Add(dstats::kRefusedSplit);
@@ -652,15 +658,26 @@ void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* rea
     pd.meshF = fin;
     pd.bindings = qb;
     pd.bindings.Retain();
-    // The application's queries open now: part F counted in parts of the
-    // shim's own (0.103.0).
+    std::shared_ptr<Dxr11DrawPend> pixel;
+    Dxr11PendingDispatch pdPixel;
+    if (pixelStage) {
+        pixel = std::make_shared<Dxr11DrawPend>();
+        pixel->mesh = true;
+        pixel->args[0] = x; pixel->args[1] = y; pixel->args[2] = z;   // an indirect command's: set at submit
+        pixel->afterVs = true;
+        if (const char* w = PrepareDraw(pixel, pixelStage, &pdPixel)) return refuse(w);
+        fin->then = pixel;
+    }
+    // The application's queries open now: part F (or the pixel stage's last
+    // pass) counted in parts of the shim's own (0.103.0).
     for (auto& q : m_queries) {
         auto part = qsplit::New(dev, m_real, q.type, true, this);
         if (!part) continue;
         q.parts.push_back(part);
-        fin->queryParts.push_back(part);
+        (pixel ? pixel : fin)->queryParts.push_back(part);
     }
     m_openPendings.push_back(pd);
+    if (pixel) m_openPendings.push_back(pdPixel);
 }
 
 // A draw of a RayQuery pixel shader (0.91.0, plan step 6), Dxr11DrawPso in
@@ -793,6 +810,8 @@ void Dxr11CommandList::DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UI
 // the pixel split, its passes DispatchMesh calls.
 void Dxr11CommandList::DrawSplitMesh(UINT x, UINT y, UINT z) {
     if (!x || !y || !z) return;
+    // Over a RayQuery mesh shader's split (0.109.0): both stages at submit.
+    if (m_drawPso->vsStage && m_drawPso->vsStage->mesh) return QueueMeshLoop(x, y, z);
     auto pend = std::make_shared<Dxr11DrawPend>();
     pend->mesh = true;
     pend->args[0] = x; pend->args[1] = y; pend->args[2] = z;
@@ -816,7 +835,8 @@ void Dxr11CommandList::DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     if (mesh && rootArgs)
         return RefuseDraw("an indirect DispatchMesh whose signature sets root arguments, which A and the query "
                           "would need per command (the next part of plan step 6)");
-    if (mesh && m_drawPso->mesh) return MeshSplitIndirect(sig, maxCount, args, argOffset, countBuf, countOffset, stride);
+    if (mesh && (m_drawPso->mesh || (m_drawPso->vsStage && m_drawPso->vsStage->mesh)))
+        return MeshSplitIndirect(sig, maxCount, args, argOffset, countBuf, countOffset, stride);
     if (rootArgs)
         return RefuseDraw("an ExecuteIndirect whose signature sets root arguments, which the query part would "
                           "need per command (the next part of plan step 6)");
@@ -844,7 +864,8 @@ void Dxr11CommandList::DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
 void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args,
                                          UINT64 argOffset, ID3D12Resource* countBuf, UINT64 countOffset,
                                          UINT stride) {
-    Dxr11DrawPso* dp = m_drawPso;
+    // Beside a RayQuery pixel shader (0.109.0): the mesh stage's capture.
+    Dxr11DrawPso* dp = (m_drawPso->vsStage && m_drawPso->vsStage->mesh) ? m_drawPso->vsStage : m_drawPso;
     ID3D12Device5* dev = RealDevice();
     if (!maxCount || !args) return;
     if (!dev || !m_allocator || !m_real6 || !dp->meshSplit)
@@ -917,6 +938,61 @@ static bool RecordPass0(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, Dxr11
     return true;
 }
 
+// A draw's state kept for submit, its counter and readback, and the query
+// part's dispatch with its scene resolved through the bindings it will have:
+// the graphics ones on the extended signature, as a compute dispatch sees
+// them.
+const char* Dxr11CommandList::PrepareDraw(const std::shared_ptr<Dxr11DrawPend>& d, Dxr11DrawPso* stage,
+                                          Dxr11PendingDispatch* pd) {
+    ID3D12Device5* dev = RealDevice();
+    if (!dev) return "no device";
+    d->gfx = m_gfx;
+    d->gfx.Retain();
+    d->heaps = m_bindings.heaps;
+    for (auto* h : d->heaps) if (h) h->AddRef();
+    d->dp = stage;
+    d->carrier = m_gfx.pso;
+    d->counter = stage->Counter(dev, this);
+    Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+    {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 256; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                nullptr, IID_PPV_ARGS(&readback))))
+            readback.Reset();
+    }
+    if (!d->counter || !readback) return "its counter could not be created";
+    Dxr11Bindings qb;
+    qb.rootSig = stage->rs;
+    qb.heaps = m_bindings.heaps;
+    for (UINT i = 0; i < Dxr11Bindings::kMaxRootParams && i < Dxr11GfxState::kMaxRootParams; ++i)
+        qb.roots[i] = m_gfx.roots[i];
+    pd->rq = stage->q;
+    pd->rqRef = stage->qCarrier;
+    {
+        const Dxr11Bindings app = m_bindings;
+        m_bindings = qb;
+        pd->rqExact = RayQueryScenes(stage->q, &pd->rqScenes);
+        if (pd->rqExact) ScenesSel(stage->q->Scenes(), m_bindings, &pd->rqSel);
+        m_bindings = app;
+    }
+    for (auto sc : pd->rqScenes) {
+        pd->rqBuilds.push_back(astrack::LatestBuild(sc));
+        if (!pd->rqBuilds.back()) return "its scene was never seen being built";
+    }
+    pd->rqDirect = true;
+    pd->rqDraw = d;
+    pd->readback = readback;
+    d->readback = readback;
+    pd->bindings = qb;
+    pd->bindings.Retain();
+    return nullptr;
+}
+
 void Dxr11CommandList::DrawSplitCommon(std::shared_ptr<Dxr11DrawPend> pend) {
     Dxr11DrawPso* dp = m_drawPso;
     ID3D12Device5* dev = RealDevice();
@@ -942,62 +1018,10 @@ void Dxr11CommandList::DrawSplitCommon(std::shared_ptr<Dxr11DrawPend> pend) {
         pixel->afterVs = true;
         pend->then = pixel;
     }
-    // A draw's state kept for submit, its counter and readback, and the query
-    // part's dispatch with its scene resolved through the bindings it will
-    // have: the graphics ones on the extended signature, as a compute
-    // dispatch sees them.
-    auto prepare = [&](const std::shared_ptr<Dxr11DrawPend>& d, Dxr11DrawPso* stage,
-                       Dxr11PendingDispatch* pd) -> const char* {
-        d->gfx = m_gfx;
-        d->gfx.Retain();
-        d->heaps = m_bindings.heaps;
-        for (auto* h : d->heaps) if (h) h->AddRef();
-        d->dp = stage;
-        d->carrier = m_gfx.pso;
-        d->counter = stage->Counter(dev, this);
-        Microsoft::WRL::ComPtr<ID3D12Resource> readback;
-        {
-            D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
-            D3D12_RESOURCE_DESC rd{};
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            rd.Width = 256; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-            rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
-            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                    nullptr, IID_PPV_ARGS(&readback))))
-                readback.Reset();
-        }
-        if (!d->counter || !readback) return "its counter could not be created";
-        Dxr11Bindings qb;
-        qb.rootSig = stage->rs;
-        qb.heaps = m_bindings.heaps;
-        for (UINT i = 0; i < Dxr11Bindings::kMaxRootParams && i < Dxr11GfxState::kMaxRootParams; ++i)
-            qb.roots[i] = m_gfx.roots[i];
-        pd->rq = stage->q;
-        pd->rqRef = stage->qCarrier;
-        {
-            const Dxr11Bindings app = m_bindings;
-            m_bindings = qb;
-            pd->rqExact = RayQueryScenes(stage->q, &pd->rqScenes);
-            if (pd->rqExact) ScenesSel(stage->q->Scenes(), m_bindings, &pd->rqSel);
-            m_bindings = app;
-        }
-        for (auto sc : pd->rqScenes) {
-            pd->rqBuilds.push_back(astrack::LatestBuild(sc));
-            if (!pd->rqBuilds.back()) return "its scene was never seen being built";
-        }
-        pd->rqDirect = true;
-        pd->rqDraw = d;
-        pd->readback = readback;
-        d->readback = readback;
-        pd->bindings = qb;
-        pd->bindings.Retain();
-        return nullptr;
-    };
     Dxr11PendingDispatch pd, pdPixel;
-    if (const char* w = prepare(pend, dp->vsStage ? dp->vsStage : dp, &pd)) return RefuseDraw(w);
+    if (const char* w = PrepareDraw(pend, dp->vsStage ? dp->vsStage : dp, &pd)) return RefuseDraw(w);
     if (pixel)
-        if (const char* w = prepare(pixel, dp, &pdPixel)) return RefuseDraw(w);
+        if (const char* w = PrepareDraw(pixel, dp, &pdPixel)) return RefuseDraw(w);
 
     // The application's queries open at the draw (0.103.0): pass 0 runs
     // outside them, and the last pass, the draw as the application made it,
@@ -2877,6 +2901,9 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             if (pend.rq && !pend.rqDirect) dstats::Add(dstats::kIndirect);
             // The query part, or the dispatch itself, on list `ql`.
             auto issue = [&](ID3D12GraphicsCommandList4* ql) {
+                // DXR_TIER11_SPLITPOISON=28, for the suite: a mesh stage's query
+                // part not run at submit either (0.109.0).
+                if (pend.meshF && SplitPoison() == 28) return;
                 if (sp && !scratch) {
                     // Refused, logged: nothing is drawn for it.
                 } else if (pend.rq && rqOwn) {
@@ -3031,12 +3058,29 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                     Dxr11DrawPend& d = *pend.meshF;
                     ID3D12GraphicsCommandList4* fl = s.list.Get();
                     SplitUavBarrier(fl);
-                    if (!d.heaps.empty()) fl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
-                    d.gfx.Replay(fl);
-                    BindMeshPart(fl, d.gfx, d.dp, scratch);
-                    CountPass(fl, d, true, fl);
-                    l6->DispatchMesh(d.args[0], d.args[1], d.args[2]);
-                    CountPass(fl, d, false, fl);
+                    if (d.then) {
+                        // Beside a RayQuery pixel shader (0.109.0): the pixel
+                        // stage's pass 0 over this stage's scratch buffer, its
+                        // groups this dispatch's; its passes follow.
+                        Dxr11DrawPend& px = *d.then;
+                        for (int k = 0; k < 3; ++k) px.args[k] = d.args[k];
+                        if (!px.heaps.empty()) fl->SetDescriptorHeaps((UINT)px.heaps.size(), px.heaps.data());
+                        px.gfx.Replay(fl);
+                        px.vsPool = scratch;
+                        std::string why;
+                        if (!px.readback || !RecordPass0(fl, dev, px, px.readback.Get(), &why)) {
+                            px.vsPool.Reset();
+                            RefuseDraw(why.empty() ? "its pixel stage's pass 0 could not be recorded" : why.c_str());
+                        }
+                        gpuhold::Use(px.counter.Get(), fl);
+                    } else {
+                        if (!d.heaps.empty()) fl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
+                        d.gfx.Replay(fl);
+                        BindMeshPart(fl, d.gfx, d.dp, scratch);
+                        CountPass(fl, d, true, fl);
+                        l6->DispatchMesh(d.args[0], d.args[1], d.args[2]);
+                        CountPass(fl, d, false, fl);
+                    }
                     SplitUavBarrier(fl);
                     gpuhold::Use(scratch, fl);
                     dstats::Add(dstats::kSplit);

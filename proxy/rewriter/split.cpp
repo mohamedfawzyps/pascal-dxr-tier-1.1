@@ -1713,11 +1713,11 @@ bool MsKey(const std::string& text0, int row, std::string* out, std::string* why
     size_t at = fi + 1;
     if (at < lines.size() && !lines[at].empty() && lines[at].back() == ':') ++at;
     const std::vector<std::string> init = {
-        "  %sp.mx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)",
-        "  %sp.my = call i32 @dx.op.groupId.i32(i32 94, i32 1)  ; GroupId(component)",
-        "  %sp.mz = call i32 @dx.op.groupId.i32(i32 94, i32 2)  ; GroupId(component)",
-        "  %sp.mh = shl i32 %sp.mz, 16",
-        "  %sp.myz = or i32 %sp.my, %sp.mh" };
+        "  %sp.kgx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)",
+        "  %sp.kgy = call i32 @dx.op.groupId.i32(i32 94, i32 1)  ; GroupId(component)",
+        "  %sp.kgz = call i32 @dx.op.groupId.i32(i32 94, i32 2)  ; GroupId(component)",
+        "  %sp.kgh = shl i32 %sp.kgz, 16",
+        "  %sp.kgyz = or i32 %sp.kgy, %sp.kgh" };
     lines.insert(lines.begin() + at, init.begin(), init.end());
     std::vector<std::string> o2;
     for (const auto& l : lines) {
@@ -1728,7 +1728,7 @@ bool MsKey(const std::string& text0, int row, std::string* out, std::string* why
             while (!p.empty() && p.front() == ' ') p.erase(0, 1);
             while (!p.empty() && p.back() == ' ') p.pop_back();
             const std::string pv = p.substr(p.find(' ') + 1);
-            const std::string vals[3] = { "%sp.mx", "%sp.myz", pv };
+            const std::string vals[3] = { "%sp.kgx", "%sp.kgyz", pv };
             for (int c = 0; c < 3; ++c)
                 o2.push_back("  call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 " + std::to_string(kid) +
                              ", i32 0, i8 " + std::to_string(c) + ", i32 " + vals[c] + ", " + p +

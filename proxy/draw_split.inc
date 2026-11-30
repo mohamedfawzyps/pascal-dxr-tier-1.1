@@ -306,6 +306,9 @@ using DrawMake = std::function<HRESULT(int kind, ID3D12RootSignature* rs, const 
 // pixel stage is built over. Its vertex shader is the vertex stage's part B
 // (or F), node pool at u1; its root signature the one both stages share.
 struct PixelOver {
+    // The vertex stage's part B (or F); for a RayQuery mesh shader beside a
+    // RayQuery pixel shader (0.109.0), the mesh stage's, the mesh shader the
+    // pixel stage's passes run.
     std::string vsText;
     ID3D12RootSignature* rs = nullptr;
     UINT param = 0, drawParam = 0, vsParam = 0;
@@ -471,16 +474,23 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     if (!over && !meshMode && !in.vs.pShaderBytecode) return fail("no vertex shader");
     std::string msText;
     if (meshMode) {
-        if (Dxr11ContainerUsesRayQuery(in.ms.pShaderBytecode, (SIZE_T)in.ms.BytecodeLength))
-            return fail("behind a RayQuery mesh shader (the next part of plan step 6)");
-        if (!dxch::Disassemble(in.ms.pShaderBytecode, (size_t)in.ms.BytecodeLength, &msText, &err))
-            return fail("its mesh shader could not be disassembled: " + err);
-        msText = llm::Normalize(msText);
+        // Over a RayQuery mesh shader's split (0.109.0): its part B (or F).
+        if (over) {
+            msText = over->vsText;
+        } else {
+            if (Dxr11ContainerUsesRayQuery(in.ms.pShaderBytecode, (SIZE_T)in.ms.BytecodeLength))
+                return fail("behind a RayQuery mesh shader, not split (the shim splits that one itself)");
+            if (!dxch::Disassemble(in.ms.pShaderBytecode, (size_t)in.ms.BytecodeLength, &msText, &err))
+                return fail("its mesh shader could not be disassembled: " + err);
+            msText = llm::Normalize(msText);
+        }
     }
     std::string vsText;
     // Over a RayQuery vertex shader's split (0.101.0): its part B (or F).
     std::vector<uint8_t> vsPlain;
-    if (over) {
+    if (over && meshMode) {
+        if (!AssembleParts(msText, &vsPlain, &err)) return fail("the mesh shader's part after its query: " + err);
+    } else if (over) {
         vsText = over->vsText;
         if (!AssembleParts(vsText, &vsPlain, &err)) return fail("the vertex shader's part after its query: " + err);
     } else if (!meshMode) {
@@ -549,7 +559,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
                 if (x.find("@dx.op.storePrimitiveOutput.i32(i32 172, ") != std::string::npos) {
                     const bool col2 = x.find(", i8 2, i32 ") != std::string::npos;
                     if (poison == 32 && !col2) {
-                        for (const char* v : { "i32 %sp.mx,", "i32 %sp.myz," }) {
+                        for (const char* v : { "i32 %sp.kgx,", "i32 %sp.kgyz," }) {
                             const size_t at = x.find(v);
                             if (at != std::string::npos) x.replace(at, std::strlen(v), "i32 0,");
                         }
@@ -709,8 +719,8 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     DrawStages app;
     // Over a vertex stage (0.101.0): its part B, on the shared signature (the
     // application's vertex shader is the Tier 1.1 one).
-    app.vs = over ? D3D12_SHADER_BYTECODE{ vsPlain.data(), vsPlain.size() } : in.vs;
-    app.ms = in.ms;
+    app.vs = over && !meshMode ? D3D12_SHADER_BYTECODE{ vsPlain.data(), vsPlain.size() } : in.vs;
+    app.ms = over && meshMode ? D3D12_SHADER_BYTECODE{ vsPlain.data(), vsPlain.size() } : in.ms;
     app.hs = in.hs;
     app.ds = in.ds;
     app.gs = in.gs;
@@ -723,9 +733,10 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     carrier->SetPrivateDataInterface(IID_Dxr11DrawPso, self);
     self->Release();   // the carrier holds it
     ProxyLog("[dxr-tier-11-proxy-log] RayQuery pixel shader SPLIT across its draw: %u dwords a node "
-             "(%u values carried past the query)%s%s%s\n", s.K, s.stored, over ? ", over a RayQuery vertex shader's split" : "",
+             "(%u values carried past the query)%s%s%s\n", s.K, s.stored, over && !meshMode ? ", over a RayQuery vertex shader's split" : "",
              s.loops ? ", the query in a loop: drawn in rounds, its outputs written by a last pass" : "",
-             meshMode ? ", behind a mesh shader writing the key per primitive"
+             meshMode ? (over ? ", over a RayQuery mesh shader's split, its part after the query writing the key "
+                                "per primitive" : ", behind a mesh shader writing the key per primitive")
              : tess ? (gsMode ? ", behind tessellation and its geometry shader"
                             : ", behind tessellation, a pass-through geometry shader added") : "");
     return carrier;
@@ -777,8 +788,18 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreate(ID3D12Device5* dev, const D3D12_GRA
 // own stream, its root signature, shaders and cached blob replaced and, for a
 // pass that tests nothing, its blend and depth-stencil state too, appended
 // where the stream leaves them at their defaults (which write and test).
+static ID3D12PipelineState* StreamDraw(ID3D12Device5* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
+                                       std::string* why, const PixelOver* over);
+
 ID3D12PipelineState* Dxr11DrawPso::TryCreateStream(ID3D12Device5* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
                                                    std::string* why) {
+    return StreamDraw(dev, desc, why, nullptr);
+}
+
+// The stream form's core; `over` a RayQuery mesh stage under the pixel split
+// (0.109.0).
+static ID3D12PipelineState* StreamDraw(ID3D12Device5* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
+                                       std::string* why, const PixelOver* over) {
     const psostream::Parsed p = psostream::Walk(desc);
     if (!p.complete) {
         *why = "a RayQuery pixel shader, split across its draw: its pipeline stream could not be read";
@@ -904,7 +925,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateStream(ID3D12Device5* dev, const D3D
         }
         D3D12_PIPELINE_STATE_STREAM_DESC sd = st.Desc();
         return dev2->CreatePipelineState(&sd, IID_PPV_ARGS(out));
-    }, why);
+    }, why, over);
 }
 
 // A RayQuery mesh shader (0.104.0, plan step 6): its inputs are its group and
@@ -929,8 +950,10 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     if (as.pShaderBytecode) return fail("behind an amplification shader (the next part of plan step 6)");
     if (!ms.pShaderBytecode || !Dxr11ContainerUsesRayQuery(ms.pShaderBytecode, (SIZE_T)ms.BytecodeLength))
         return fail("its mesh shader uses no RayQuery");
-    if (px.pShaderBytecode && Dxr11ContainerUsesRayQuery(px.pShaderBytecode, (SIZE_T)px.BytecodeLength))
-        return fail("beside a RayQuery pixel shader (the next part of plan step 6)");
+    // Beside a RayQuery pixel shader (0.109.0): this is the mesh stage, its
+    // scratch buffer at u1, and the pixel shader is split over its part B (or
+    // F), as a vertex stage's is (0.101.0).
+    const bool both = px.pShaderBytecode && Dxr11ContainerUsesRayQuery(px.pShaderBytecode, (SIZE_T)px.BytecodeLength);
     if (!p.rootSignature) return fail("its root signature is only in its shaders, not seen created");
     std::string text, folded, err;
     if (!dxch::Disassemble(ms.pShaderBytecode, (size_t)ms.BytecodeLength, &text, &err))
@@ -978,6 +1001,11 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
             tf = o;
         }
     }
+    if (both && (!rq::ScratchRegister(std::string(ta), 1, &ta, &err) ||
+                 !rq::ScratchRegister(std::string(tb), 1, &tb, &err) ||
+                 !rq::ScratchRegister(std::string(tq), 1, &tq, &err) ||
+                 (s.loops && !rq::ScratchRegister(std::string(tf), 1, &tf, &err))))
+        return fail(err);
     std::vector<uint8_t> a, b, qb, fb;
     if (!AssembleParts(ta, &a, &err)) return fail("the part before the query does not assemble: " + err);
     if (!AssembleParts(tb, &b, &err)) return fail("the part after the query does not assemble: " + err);
@@ -987,7 +1015,11 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     auto* self = new (std::nothrow) Dxr11DrawPso();
     if (!self) return fail("out of memory");
     auto bail = [&](const std::string& w) { self->Release(); return fail(w); };
-    if (!ExtendForSplit(dev, p.rootSignature, &self->rs, &self->param, &err)) return bail(err);
+    UINT pixelParam = 0, vsParam = 0;
+    if (!ExtendForSplit(dev, p.rootSignature, &self->rs, both ? &pixelParam : &self->param, &err,
+                        both ? &self->drawParam : nullptr, both ? &vsParam : nullptr))
+        return bail(err);
+    if (both) self->param = vsParam;
     self->mesh = true;
     self->K = s.K;
     self->G = s.G;
@@ -1036,6 +1068,46 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         sp->G = s.G;
         sp->NT = self->NT;
         self->meshSplit = sp;
+    }
+    if (both) {
+        // The pixel stage (0.109.0): the pixel shader's split over the mesh
+        // pipeline with this stage's part B (or F) as its mesh shader, on the
+        // same root signature. It holds this stage; the application holds its
+        // carrier. Its indirect DispatchMesh captures with this stage's
+        // capture pipeline, made below first.
+        HRESULT hc = dev->CreateRootSignature(0, g_groupCountMS, sizeof(g_groupCountMS), IID_PPV_ARGS(&self->meshCountRs));
+        if (FAILED(hc)) return bail("the driver did not create its group count capture's root signature");
+        {
+            psostream::Stream st;
+            if (!psostream::Copy(desc, &st)) return bail("its group count capture's stream could not be copied");
+            auto* r = static_cast<ID3D12RootSignature**>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE));
+            auto* m = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS));
+            if (!r || !m) return bail("its group count capture's stream has no root signature or mesh shader");
+            *r = self->meshCountRs;
+            *m = D3D12_SHADER_BYTECODE{ g_groupCountMS, sizeof(g_groupCountMS) };
+            if (auto* ps = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS))) *ps = {};
+            if (auto* c = static_cast<D3D12_CACHED_PIPELINE_STATE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)))
+                *c = {};
+            D3D12_PIPELINE_STATE_STREAM_DESC sd = st.Desc();
+            hc = dev2->CreatePipelineState(&sd, IID_PPV_ARGS(&self->meshCount));
+            if (FAILED(hc)) return bail("the driver did not create its group count capture's pipeline");
+        }
+        PixelOver over;
+        over.vsText = s.loops ? tf : tb;
+        over.rs = self->rs;
+        over.param = pixelParam;
+        over.drawParam = self->drawParam;
+        over.vsParam = vsParam;
+        over.vsStage = self;
+        std::string pwhy;
+        ID3D12PipelineState* carrier = StreamDraw(dev, desc, &pwhy, &over);
+        self->Release();
+        if (!carrier) return fail("its pixel shader: " + pwhy);
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh shader SPLIT at its query beside a RayQuery pixel shader: %u "
+                 "dwords a thread (%u values stored), %u a group, numthreads(%u,%u,%u)%s; the pixel shader split over "
+                 "its part after the query\n", s.K, s.stored, s.G, s.threads[0], s.threads[1], s.threads[2],
+                 s.loops ? ", in a loop: rounds at submit, then part F" : "");
+        return carrier;
     }
     // Part B: the application's stream, its mesh shader and root signature
     // replaced, its cached blob dropped.

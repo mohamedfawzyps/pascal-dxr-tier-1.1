@@ -129,7 +129,7 @@ std::string Normalize(const std::string& text) {
     // function turns out to reference it, so a module that never needed one is
     // byte-for-byte unchanged.
     size_t bodyStart = 0;
-    bool sawEntryLabel = false, refsEntry = false;
+    bool sawEntryLabel = false, refsEntry = false, first = false;
     for (const std::string& raw : SplitLines(text)) {
         std::string line = raw;
         if (line.rfind("define ", 0) == 0) {
@@ -137,6 +137,7 @@ std::string Normalize(const std::string& text) {
             bodyStart = out.size();
             sawEntryLabel = false;
             refsEntry = false;
+            first = true;
             out.push_back(line);
             continue;
         }
@@ -150,8 +151,13 @@ std::string Normalize(const std::string& text) {
         if (!inBody) { out.push_back(line); continue; }
 
         // Already normalised (a library the shim rewrote, disassembled
-        // again): its entry label is kept, never added a second time.
-        if (line.rfind("bb0:", 0) == 0) sawEntryLabel = true;
+        // again): its entry label is kept, never added a second time. A part
+        // the split made (0.109.0) names its entry (sp.bentry) and can carry a
+        // stale preds comment naming %bb0: a second label there would leave
+        // an empty block.
+        static const std::regex kNamedLabel(R"RX(^[A-Za-z_.$][\w.$-]*:)RX");
+        if (line.rfind("bb0:", 0) == 0 || (first && std::regex_search(line, kNamedLabel))) sawEntryLabel = true;
+        first = false;
         std::smatch m;
         if (std::regex_match(line, m, kLabelPred)) {
             if (m[1].str() == "0") sawEntryLabel = true;

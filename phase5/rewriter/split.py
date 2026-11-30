@@ -868,18 +868,18 @@ def ms_key(text, row):
     if lines[at].endswith(':'):
         at += 1
     lines[at:at] = [
-        '  %sp.mx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)',
-        '  %sp.my = call i32 @dx.op.groupId.i32(i32 94, i32 1)  ; GroupId(component)',
-        '  %sp.mz = call i32 @dx.op.groupId.i32(i32 94, i32 2)  ; GroupId(component)',
-        '  %sp.mh = shl i32 %sp.mz, 16',
-        '  %sp.myz = or i32 %sp.my, %sp.mh']
+        '  %sp.kgx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)',
+        '  %sp.kgy = call i32 @dx.op.groupId.i32(i32 94, i32 1)  ; GroupId(component)',
+        '  %sp.kgz = call i32 @dx.op.groupId.i32(i32 94, i32 2)  ; GroupId(component)',
+        '  %sp.kgh = shl i32 %sp.kgz, 16',
+        '  %sp.kgyz = or i32 %sp.kgy, %sp.kgh']
     out = []
     for l in lines:
         out.append(l)
         m = re.search(r'@dx\.op\.emitIndices\(i32 169, ([^,]+),', l)
         if m and l.startswith('  '):
             p = m.group(1).strip()
-            for c, v in enumerate(('%sp.mx', '%sp.myz', p.split()[1])):
+            for c, v in enumerate(('%sp.kgx', '%sp.kgyz', p.split()[1])):
                 out.append('  call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 %d, i32 0, i8 %d, i32 %s, %s)  '
                            '; StorePrimitiveOutput(outputSigId,rowIndex,colIndex,value,primitiveIndex)'
                            % (kid, c, v, p))

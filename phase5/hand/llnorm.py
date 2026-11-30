@@ -49,6 +49,7 @@ def normalize(text):
     """
     out = []
     in_body = False
+    first = False            # the line after `define`
     body_start = -1          # index in `out` of the `define` line
     saw_entry_label = False
     refs_entry = False
@@ -58,6 +59,7 @@ def normalize(text):
             body_start = len(out)
             saw_entry_label = False
             refs_entry = False
+            first = True
             out.append(line)
             continue
         if in_body and line == '}':
@@ -71,9 +73,13 @@ def normalize(text):
             continue
 
         # Already normalised (a library the shim rewrote, disassembled
-        # again): its entry label is kept, never added a second time.
-        if line.startswith('bb0:'):
+        # again): its entry label is kept, never added a second time. A part
+        # the split made (0.109.0) names its entry (sp.bentry) and can carry a
+        # stale preds comment naming %bb0: a second label there would leave
+        # an empty block.
+        if line.startswith('bb0:') or (first and re.match(r'^[A-Za-z_.$][\w.$-]*:', line)):
             saw_entry_label = True
+        first = False
 
         # Block definitions. The preds list is only a comment, but leaving it
         # stale would make the file misleading to read, so rename it too.

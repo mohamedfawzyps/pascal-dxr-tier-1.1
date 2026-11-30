@@ -165,6 +165,16 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.109.0: PLAN STEP 6 d, A RAYQUERY MESH SHADER BESIDE A RAYQUERY PIXEL
+SHADER.** Two stages, as 0.101.0's vertex and pixel: the mesh stage's split
+(scratch at u1), its part B (or F) the pixel split's mesh shader, keyed per
+primitive; both at submit, the mesh stage's last list drawing the pixel
+stage's pass 0. **The key's names took `%sp.mz`, which part F defines**
+(renamed, checked). **The normaliser labelled an already-labelled entry**
+when a stale preds comment named `%bb0`, in both implementations; fixed.
+Refused by name: an amplification shader (NEXT), a mesh shader emitting no
+indices.
+
 **0.108.0: PLAN STEP 6 d, A RAYQUERY PIXEL SHADER BEHIND A MESH SHADER.**
 The rasterizer makes no primitive id there, so the shim rewrites the mesh
 shader to write a per-primitive key (group, primitive index) beside each

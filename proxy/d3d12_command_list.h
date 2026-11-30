@@ -492,6 +492,11 @@ private:
     // 0.106.0; an indirect DispatchMesh's command (0.107.0): `readback` its
     // groups, read at submit.
     void DrawSplitMesh(UINT x, UINT y, UINT z);   // 0.108.0
+    // A draw's state kept for submit, its counter and readback, and the query
+    // part's pending dispatch (0.91.0; a function of its own in 0.109.0).
+    // Null, or why it cannot be.
+    const char* PrepareDraw(const std::shared_ptr<Dxr11DrawPend>& d, class Dxr11DrawPso* stage,
+                            Dxr11PendingDispatch* pd);
     void QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback = nullptr, UINT cmd = 0,
                        bool counted = false, ID3D12Resource* counts = nullptr);
     void MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset,

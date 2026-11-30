@@ -259,7 +259,7 @@ def instvs_checks(f, path, row, cmd='instvs', rows=None):
     return good
 
 
-def stage_checks(name, cmd, inputs, args):
+def stage_checks(name, cmd, inputs, args, fix=False):
     """A stage before a split pixel shader rewritten by both rewriters
     (0.99.0: the hull and domain shaders, the pass-through geometry shader,
     a geometry shader behind tessellation): identical and valid. The output
@@ -277,6 +277,19 @@ def stage_checks(name, cmd, inputs, args):
     same = io.open(py, encoding='utf-8').read() == io.open(cc, encoding='utf-8').read()
     r = subprocess.run([os.path.join('phase5out', 'dxilrt.exe'), 'asm', py, py + '.dxil'], capture_output=True, text=True)
     valid = 'validated and signed ok' in r.stdout + r.stderr
+    # A split's part (0.109.0) still declares the module flags of the shader
+    # it came from; the proxy corrects them from the validator, as
+    # split_checks does.
+    if fix and not valid:
+        import rghost
+        text = rghost.fix_flags(io.open(py, encoding='utf-8').read(), r.stdout + r.stderr)
+        if text is not None:
+            fixed = py + '.fixed.ll'
+            with io.open(fixed, 'w', encoding='utf-8', newline='\n') as h:
+                h.write(text)
+            r = subprocess.run([os.path.join('phase5out', 'dxilrt.exe'), 'asm', fixed, fixed + '.dxil'],
+                               capture_output=True, text=True)
+            valid = 'validated and signed ok' in r.stdout + r.stderr
     good = same and valid
     print('  %s %-34s %s' % ('ok      ' if good else 'FAILED  ', name,
                              'identical, valid' if good else 'identical=%s valid=%s' % (same, valid)))
@@ -1115,7 +1128,28 @@ def main():
         else:
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
             ok.append(False)
-    for f in ('ps_ms', 'ps_ms_sm66', 'ps_ms_loop'):
+    # 0.109.0: beside a RayQuery pixel shader, the mesh key written into the
+    # mesh shader's part B, and into a loop's part F (whose own names once
+    # took %sp.mz, which the key's used too).
+    import subprocess
+    import tempfile
+    for f, part in (('ms_rq', 'b'), ('ms_rq_loop', 'f')):
+        path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
+        if not os.path.isfile(path):
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
+            continue
+        d = tempfile.mkdtemp()
+        outs = [os.path.join(d, x + '.ll') for x in 'aqb']
+        subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'split', path] + outs,
+                       capture_output=True, text=True)
+        src = outs[2] + ('.f' if part == 'f' else '')
+        if not os.path.isfile(src):
+            print('  FAILED   %-34s its part %s was not written' % ('mesh key (%s part %s)' % (f, part), part.upper()))
+            ok.append(False)
+            continue
+        ok.append(stage_checks('mesh key (%s part %s)' % (f, part.upper()), 'mskey', [src], ['3'], True)[0])
+    for f in ('ps_ms', 'ps_ms_sm66', 'ps_ms_loop', 'ps_msq', 'ps_msq_sm66'):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if os.path.isfile(path):
             ok.append(split_checks(f, path, 3, True))
@@ -1128,7 +1162,7 @@ def main():
     # 0.106.0: the query in a loop, its mesh ops logged for a part F (checked
     # and validated beside B); one inside the loop refused by both.
     for f in ('ms_base', 'ms_gs', 'ms_alpha', 'ms_base_sm66', 'ms_outfirst', 'ms_outprim', 'ms_loop', 'ms_loop_sm66',
-              'ms_loopprim'):
+              'ms_loopprim', 'ms_rq', 'ms_rq_sm66', 'ms_rq_loop'):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if os.path.isfile(path):
             ok.append(split_checks(f, path))

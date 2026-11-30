@@ -24,6 +24,56 @@ not.
 
 ---
 
+## 0.109.0
+
+**Plan step 6 d: a RayQuery mesh shader beside a RayQuery pixel shader is
+drawn.** Refused by name since 0.104.0.
+
+- **Two stages, as a vertex shader beside a pixel shader is (0.101.0).** The
+  mesh stage is split at its query as before, its scratch buffer moved to
+  u1. The pixel shader is split over the mesh pipeline, with the mesh
+  stage's part B (or, with its query in a loop, part F) as its mesh shader,
+  writing the key per primitive (0.108.0). Both share one root signature.
+- **Both stages run at submit:**
+  - the mesh stage's A and query (or its rounds);
+  - then, on the mesh stage's last list, the pixel stage's pass 0, over the
+    mesh stage's scratch buffer;
+  - then the pixel stage's passes.
+  - An indirect `DispatchMesh` runs both per command, each command's groups
+    captured as in 0.107.0. The application's queries count the pixel
+    stage's last pass.
+- **A name collision, found by reading before building:** the key's own
+  values took `%sp.mz`, which part F of a mesh shader with its query in a
+  loop already defines. They are `%sp.kg*` now, in both rewriters. A new
+  check keys part F and part B in both rewriters, and with the old name
+  part F fails to assemble ("multiple definition of local value named
+  'sp.mz'").
+- **The normaliser labelled an entry block that already had a label**, in
+  both implementations. A split part names its entry (`sp.bentry`) and can
+  carry a stale `; preds` comment naming `%bb0`, which the normaliser
+  counts as a reference to the entry. It then added `bb0:` in front of the
+  existing label, leaving an empty block. A named label as a function's
+  first line now counts as the entry's. The proxy never normalises a part
+  twice, so no draw was affected.
+- **Refused by name, still:** an amplification shader (the next part of
+  step 6), and a mesh shader that emits no indices.
+- **Tests:**
+  - `ms_rq` (a query per thread, its result in a vertex output, the cells
+    overlapping, `PRIMDATA` per primitive) beside `ps_msq` (its own query,
+    plus the mesh stage's result), at 6.5 and 6.6, with the mesh shader's
+    query in a loop (`ms_rq_loop`), the pixel shader's in a loop
+    (`ps_ms_loop`), indirect, with a count buffer, and with pipeline
+    statistics and an occlusion query around them: all match WARP's native
+    run through the shim.
+  - Poisons diverge:
+    - 28 (no query part of the mesh stage, at submit now too);
+    - 6 and 30 (the mesh stage's rounds);
+    - 7, 32 and 33 (the pixel stage);
+    - 31 and 11 (indirect);
+    - 25 (the query).
+  - The debug layer is silent. Rewriter checks 204 of 204. Dispatch suite
+    green (341 cases, 382 poisons diverge; the gitest --gpuinst pair passed), Escher 845 of 845 byte-identical.
+
 ## 0.108.0
 
 **Plan step 6 d: a RayQuery pixel shader behind a mesh shader is drawn.**

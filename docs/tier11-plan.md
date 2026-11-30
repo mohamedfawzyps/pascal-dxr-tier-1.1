@@ -439,6 +439,10 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   calls, direct or indirect. Refused by name: a mesh shader emitting no
   indices, a RayQuery mesh shader with a RayQuery pixel shader. Next: those
   two together, then an amplification shader.
+- d. RayQuery mesh shader beside a RayQuery pixel shader DONE 0.109.0: the
+  mesh stage's split (scratch at u1) and the pixel split over its part B (or
+  F), both at submit, the mesh stage's last list drawing the pixel stage's
+  pass 0. Next: an amplification shader.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 
