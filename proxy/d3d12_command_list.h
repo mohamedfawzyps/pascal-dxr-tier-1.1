@@ -232,6 +232,11 @@ struct Dxr11PendingDispatch {
     // from its latest build (0.54.0): its arguments, no readback.
     bool                                         giDirect = false;
     D3D12_DISPATCH_RAYS_DESC                     giDesc{};
+    // A RayQuery DXR shader's dispatch (proxy/rg_query) deferred the same
+    // way (0.112.0): the scenes its queries trace, and the build of each it
+    // was recorded against, read at submit before it is issued.
+    std::vector<D3D12_GPU_VIRTUAL_ADDRESS>       rgqScenes;
+    std::vector<UINT64>                          rgqBuilds;
     // Its scene is in its records, through their local root signatures: the
     // raygen record (0.55.0), and with a recursion depth above 1 the miss and
     // hit tables (0.56.0), which could not all be read when it was recorded.
@@ -440,6 +445,9 @@ private:
     bool QueueStaleRays(const D3D12_DISPATCH_RAYS_DESC& d,
                         const std::vector<D3D12_GPU_VIRTUAL_ADDRESS>& scenes,
                         const gidx::SceneSel& sel);
+    // A RayQuery DXR shader's dispatch whose scene is not read from its
+    // latest build: deferred to submit, where that build has run (0.112.0).
+    bool QueueStaleRaygenQuery(const rgq::Info& info, const D3D12_DISPATCH_RAYS_DESC& d);
     // A GeometryIndex() dispatch whose scene is in records in GPU memory:
     // copies of those recorded, the dispatch deferred to submit.
     bool QueueLocalRays(gidx::Info& gi, const D3D12_DISPATCH_RAYS_DESC& d);

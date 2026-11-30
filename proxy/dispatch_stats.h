@@ -37,6 +37,8 @@ enum Counter {
     kRefusedSplit,        // a split pipeline dispatched where the split cannot run
     kDrawSplit,           // draws of a RayQuery pixel shader, split across the draw (0.91.0)
     kRefusedDraw,         // such draws the split cannot run
+    kRgqDrawn,            // dispatches of a pipeline with a RayQuery DXR shader, drawn (0.112.0)
+    kRgqNotDrawn,         // and not drawn: until 0.112.0 counted nowhere
     kCount
 };
 

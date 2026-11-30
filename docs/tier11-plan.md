@@ -453,6 +453,9 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   in compute, DispatchMesh logged, part F copying the payload back in and
   calling it. Next: a RayQuery mesh shader behind an amplification shader
   (the payload crossing), then the two-stage combinations with it.
+- 0.112.0, not a plan step: a RayQuery DXR shader's dispatch (step 4) on a
+  GPU-written scene not read yet is deferred to submit instead of refused
+  (the intermittent gitest --gpuinst failure).
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

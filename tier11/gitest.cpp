@@ -145,6 +145,10 @@ static int g_indirect = 0;   // 1 arguments in upload memory, 2 in GPU memory
 // 0 none, 1 --libassoc, 2 --libhg, 3 --libsplit, 4 --dxilassoc, 5 --dxildefault
 static int g_libassoc = 0;
 static bool g_gpuinst = false, g_stale = false, g_deserialize = false;
+// --samelist: the scene is built in the list that traces it, not submitted
+// first, so a scene whose instances are written on the GPU cannot have been
+// read by the shim when the dispatch is recorded (0.112.0).
+static bool g_samelist = false;
 static int g_localScene = 0;   // 1 a root SRV in the raygen's record, 2 a descriptor table
 static int g_bigLrs = 0;       // 1 --biglrs, 2 --biglrsfull
 static bool g_gpuSbt = false;
@@ -804,7 +808,7 @@ static std::vector<uint32_t> Run(IDXGIAdapter1* ad, const Layout& L) {
         dl.NumDescs = 1; dl.InstanceDescs = db->GetGPUVirtualAddress();
         decoy = BuildAS(g, dl, keep);
     }
-    g.flush();
+    if (!g_samelist) g.flush();
 
     // Global: constants b0, TLAS t0, output u0. Local: one constant at
     // b0 space1, or three at b1 space1 for the second closest-hit.
@@ -1321,6 +1325,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--dxilassoc")) g_libassoc = 4;
         else if (!std::strcmp(argv[i], "--dxildefault")) g_libassoc = 5;
         else if (!std::strcmp(argv[i], "--gpuinst")) g_gpuinst = true;
+        else if (!std::strcmp(argv[i], "--samelist")) g_samelist = true;
         else if (!std::strcmp(argv[i], "--stale")) g_stale = g_gpuinst = true;
         else if (!std::strcmp(argv[i], "--deserialize")) g_deserialize = true;
         else if (!std::strcmp(argv[i], "--localscene")) g_localScene = 1;

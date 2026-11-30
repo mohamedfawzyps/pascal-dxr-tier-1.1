@@ -165,6 +165,17 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.112.0: THE gitest --gpuinst FAILURE WAS A REFUSAL THAT DREW NOTHING.**
+A RayQuery DXR shader's dispatch whose GPU-written scene was not read yet
+(a submission late) was refused at record time, one log line, counted
+nowhere; timing decided it, so full suite runs only. Now deferred to submit,
+as GeometryIndex() dispatches have been since 0.54.0. `gitest --samelist`
+makes it certain (scene built in the tracing list); `DXR_TIER11_RGQ_NODEFER=1`
+brings the old refusal back and every layout diverges. Stats now count this
+path. **A refusal no counter sees is a silent wrong result with a log line.**
+NEXT: back to plan step 6 d, a RayQuery mesh shader behind an amplification
+shader (the payload crossing).
+
 **0.111.0: PLAN STEP 6 d, AN AMPLIFICATION SHADER'S QUERY IN A LOOP.** As
 0.106.0's mesh loop: A, Q and B in compute in rounds at submit,
 `DispatchMesh` logged, the payload saved every round; part F, the
@@ -172,7 +183,7 @@ amplification shader, copies the payload back in and calls `DispatchMesh`
 unconditionally (it must dominate every exit). The proxy took it as it was.
 Refused by name: more than one `DispatchMesh` site. **The open `gitest --gpuinst`
 failure is a real wrong result** (every pixel of whole layouts on the 1070,
-WARP stable; full suite runs only): to be found. NEXT: a RayQuery mesh
+WARP stable; full suite runs only): found in 0.112.0. NEXT: a RayQuery mesh
 shader behind an amplification shader (the payload crossing), then the
 remaining two-stage combinations.
 

@@ -24,6 +24,44 @@ not.
 
 ---
 
+## 0.112.0
+
+**The open `gitest --gpuinst` failure is found and fixed: a RayQuery DXR
+shader's dispatch whose scene was not read yet drew NOTHING, and said so in
+one log line counted nowhere.** Open since 0.108.0's suite runs.
+
+- **What it was.** A pipeline with RayQuery in its raygen, closest-hit or
+  miss (proxy/rg_query, 0.81.0) needs its scene's instances read from the
+  scene's latest build. Instances written on the GPU are read by a save pass
+  and a readback, parsed a submission late. When that read had not landed by
+  the time the dispatch was recorded, the dispatch was refused ("RayQuery DXR
+  shader dispatch NOT DRAWN: a scene a query traces is not read from its
+  latest build yet") and the output kept whatever it held. Whether it had
+  landed was timing, so whole layouts came out wrong in some full suite runs
+  (4 of 6 on 0.108.0 to 0.111.0) and never alone. The layouts that failed in
+  0.111.0's run are exactly the ones whose dispatch logged that line.
+- **The GeometryIndex() path already deferred this case to submit (0.54.0);
+  the RayQuery DXR shader path never did.** Now it does
+  (`QueueStaleRaygenQuery`): the dispatch is queued with the build of each
+  scene it traces, and at submit, once the segment has run, each build is
+  read (`astrack::BringToBuild`) and the dispatch issued on the shim's list
+  through the same `DispatchRaygenQuery` an indirect one uses. A build that
+  cannot be read there is named, not drawn.
+- **Reproduced on demand, not by luck.** `gitest --samelist` builds the
+  scene in the list that traces it, so with `--gpuinst` the read cannot have
+  landed when the dispatch is recorded. With `DXR_TIER11_RGQ_NODEFER=1` (the
+  old refusal) every layout of `--rgquery` and of `--chquery` diverges, with
+  the suite failure's own signature (11, 7, 17, 12 distinct geometry
+  indices on 4 geometries: an unwritten buffer); without it all match.
+- **The stats line now counts this path**: "RayQuery in DXR shaders: drawn
+  N, NOT DRAWN N". Until now its dispatches, drawn or refused, were counted
+  nowhere, so the failing runs' stats said REFUSED 0.
+- **Tests:** `--gpuinst --samelist` at 6.5 and 6.6 for `--rgquery`, and for
+  `--chquery` alone and with `--rgquery`, in the dispatch suite; the
+  no-defer poison diverges for both. The GeometryIndex() path with
+  `--samelist` matches too. Dispatch suite all pass, 0 failures. No rewriter change, so the
+  rewriter checks and the Escher comparison were not rerun.
+
 ## 0.111.0
 
 **Plan step 6 d: an amplification shader with its query in a loop is

@@ -30,7 +30,7 @@ void Line(const uint64_t* c, const char* when, const std::string& live) {
              "resolved %llu, table unbuildable %llu, held back %llu, indirect "
              "with zero groups %llu; tables built %llu (into a spare %llu), reused %llu, "
              "buffers freed %llu; top-level reads: new "
-             "%llu, changed %llu, unchanged %llu%s%s\n",
+             "%llu, changed %llu, unchanged %llu; RayQuery in DXR shaders: drawn %llu, NOT DRAWN %llu%s%s\n",
              when,
              (unsigned long long)c[kDrawn], (unsigned long long)c[kIndirect],
              (unsigned long long)c[kOwnLayout], (unsigned long long)c[kSplit],
@@ -47,6 +47,7 @@ void Line(const uint64_t* c, const char* when, const std::string& live) {
              (unsigned long long)c[kTableCached], (unsigned long long)c[kTableFreed],
              (unsigned long long)c[kTlasNew], (unsigned long long)c[kTlasChanged],
              (unsigned long long)c[kTlasSame],
+             (unsigned long long)c[kRgqDrawn], (unsigned long long)c[kRgqNotDrawn],
              live.empty() ? "" : "; live: ", live.c_str());
 }
 

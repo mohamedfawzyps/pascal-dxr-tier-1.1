@@ -854,7 +854,8 @@ Write-Host ''
 Write-Host '=== RayQuery in an application raygen, closest-hit and miss (gitest --rgquery, --chquery) ==='
 foreach ($a in @(@(), @('--sm66'), @('--table'), @('--bindless'), @('--bindlessrc'), @('--dynmiss'),
                  @('--indirect'), @('--indirectgpu'), @('--gpusbt'), @('--gpuinst'), @('--twoscenes'),
-                 @('--sm66', '--dynmiss'), @('--sm66', '--indirectgpu'), @('--sm66', '--gpusbt'))) {
+                 @('--sm66', '--dynmiss'), @('--sm66', '--indirectgpu'), @('--sm66', '--gpusbt'),
+                 @('--gpuinst', '--samelist'), @('--sm66', '--gpuinst', '--samelist'))) {
     $gi = & .\gitest.exe --rgquery @a 2>&1
     if ($gi -match 'ALL MATCH') { Write-Host "  gitest --rgquery $($a -join ' '): all layouts match" }
     else { Write-Host "  gitest --rgquery $($a -join ' '): NOT ALL MATCH"; $failed++; $gi | Where-Object { "$_" -notmatch '^\w+\s+MATCH|^$' } | Select-Object -Last 12 | ForEach-Object { Write-Host "    $_" } }
@@ -874,7 +875,8 @@ foreach ($p in @('1', '2')) {
 # WARP's scene globally (--warpglobal).
 foreach ($a in @(@(), @('--sm66'), @('--table'), @('--bindless', '--warpglobal'), @('--bindlessrc', '--warpglobal'),
                  @('--dynmiss'), @('--indirect'), @('--indirectgpu'), @('--gpusbt'), @('--gpuinst'),
-                 @('--twoscenes'), @('--rgquery'), @('--rgquery', '--sm66'), @('--sm66', '--indirectgpu'))) {
+                 @('--twoscenes'), @('--rgquery'), @('--rgquery', '--sm66'), @('--sm66', '--indirectgpu'),
+                 @('--gpuinst', '--samelist'), @('--rgquery', '--gpuinst', '--samelist'))) {
     $gi = & .\gitest.exe --chquery @a 2>&1
     if ($gi -match 'ALL MATCH') { Write-Host "  gitest --chquery $($a -join ' '): all layouts match" }
     else { Write-Host "  gitest --chquery $($a -join ' '): NOT ALL MATCH"; $failed++; $gi | Where-Object { "$_" -notmatch '^\w+\s+MATCH|^$' } | Select-Object -Last 12 | ForEach-Object { Write-Host "    $_" } }
@@ -884,6 +886,17 @@ $gi = & .\gitest.exe --chquery mult 2>&1
 Remove-Item env:DXR_TIER11_RGQ_POISON
 if ($gi -match 'DIVERGE') { Write-Host '  gitest --chquery, DXR_TIER11_RGQ_POISON=2: diverges' }
 else { Write-Host '  POISON NOT SEEN: gitest --chquery, DXR_TIER11_RGQ_POISON=2'; $failed++ }
+# A scene whose instances are written on the GPU, built in the list that
+# traces it (--samelist): not read when the dispatch is recorded, so it is
+# deferred to submit (0.112.0). Refused at record time, as before, it draws
+# nothing: every layout diverges.
+foreach ($q in @('--rgquery', '--chquery')) {
+    $env:DXR_TIER11_RGQ_NODEFER = '1'
+    $gi = & .\gitest.exe $q --gpuinst --samelist mult 2>&1
+    Remove-Item env:DXR_TIER11_RGQ_NODEFER
+    if ($gi -match 'DIVERGE') { Write-Host "  gitest $q --gpuinst --samelist, DXR_TIER11_RGQ_NODEFER=1: diverges" }
+    else { Write-Host "  POISON NOT SEEN: gitest $q --gpuinst --samelist, DXR_TIER11_RGQ_NODEFER=1"; $failed++ }
+}
 # Collections, Unreal's way (0.83.0, plan step 4 d): every shader in a
 # collection of its own, exports renamed (the hit collection exports
 # ClosestHit as CH_a), linked into a pipeline or added by AddToStateObject

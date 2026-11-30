@@ -2239,8 +2239,12 @@ void Dxr11CommandList::DispatchRaygenQuery(ID3D12GraphicsCommandList4* cl, const
     } else {
         std::vector<gidx::SceneSel> sels(info.hosted.size());
         for (size_t k = 0; k < sels.size(); ++k) ScenesSel(info.hosted[k].scenes, b, &sels[k]);
-        if (rgq::Dispatch(cl, RealDevice(), info, d, sels, owner, restore, &why)) return;
+        if (rgq::Dispatch(cl, RealDevice(), info, d, sels, owner, restore, &why)) {
+            dstats::Add(dstats::kRgqDrawn);
+            return;
+        }
     }
+    dstats::Add(dstats::kRgqNotDrawn);
     static LONG n = 0;
     if (InterlockedIncrement(&n) <= 16)
         ProxyLog("[dxr-tier-11-proxy-log] RayQuery DXR shader dispatch NOT DRAWN: %s\n", why.c_str());
@@ -2250,6 +2254,7 @@ void STDMETHODCALLTYPE Dxr11CommandList::DispatchRays(const D3D12_DISPATCH_RAYS_
     WorkBarrier();
     if (d)
         if (std::shared_ptr<rgq::Info> rq = rgq::Get(m_bindings.stateObject)) {
+            if (QueueStaleRaygenQuery(*rq, *d)) return;
             DispatchRaygenQuery(m_real, *rq, m_bindings, *d, this, [this] { RestoreComputeAfterCapture(); });
             return;
         }
@@ -2275,6 +2280,61 @@ void STDMETHODCALLTYPE Dxr11CommandList::DispatchRays(const D3D12_DISPATCH_RAYS_
     DispatchGeometryIndex(m_real, RealDevice(), *gi, m_bindings.stateObject, srvs, exact, sel,
                           DispatchPairs(*gi, m_bindings, *d), this, *d, m_bindings.heaps,
                           [this] { RestoreComputeAfterCapture(); });
+}
+
+// DXR_TIER11_RGQ_NODEFER=1: refuse at record time, as before 0.112.0 (the
+// sensitivity check of the deferral).
+static bool RaygenQueryStalePoison() {
+    static const bool p = [] {
+        char b[4] = {};
+        return GetEnvironmentVariableA("DXR_TIER11_RGQ_NODEFER", b, sizeof(b)) && b[0] == '1';
+    }();
+    return p;
+}
+
+// Until 0.112.0 such a dispatch was refused at record time whenever its
+// scene's instances are written on the GPU and their read, a submission
+// late, had not landed yet: nothing drawn, logged once among many lines,
+// counted nowhere. Whether it had landed was timing, so `gitest --rgquery
+// --gpuinst` lost whole layouts in some full suite runs and none alone.
+bool Dxr11CommandList::QueueStaleRaygenQuery(const rgq::Info& info, const D3D12_DISPATCH_RAYS_DESC& d) {
+    if (rgq::Untouched(info, d) || gidx::Get(m_bindings.stateObject)) return false;
+    if (RaygenQueryStalePoison()) return false;
+    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> scenes;
+    for (const auto& h : info.hosted) {
+        gidx::SceneSel sel;
+        ScenesSel(h.scenes, m_bindings, &sel);
+        if (!sel.valid) return false;   // refused by name at the dispatch
+        for (auto a : sel.scenes)
+            if (a && std::find(scenes.begin(), scenes.end(), a) == scenes.end()) scenes.push_back(a);
+    }
+    // The same test rgq::Dispatch refuses on.
+    bool stale = false;
+    for (auto a : scenes) {
+        std::vector<D3D12_RAYTRACING_INSTANCE_DESC> descs;
+        std::vector<astrack::TlasInfo::Row> rows;
+        const UINT64 b = astrack::LatestBuild(a);
+        if (b && astrack::InstancesAt(a, b, &descs, &rows)) continue;
+        if (!astrack::Current({ a }) || !astrack::Rows(a, &rows)) stale = true;
+    }
+    if (!stale || !RealDevice() || !m_allocator) return false;
+    Dxr11PendingDispatch pend;
+    for (auto a : scenes) {
+        const UINT64 b = astrack::LatestBuild(a);
+        if (!b) return false;   // never seen being built: refused by name at the dispatch
+        pend.rgqScenes.push_back(a);
+        pend.rgqBuilds.push_back(b);
+    }
+    pend.giDirect = true;
+    pend.giDesc = d;
+    pend.bindings = m_bindings;
+    pend.bindings.Retain();
+    m_openPendings.push_back(pend);
+    static LONG once = 0;
+    if (InterlockedCompareExchange(&once, 1, 0) == 0)
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery DXR shader dispatch deferred to submit: a "
+                 "scene its queries trace is not read from its latest build yet\n");
+    return true;
 }
 
 bool Dxr11CommandList::QueueStaleRays(const D3D12_DISPATCH_RAYS_DESC& d,
@@ -2811,6 +2871,24 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                         ProxyLog("[dxr-tier-11-proxy-log] GeometryIndex(): the scene in the shader "
                                  "records is not resolved at submit (%s); judged over every live "
                                  "scene\n", lw.empty() ? "the record could not be read" : lw.c_str());
+                }
+            }
+            // A RayQuery DXR shader's dispatch deferred for its scene
+            // (0.112.0): the segment has run, so every build it was recorded
+            // against has too, and is read now.
+            if (!pend.rq && !pend.rgqScenes.empty()) {
+                bool ok = pend.rgqBuilds.size() == pend.rgqScenes.size();
+                for (size_t k = 0; ok && k < pend.rgqScenes.size(); ++k)
+                    ok = pend.rgqBuilds[k] &&
+                         astrack::BringToBuild(pend.rgqScenes[k], pend.rgqBuilds[k], this);
+                if (!ok) {
+                    dstats::Add(dstats::kRgqNotDrawn);
+                    static LONG n = 0;
+                    if (InterlockedIncrement(&n) <= 16)
+                        ProxyLog("[dxr-tier-11-proxy-log] RayQuery DXR shader dispatch NOT DRAWN at "
+                                 "submit: the instances of the build its scene had could not be "
+                                 "read\n");
+                    continue;
                 }
             }
             // A GeometryIndex() dispatch: the segment has run, so the build
