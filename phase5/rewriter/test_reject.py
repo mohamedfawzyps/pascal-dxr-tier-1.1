@@ -1108,15 +1108,22 @@ def main():
     # 0.104.0: a RayQuery mesh shader split as a compute shader, part B a mesh
     # shader again. 0.105.0: its outputs before the query moved to its exit
     # (an if-then's under a flag); an if-else's refused by both.
-    for f in ('ms_base', 'ms_gs', 'ms_alpha', 'ms_base_sm66', 'ms_outfirst', 'ms_outprim'):
+    # 0.106.0: the query in a loop, its mesh ops logged for a part F (checked
+    # and validated beside B); one inside the loop refused by both.
+    for f in ('ms_base', 'ms_gs', 'ms_alpha', 'ms_base_sm66', 'ms_outfirst', 'ms_outprim', 'ms_loop', 'ms_loop_sm66',
+              'ms_loopprim'):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if os.path.isfile(path):
             ok.append(split_checks(f, path))
         else:
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
             ok.append(False)
-    early = os.path.join('phase6', 'cases', 'ms', 'ms_outelse.ll')
-    if os.path.isfile(early):
+    for name, why in (('ms_outelse', 'a mesh output before its query'), ('ms_loopin', 'a mesh output inside a loop')):
+        early = os.path.join('phase6', 'cases', 'ms', name + '.ll')
+        if not os.path.isfile(early):
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % name)
+            ok.append(False)
+            continue
         import subprocess
         import tempfile
         d = tempfile.mkdtemp()
@@ -1125,13 +1132,10 @@ def main():
                             outs[:3], capture_output=True, text=True)
         r2 = subprocess.run([DXRW, 'split', early] + outs[3:], capture_output=True, text=True)
         e1, e2 = r1.stderr.strip(), r2.stderr.strip()
-        good = r1.returncode != 0 and r2.returncode != 0 and e1 == e2 and 'a mesh output before its query' in e1
-        print('  %s %-34s %s' % ('ok      ' if good else 'FAILED  ', 'split (ms_outelse)',
+        good = r1.returncode != 0 and r2.returncode != 0 and e1 == e2 and why in e1
+        print('  %s %-34s %s' % ('ok      ' if good else 'FAILED  ', 'split (%s)' % name,
                                  'refused by both: ' + e1[9:90] if good else e1[:60] + ' | ' + e2[:60]))
         ok.append(good)
-    else:
-        print('  FAILED   %-34s input missing (build_phase5.bat)' % 'ms_outelse')
-        ok.append(False)
     # 0.103.0: a geometry or hull shader's UAV writes left out of a split
     # pixel shader's passes before its last; refused where their result is
     # used.

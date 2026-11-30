@@ -24,6 +24,49 @@ not.
 
 ---
 
+## 0.106.0
+
+**Plan step 6 d: a RayQuery mesh shader with its query in a loop is drawn.**
+Refused by name in 0.104.0 and 0.105.0.
+
+- **Threads of one group can leave the loop in different rounds**, and a mesh
+  shader's outputs belong to its group, written in one invocation of it. So
+  A, Q and B all run in compute, in rounds at submit, exactly as a compute
+  shader's split in a loop does (0.88.0), and a part F, the mesh shader,
+  writes the outputs once every thread has left the loop.
+- **Each mesh op is logged in the thread's record** instead of run
+  (`SetMeshOutputCounts`, `EmitIndices`, vertex and primitive stores; both
+  rewriters, byte-identical): a word per block saying its ops ran, cleared on
+  entering the shader, and a field per operand computed at run time. Part F
+  runs them in the shader's order, each block's where its word is set. An
+  op on any path is served this way, an if-else's too.
+- **The validator wants `SetMeshOutputCounts` to dominate every output**, so
+  part F cannot run it under a word. Every thread runs it, once, first, with
+  the counts a thread that logged it leaves in groupshared memory (they are
+  the group's), and 0 and 0 when none did, as in a group that returned
+  before it.
+- The application's queries open at the `DispatchMesh` count part F alone,
+  in parts of the shim's own (0.103.0); the rounds run outside them.
+- **Refused by name:** a mesh output inside a loop of such a shader
+  (`ms_loopin`), which each pass would write again. Still refused from
+  0.105.0: outputs before the query on both arms of an if-else, with the
+  query NOT in a loop. The log is the route for those too. Then the rest of
+  step 6:
+  - an indirect `DispatchMesh`;
+  - a RayQuery pixel shader behind a mesh shader;
+  - an amplification shader.
+- **Tests:**
+  - `ms_loop` (1 to 3 rounds a thread, so a group's threads leave in
+    different rounds), `ms_loop_sm66`, and `ms_loopprim` (indices in an
+    if-then before the loop, `SV_CullPrimitive` after it from what the loop
+    found) match WARP's native run through the shim, with pipeline
+    statistics and an occlusion query around them too.
+  - Poisons diverge: 2 (no part A), 6 (no round after the first), 30 (part F
+    runs every logged op, set or not: 6538 and 4074 pixels), 25 (part F not
+    counted in the query).
+  - The debug layer is silent.
+  - Rewriter checks 191 of 191. Dispatch suite green (125 draw cases, 13 of them mesh on WARP through the shim, every poison diverging), Escher 845 of 845 byte-identical.
+
 ## 0.105.0
 
 **Plan step 6 d: a RayQuery mesh shader writing outputs before its query is

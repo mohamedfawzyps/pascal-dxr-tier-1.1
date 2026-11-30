@@ -411,6 +411,12 @@ public:
     // its threads, for the scratch buffer.
     bool mesh = false;
     UINT G = 0, NT = 0;
+    // A mesh shader's query in a loop (0.106.0): A, Q and B compute shaders
+    // run in rounds at submit, as a compute shader's split in a loop is
+    // (these parts, A pass1 and B passB, the query `q`); then part F, the
+    // application's mesh pipeline with F as its mesh shader (pass2), writing
+    // the mesh ops the rounds logged.
+    std::shared_ptr<Dxr11RayQueryPso::SplitParts> meshSplit;
     // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): this
     // object is the pixel stage, its vertex shader the vertex stage's part B
     // (or F), and `vsStage` the vertex stage (passes 0 and 1, Q, B's rounds;

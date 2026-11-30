@@ -841,10 +841,27 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
                 *t = o;
             }
     }
-    std::vector<uint8_t> a, b, qb;
+    // DXR_TIER11_SPLITPOISON=30, for the suite (0.106.0): part F of a query
+    // in a loop runs every logged mesh op whether its word says it ran or not.
+    std::string tf = s.f;
+    {
+        char pv[8] = {};
+        if (s.loops && GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) && std::atoi(pv) == 30) {
+            std::string o;
+            for (const auto& l : llm::SplitLines(tf)) {
+                std::string x = l;
+                const size_t at = x.find(" = icmp ne i32 %sp.mw");
+                if (x.rfind("  %sp.mc", 0) == 0 && at != std::string::npos) x = x.substr(0, at) + " = icmp eq i32 0, 0";
+                o += x + "\n";
+            }
+            tf = o;
+        }
+    }
+    std::vector<uint8_t> a, b, qb, fb;
     if (!AssembleParts(ta, &a, &err)) return fail("the part before the query does not assemble: " + err);
     if (!AssembleParts(tb, &b, &err)) return fail("the part after the query does not assemble: " + err);
     if (!AssembleParts(tq, &qb, &err)) return fail("the query part does not assemble: " + err);
+    if (s.loops && !AssembleParts(tf, &fb, &err)) return fail("its part F does not assemble: " + err);
 
     auto* self = new (std::nothrow) Dxr11DrawPso();
     if (!self) return fail("out of memory");
@@ -867,6 +884,26 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     cd.CS.BytecodeLength = a.size();
     HRESULT hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&self->pass1));
     if (FAILED(hr)) return bail("the driver did not create its part before the query");
+    // The query in a loop (0.106.0): B a compute shader too, the rounds a
+    // compute split's; the mesh pipeline gets part F instead.
+    if (s.loops) {
+        cd.CS.pShaderBytecode = b.data();
+        cd.CS.BytecodeLength = b.size();
+        hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&self->passB));
+        if (FAILED(hr)) return bail("the driver did not create its part after the query");
+        self->loops = true;
+        auto sp = std::make_shared<Dxr11RayQueryPso::SplitParts>();
+        sp->a = self->pass1; sp->a->AddRef();
+        sp->b = self->passB; sp->b->AddRef();
+        sp->rs = self->rs; sp->rs->AddRef();
+        sp->param = self->param;
+        sp->K = s.K;
+        sp->G = s.G;
+        sp->NT = self->NT;
+        sp->loops = true;
+        self->meshSplit = sp;
+        b = fb;
+    }
     // Part B: the application's stream, its mesh shader and root signature
     // replaced, its cached blob dropped.
     auto makeB = [&](ID3D12PipelineState** out) -> HRESULT {
@@ -895,8 +932,8 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     carrier->SetPrivateDataInterface(IID_Dxr11DrawPso, self);
     self->Release();
     ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh shader SPLIT at its query: %u dwords a thread (%u values "
-             "stored), %u a group%s, numthreads(%u,%u,%u)\n", s.K, s.stored, s.G,
+             "stored), %u a group%s, numthreads(%u,%u,%u)%s\n", s.K, s.stored, s.G,
              s.saved.empty() ? "" : " (groupshared saved across the query)", s.threads[0], s.threads[1],
-             s.threads[2]);
+             s.threads[2], s.loops ? ", in a loop: rounds at submit, then part F" : "");
     return carrier;
 }

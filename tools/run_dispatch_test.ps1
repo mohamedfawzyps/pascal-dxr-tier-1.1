@@ -1510,7 +1510,16 @@ else {
         # 0.105.0: outputs before the query, moved to its exit; =29 swaps the
         # flag of one moved from an if-then arm.
         @{ f = 'ms_outfirst';  x = @(); p = @('28', '29'); d = 'vertex positions and indices written before the query' },
-        @{ f = 'ms_outprim';   x = @(); p = @('28', '29'); d = 'a per-primitive SV_CullPrimitive before the query, in a branching arm' })
+        @{ f = 'ms_outprim';   x = @(); p = @('28', '29'); d = 'a per-primitive SV_CullPrimitive before the query, in a branching arm' },
+        # 0.106.0: the query in a loop, rounds of compute parts at submit, then
+        # part F writing the logged mesh ops; =6 runs no round after the
+        # first, =30 has part F run every logged op whether it ran or not, =25
+        # leaves part F out of the application's query.
+        @{ f = 'ms_loop';      x = @(); p = @('2', '6', '30'); d = 'the query in a loop, threads of a group leaving it in different rounds' },
+        @{ f = 'ms_loop_sm66'; x = @(); p = @('6'); d = 'the same at Shader Model 6.6' },
+        @{ f = 'ms_loopprim';  x = @(); p = @('6', '30'); d = 'indices before the loop in an if-then, SV_CullPrimitive after it' },
+        @{ f = 'ms_loop';      x = @('--query', 'stats'); p = @('25'); d = 'pipeline statistics around it' },
+        @{ f = 'ms_loopprim';  x = @('--query', 'occ'); p = @('25'); d = 'an occlusion query around it' })
     $k = 0
     foreach ($c in $msCases) {
         $k++

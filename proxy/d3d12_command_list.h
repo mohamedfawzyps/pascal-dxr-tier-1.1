@@ -202,6 +202,10 @@ struct Dxr11PendingDispatch {
     // A draw of a RayQuery pixel shader (0.91.0): pass 1, Q (this pending
     // dispatch's `rq`) and pass 2 at submit; `readback` holds pass 0's count.
     std::shared_ptr<Dxr11DrawPend>               rqDraw;
+    // A mesh shader's query in a loop (0.106.0): its rounds the split parts of
+    // meshF->dp, then part F, a DispatchMesh of args[0..2] groups on meshF's
+    // graphics state, counted in its query parts.
+    std::shared_ptr<Dxr11DrawPend>               meshF;
     // An indirect DispatchRays of a GeometryIndex() pipeline: the scene it
     // traces, resolved when recorded, for the shim's table at submit.
     bool                                         giScenesSet = false;
@@ -474,6 +478,7 @@ private:
     // A RayQuery mesh shader's split (0.104.0): A and the query part, then
     // the application's DispatchMesh with part B.
     void DispatchMeshSplit(UINT x, UINT y, UINT z);
+    void QueueMeshLoop(UINT x, UINT y, UINT z);   // 0.106.0
     // A draw with a RayQuery pixel shader's pipeline bound (0.91.0).
     void DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e);
     // The same for an ExecuteIndirect of draws (0.93.0).

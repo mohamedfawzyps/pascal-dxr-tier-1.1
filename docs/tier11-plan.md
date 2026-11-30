@@ -421,6 +421,12 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   if-else's or any other path's. Next: the query in a loop, an indirect
   DispatchMesh, a RayQuery pixel shader behind a mesh shader, an
   amplification shader.
+- d. Mesh query in a loop DONE 0.106.0: A, Q and B in compute, in rounds at
+  submit; every mesh op logged in the thread's record; part F, the mesh
+  shader, runs them (SetMeshOutputCounts first by every thread, its counts
+  through groupshared memory). Refused by name: an output inside a loop. The
+  log also serves 0.105.0's if-else refusal. Next: an indirect DispatchMesh,
+  a RayQuery pixel shader behind a mesh shader, an amplification shader.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

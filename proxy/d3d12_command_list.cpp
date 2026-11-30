@@ -517,10 +517,34 @@ void Dxr11CommandList::DispatchSplit(UINT x, UINT y, UINT z) {
 // outside its open queries; then the application's DispatchMesh with part B,
 // inside them. DXR_TIER11_SPLITPOISON=2, for the suite: no A; =28: no query
 // part.
+// The mesh pipeline's part on the application's graphics arguments, the
+// extended signature and the scratch buffer bound (0.104.0; 0.106.0 part F).
+static void BindMeshPart(ID3D12GraphicsCommandList4* cl, const Dxr11GfxState& g, Dxr11DrawPso* dp,
+                         ID3D12Resource* scratch) {
+    cl->SetGraphicsRootSignature(dp->rs);
+    for (UINT i = 0; i < Dxr11GfxState::kMaxRootParams; ++i) {
+        const Dxr11RootParam& r = g.roots[i];
+        switch (r.kind) {
+        case Dxr11RootParam::Table: cl->SetGraphicsRootDescriptorTable(i, r.table); break;
+        case Dxr11RootParam::CBV:   cl->SetGraphicsRootConstantBufferView(i, r.address); break;
+        case Dxr11RootParam::SRV:   cl->SetGraphicsRootShaderResourceView(i, r.address); break;
+        case Dxr11RootParam::UAV:   cl->SetGraphicsRootUnorderedAccessView(i, r.address); break;
+        case Dxr11RootParam::Constants:
+            if (!r.constants.empty())
+                cl->SetGraphicsRoot32BitConstants(i, (UINT)r.constants.size(), r.constants.data(), 0);
+            break;
+        default: break;
+        }
+    }
+    cl->SetGraphicsRootUnorderedAccessView(dp->param, scratch->GetGPUVirtualAddress());
+    cl->SetPipelineState(dp->pass2);
+}
+
 void Dxr11CommandList::DispatchMeshSplit(UINT x, UINT y, UINT z) {
     Dxr11DrawPso* dp = m_drawPso;
     ID3D12Device5* dev = RealDevice();
     if (!x || !y || !z || !m_real6) return;
+    if (dp->loops) return QueueMeshLoop(x, y, z);
     const UINT64 bytes = 32 + (UINT64)x * y * z * ((UINT64)dp->NT * dp->K + dp->G) * 4;
     ID3D12Resource* scratch = (dev && bytes <= 0xFFFFFFF0ull) ? dp->Scratch(dev, bytes, this) : nullptr;
     if (!scratch) {
@@ -559,23 +583,7 @@ void Dxr11CommandList::DispatchMeshSplit(UINT x, UINT y, UINT z) {
     ResumeQueries(m_real);
     WorkBarrier();   // a query part deferred to submit: B in the segment after it
     SplitUavBarrier(m_real);
-    m_real->SetGraphicsRootSignature(dp->rs);
-    for (UINT i = 0; i < Dxr11GfxState::kMaxRootParams; ++i) {
-        const Dxr11RootParam& r = m_gfx.roots[i];
-        switch (r.kind) {
-        case Dxr11RootParam::Table: m_real->SetGraphicsRootDescriptorTable(i, r.table); break;
-        case Dxr11RootParam::CBV:   m_real->SetGraphicsRootConstantBufferView(i, r.address); break;
-        case Dxr11RootParam::SRV:   m_real->SetGraphicsRootShaderResourceView(i, r.address); break;
-        case Dxr11RootParam::UAV:   m_real->SetGraphicsRootUnorderedAccessView(i, r.address); break;
-        case Dxr11RootParam::Constants:
-            if (!r.constants.empty())
-                m_real->SetGraphicsRoot32BitConstants(i, (UINT)r.constants.size(), r.constants.data(), 0);
-            break;
-        default: break;
-        }
-    }
-    m_real->SetGraphicsRootUnorderedAccessView(dp->param, scratch->GetGPUVirtualAddress());
-    m_real->SetPipelineState(dp->pass2);
+    BindMeshPart(m_real, m_gfx, dp, scratch);
     m_real6->DispatchMesh(x, y, z);
     SplitUavBarrier(m_real);
     gpuhold::Use(scratch, this);
@@ -583,6 +591,66 @@ void Dxr11CommandList::DispatchMeshSplit(UINT x, UINT y, UINT z) {
     // The application's graphics state back: its signature, arguments and
     // pipeline (the carrier).
     m_gfx.Replay(m_real);
+}
+
+// A RayQuery mesh shader with its query in a loop (0.106.0): rounds of A, Q and
+// B until no thread goes round, which only the GPU knows, so all of it runs
+// at submit, as a compute split in a loop does; then part F, the
+// application's DispatchMesh with F, counted in the queries open now.
+void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z) {
+    Dxr11DrawPso* dp = m_drawPso;
+    ID3D12Device5* dev = RealDevice();
+    auto refuse = [](const char* why) {
+        dstats::Add(dstats::kRefusedSplit);
+        static LONG once = 0;
+        if (InterlockedCompareExchange(&once, 1, 0) == 0)
+            ProxyLog("[dxr-tier-11-proxy-log] split RayQuery mesh dispatch in a loop REFUSED: %s. Nothing is drawn "
+                     "for it.\n", why);
+    };
+    if (!dev || !m_allocator || !dp->meshSplit) return refuse("no device or allocator (was Reset called?)");
+    auto fin = std::make_shared<Dxr11DrawPend>();
+    fin->gfx = m_gfx;
+    fin->gfx.Retain();
+    fin->heaps = m_bindings.heaps;
+    for (auto* h : fin->heaps) if (h) h->AddRef();
+    fin->dp = dp;
+    fin->carrier = m_gfx.pso;
+    fin->args[0] = x; fin->args[1] = y; fin->args[2] = z;
+    // The graphics bindings as compute ones, on the extended signature: what
+    // the rounds and the query part see.
+    Dxr11Bindings qb;
+    qb.rootSig = dp->rs;
+    qb.heaps = m_bindings.heaps;
+    for (UINT i = 0; i < Dxr11Bindings::kMaxRootParams && i < Dxr11GfxState::kMaxRootParams; ++i)
+        qb.roots[i] = m_gfx.roots[i];
+    Dxr11PendingDispatch pd;
+    pd.rq = dp->q;
+    pd.rqRef = dp->qCarrier;
+    {
+        const Dxr11Bindings app = m_bindings;
+        m_bindings = qb;
+        pd.rqExact = RayQueryScenes(dp->q, &pd.rqScenes);
+        if (pd.rqExact) ScenesSel(dp->q->Scenes(), m_bindings, &pd.rqSel);
+        m_bindings = app;
+    }
+    for (auto sc : pd.rqScenes) {
+        pd.rqBuilds.push_back(astrack::LatestBuild(sc));
+        if (!pd.rqBuilds.back()) return refuse("its scene was never seen being built");
+    }
+    pd.rqDirect = true;
+    pd.rqGroups[0] = x; pd.rqGroups[1] = y; pd.rqGroups[2] = z;
+    pd.meshF = fin;
+    pd.bindings = qb;
+    pd.bindings.Retain();
+    // The application's queries open now: part F counted in parts of the
+    // shim's own (0.103.0).
+    for (auto& q : m_queries) {
+        auto part = qsplit::New(dev, m_real, q.type, true, this);
+        if (!part) continue;
+        q.parts.push_back(part);
+        fin->queryParts.push_back(part);
+    }
+    m_openPendings.push_back(pd);
 }
 
 // A draw of a RayQuery pixel shader (0.91.0, plan step 6), Dxr11DrawPso in
@@ -2696,7 +2764,7 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             // query part and B after it, all on this list, the query part on
             // the extended bindings.
             const std::shared_ptr<Dxr11RayQueryPso::SplitParts> sp =
-                pend.rq && pend.rqSplit ? pend.rq->Split() : nullptr;
+                pend.meshF ? pend.meshF->dp->meshSplit : pend.rq && pend.rqSplit ? pend.rq->Split() : nullptr;
             Dxr11Bindings ext;
             ID3D12Resource* scratch = sp ? SplitScratch(dev, *sp, pend.bindings, groups[0], groups[1],
                                                         groups[2], slot->list.Get(), &ext)
@@ -2863,6 +2931,43 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                 s.fenceValue = m_fenceValue;
             }
 
+            // A mesh shader's query in a loop (0.106.0): part F, the
+            // application's DispatchMesh with F, writing the mesh ops the
+            // rounds logged, inside its queries' parts. Ordered after the last
+            // round on the queue.
+            if (pend.meshF && rounds) {
+                const int fi = takeSlot();
+                Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList6> l6;
+                if (fi >= 0 && SUCCEEDED(m_dispatchPool[fi].list.As(&l6))) {
+                    Dxr11DispatchList& s = m_dispatchPool[fi];
+                    Dxr11DrawPend& d = *pend.meshF;
+                    ID3D12GraphicsCommandList4* fl = s.list.Get();
+                    SplitUavBarrier(fl);
+                    if (!d.heaps.empty()) fl->SetDescriptorHeaps((UINT)d.heaps.size(), d.heaps.data());
+                    d.gfx.Replay(fl);
+                    BindMeshPart(fl, d.gfx, d.dp, scratch);
+                    CountPass(fl, d, true, fl);
+                    l6->DispatchMesh(d.args[0], d.args[1], d.args[2]);
+                    CountPass(fl, d, false, fl);
+                    SplitUavBarrier(fl);
+                    gpuhold::Use(scratch, fl);
+                    dstats::Add(dstats::kSplit);
+                    if (SUCCEEDED(fl->Close())) {
+                        ID3D12CommandList* dl[] = { fl };
+                        submit(queue, 1, dl);
+                        gpuhold::SubmittedOnce(queue, fl);
+                        ++m_fenceValue;
+                        queue->Signal(m_fence.Get(), m_fenceValue);
+                        s.fenceValue = m_fenceValue;
+                    } else {
+                        gpuhold::Detach(fl);
+                    }
+                    static LONG onceMesh = 0;
+                    if (InterlockedCompareExchange(&onceMesh, 1, 0) == 0)
+                        ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh dispatch in a loop: rounds and part F "
+                                 "issued at submit, %ux%ux%u groups\n", d.args[0], d.args[1], d.args[2]);
+                }
+            }
             // The last pass of a draw's query in a loop (0.95.0): part F, the
             // draw as made, writing what B left in each node. Ordered after
             // the last round on the queue.

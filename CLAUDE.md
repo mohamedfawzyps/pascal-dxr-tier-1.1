@@ -165,6 +165,18 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.106.0: PLAN STEP 6 d, A MESH SHADER'S QUERY IN A LOOP.** Threads of
+one group leave the loop in different rounds, and a mesh shader's outputs
+are its group's, so A, Q and B all run in compute in rounds at submit (as
+0.88.0's compute split), each mesh op logged in the thread's record (a word
+a block, a field an operand), and part F, the mesh shader, runs them once
+all have left. **The validator wants `SetMeshOutputCounts` to dominate every
+output**: F's threads all run it first, the counts shared through
+groupshared memory (0, 0 if no thread logged it). Refused by name: an output
+inside a loop. NEXT: an indirect DispatchMesh, a RayQuery pixel shader
+behind a mesh shader, an amplification shader; the log is also the route for
+0.105.0's if-else refusal.
+
 **0.105.0: PLAN STEP 6 d, A MESH SHADER'S OUTPUTS BEFORE ITS QUERY.** What
 runs before the query's exit runs in compute, so its vertex and primitive
 stores and `EmitIndices` move to the exit: as they are where their block

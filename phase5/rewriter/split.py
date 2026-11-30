@@ -1176,6 +1176,8 @@ def _sink_mesh_ops(text):
             P = c
     if P is None:
         return text   # the split refuses it by name
+    if S.label in _reach(fn, P):
+        return text   # the query in a loop (0.106.0): logged for part F instead
     after = _reach(fn, P)
     dom = fn.dominators()
     preds = fn.preds()
@@ -1319,13 +1321,25 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         cs, back = _ms_as_cs(text)
         cs = _sink_mesh_ops(cs)
         a, q, b, info = split(cs, tightened, vsrows, gs, tess)
+        if info.get('loop'):
+            # The query in a loop (0.106.0): A, Q and B compute shaders run in
+            # rounds, logging every mesh op; part F, the mesh shader, writes
+            # them once every thread has left the loop.
+            for part in (a, q, b):
+                for m in re.finditer(r'@dx\.op\.[\w.]+\(i32 (\d+)', part):
+                    if int(m.group(1)) in _MESH_OPS:
+                        raise Unsupported('a mesh shader op inside its query region, which runs in compute '
+                                          '(dx.op %s)' % m.group(1))
+            if 'f' not in info:
+                raise Unsupported('a mesh shader with its query in a loop writing no output')
+            info['mesh'] = True
+            info['f'] = _cs_as_ms(info['f'], back)
+            return a, q, b, info
         for part in (a, q):
             for m in re.finditer(r'@dx\.op\.[\w.]+\(i32 (\d+)', part):
                 if int(m.group(1)) in _MESH_OPS:
                     raise Unsupported('a mesh shader op before its query (dx.op %s): the next part of plan step 6'
                                       % m.group(1))
-        if info.get('loop'):
-            raise Unsupported('a mesh shader with its query in a loop: the next part of plan step 6')
         info['mesh'] = True
         return a, q, _cs_as_ms(b, back), info
     text0 = text
@@ -1736,6 +1750,49 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
                     outw[key] = K
                     outs.append(key + (m.group(1), m.group(5)))
                     K += 1
+
+    # A mesh shader's query in a loop (0.106.0): A and B run in compute, in
+    # rounds, threads of one group leaving the loop in different ones, so each
+    # mesh op is logged in the thread's record, a word per block saying its
+    # ops ran and a field per operand computed at run time, and part F, the
+    # mesh shader, runs them, in the shader's order. None may be inside a
+    # loop, where each pass would write it again.
+    msites, mgroups = [], []   # (instr, [(arg, type, field or None)]); (label, flag field, [site])
+    mesh_ops = bool(loop_h) and any(i.dxop in (168, 169, 171, 172) for b in fn.blocks for i in b.instrs)
+    if mesh_ops:
+        loops = fn.natural_loops()
+        for b in fn.blocks:
+            for i in b.instrs:
+                if i.dxop not in (168, 169, 171, 172):
+                    continue
+                if where[id(i)] == 'Q':
+                    raise Unsupported('a mesh shader op inside its query region, which runs in compute '
+                                      '(dx.op %d)' % i.dxop)
+                if any(b.label in body for _h, _l, body in loops):
+                    raise Unsupported('a mesh output inside a loop of a mesh shader whose query is in a loop: '
+                                      'each pass would write it again (the next part of plan step 6)')
+                call = re.match(r'^(\s*call void @[\w.$]+\()(.*?)(\)(?:\s*;.*)?)$', i.line)
+                if not call:
+                    raise Unsupported('a mesh output of a shape the log does not know')
+                if not mgroups or mgroups[-1][0] != b.label:
+                    for g in mgroups:
+                        if g[0] in _reach(fn, b.label):
+                            raise Unsupported('mesh ops in an order the log cannot keep')
+                    mgroups.append((b.label, K, []))
+                    K += 1
+                args = []
+                for j, arg in enumerate(split_args(call.group(2))):
+                    ty, v = arg.rsplit(' ', 1)
+                    if v.startswith('%'):
+                        if ty not in _DWORDS:
+                            raise Unsupported('a mesh op operand of type %s computed at run time' % ty)
+                        args.append((ty, v, K))
+                        K += _DWORDS[ty]
+                    else:
+                        args.append((ty, v, None))
+                i.line = '  call void @sp.mlog(i32 %d)' % len(msites)
+                mgroups[-1][2].append(len(msites))
+                msites.append((call, args))
 
     # Groupshared arrays part B reads that part A wrote: saved per group.
     # DXC leaves every one a scalar or a one-dimensional array of scalars
@@ -2295,9 +2352,27 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         k = A.index('@SPHELPERS@')
         return A[:k] + o + A[k + 1:]
 
+    def mlog(o, line):
+        """A mesh op logged (0.106.0): its block's word set, each operand
+        computed at run time in its field. True when `line` was one."""
+        m = re.match(r'^  call void @sp\.mlog\(i32 (\d+)\)$', line)
+        if not m:
+            return False
+        n = int(m.group(1))
+        for _l, flag, sites in mgroups:
+            if sites[0] == n:
+                raw_store(o, addr(o, flag), '1')
+        for ty, v, f in msites[n][1]:
+            if f is not None:
+                for d, w in enumerate(to_words(o, v, ty)):
+                    raw_store(o, addr(o, f + d), w)
+        return True
+
     def a_line(o, line):
         """A line of part A: an output it writes (0.96.0) goes to its word in
         the node, B or F writing it later."""
+        if mlog(o, line):
+            return
         if a_out:
             m = re.search(r'@dx\.op\.storeOutput\.\w+\(i32 5, i32 (\d+), i32 (-?\d+), i8 (\d+), (\w+) ([^)]+)\)',
                           line)
@@ -2332,6 +2407,8 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         o += ['  %sp.rc = icmp eq i32 %sp.rd, 0', '  br i1 %sp.rc, label %sp.afirst, label %sp.aresume', '',
               'sp.afirst:']
         raw_store(o, '%sp.tb', '0')
+        for _l, flag, _s in mgroups:
+            raw_store(o, addr(o, flag), '0')
         entry = fn.blocks[0]
         elab = entry.label[1:] if entry.header_line else 'sp.a0'
         o += ['  br label %%%s' % elab, '', 'sp.aresume:']
@@ -2565,6 +2642,8 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         for l in lines:
             if label in resume:
                 l = re.sub(r'label %s(?![\w.$-])' % re.escape(loop_h), 'label %%sp.bres%d' % resume.index(label), l)
+            if mlog(out, l):
+                continue
             if draw:
                 # A pixel shader (0.95.0): its outputs and its discard wait in
                 # the node for part F; finishing says so.
@@ -2624,6 +2703,62 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
 
     info = {'K': K, 'G': G, 'numthreads': nt, 'stored': len(store['A']) + len(store['Q']),
             'saved': [g for g, _t, _n, _e, _o in saved], 'loop': bool(loop_h)}
+    if mesh_ops:
+        # Part F of a mesh shader's query in a loop (0.106.0): each block's
+        # logged ops, where its word is set, in the shader's order.
+        # SetMeshOutputCounts has to dominate every output, so every thread
+        # runs it, once, first: with the counts a thread that logged it
+        # leaves in groupshared memory (they are the group's, the same in
+        # every thread that calls it), 0 and 0 when none did, as in a group
+        # that returned before it.
+        F = ['sp.bentry:']
+        prologue(F, 'B')
+        n0 = next((n for n, (c, _a) in enumerate(msites) if '@dx.op.setMeshOutputCounts(' in c.group(1)), None)
+
+        def operand(ty, v, f):
+            if f is None:
+                return v
+            ws = []
+            for d in range(_DWORDS[ty]):
+                w = fresh('l')
+                raw_load(F, addr(F, f + d), w)
+                ws.append(w)
+            u = fresh('m')
+            from_words(F, u, ty, ws)
+            return u
+        if n0 is not None:
+            g0 = next(g for g, (_l, _f, sites) in enumerate(mgroups) if n0 in sites)
+            F += ['  %sp.mp0 = getelementptr [2 x i32], [2 x i32] addrspace(3)* @sp.mcount, i32 0, i32 0',
+                  '  %sp.mp1 = getelementptr [2 x i32], [2 x i32] addrspace(3)* @sp.mcount, i32 0, i32 1',
+                  '  %sp.mz = icmp eq i32 %sp.fi, 0', '  br i1 %sp.mz, label %sp.mzs, label %sp.mzb', '', 'sp.mzs:',
+                  '  store i32 0, i32 addrspace(3)* %sp.mp0, align 4', '  store i32 0, i32 addrspace(3)* %sp.mp1, align 4',
+                  '  br label %sp.mzb', '', 'sp.mzb:', barrier]
+            raw_load(F, addr(F, mgroups[g0][1]), '%sp.mzf')
+            F += ['  %sp.mzc = icmp ne i32 %sp.mzf, 0', '  br i1 %sp.mzc, label %sp.mzw, label %sp.mzr', '', 'sp.mzw:']
+            for k in (1, 2):
+                F.append('  store i32 %s, i32 addrspace(3)* %%sp.mp%d, align 4' % (operand(*msites[n0][1][k]), k - 1))
+            F += ['  br label %sp.mzr', '', 'sp.mzr:', barrier,
+                  '  %sp.mn0 = load i32, i32 addrspace(3)* %sp.mp0, align 4',
+                  '  %sp.mn1 = load i32, i32 addrspace(3)* %sp.mp1, align 4',
+                  msites[n0][0].group(1) + 'i32 168, i32 %sp.mn0, i32 %sp.mn1' + msites[n0][0].group(3)]
+        for g, (_l, flag, sites) in enumerate(mgroups):
+            sites = [n for n in sites if n != n0]
+            if not sites:
+                continue
+            raw_load(F, addr(F, flag), '%%sp.mw%d' % g)
+            F += ['  %%sp.mc%d = icmp ne i32 %%sp.mw%d, 0' % (g, g),
+                  '  br i1 %%sp.mc%d, label %%sp.mr%d, label %%sp.mj%d' % (g, g, g), '', 'sp.mr%d:' % g]
+            for n in sites:
+                call, args = msites[n]
+                F.append(call.group(1) + ', '.join('%s %s' % (ty, operand(ty, v, f)) for ty, v, f in args) +
+                         call.group(3))
+            F += ['  br label %%sp.mj%d' % g, '', 'sp.mj%d:' % g]
+        F += ['  ret void', '']
+        ft = _module(text, fn, F, sm66).split('\n')
+        if n0 is not None:
+            at = next(k for k, l in enumerate(ft) if l.startswith('define '))
+            ft.insert(at, '@sp.mcount = addrspace(3) global [2 x i32] undef, align 4')
+        info['f'] = '\n'.join(ft)
     if draw:
         info['pixel'] = True
         info['inst_row'] = inst_row

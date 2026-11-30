@@ -724,6 +724,34 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
     r = SplitAtQueryImpl(sunk, false, vsRows, gsMode, tess);
     if (!r.ok) return r;
     static const std::regex kOp(R"RX(@dx\.op\.[\w.]+\(i32 (\d+))RX");
+    if (r.loops) {
+        // The query in a loop (0.106.0): A, Q and B compute shaders run in
+        // rounds, logging every mesh op; part F, the mesh shader, writes them
+        // once every thread has left the loop.
+        for (const std::string* part : { &r.a, &r.q, &r.b })
+            for (std::sregex_iterator it(part->begin(), part->end(), kOp), e; it != e; ++it) {
+                const int op = std::stoi((*it)[1].str());
+                if (op >= 168 && op <= 172) {
+                    SplitResult f;
+                    f.error = "a mesh shader op inside its query region, which runs in compute (dx.op " +
+                              (*it)[1].str() + ")";
+                    return f;
+                }
+            }
+        if (r.f.empty()) {
+            SplitResult f;
+            f.error = "a mesh shader with its query in a loop writing no output";
+            return f;
+        }
+        std::string ff;
+        if (!CsAsMs(r.f, back, &ff, &r.error)) {
+            r.ok = false;
+            return r;
+        }
+        r.f = ff;
+        r.mesh = true;
+        return r;
+    }
     for (const std::string* part : { &r.a, &r.q })
         for (std::sregex_iterator it(part->begin(), part->end(), kOp), e; it != e; ++it) {
             const int op = std::stoi((*it)[1].str());
@@ -734,11 +762,6 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
                 return f;
             }
         }
-    if (r.loops) {
-        SplitResult f;
-        f.error = "a mesh shader with its query in a loop: the next part of plan step 6";
-        return f;
-    }
     std::string b;
     if (!CsAsMs(r.b, back, &b, &r.error)) {
         r.ok = false;
@@ -924,6 +947,7 @@ bool SinkMeshOps(const std::string& text, std::string* out, std::string* why) {
     }
     if (!found) return true;   // the split refuses it by name
     const std::set<std::string> after = Reach(fn, P, nullptr);
+    if (after.count(S->label)) return true;   // the query in a loop (0.106.0): logged for part F instead
     auto dom = fn.Dominators();
     auto preds = fn.Preds();
     struct Cond { const llm::Block* y; std::string b0, j; std::set<std::string> arm; };
@@ -2711,6 +2735,77 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         }
     }
 
+    // A mesh shader's query in a loop (0.106.0), split.py's msites: each mesh
+    // op logged in the thread's record, a word per block saying its ops ran
+    // and a field per operand computed at run time; part F runs them.
+    struct MArg { std::string ty, v; int f; };   // f -1: a constant
+    struct MSite { std::string head, tail; std::vector<MArg> args; };
+    struct MGroup { std::string label; unsigned flag; std::vector<int> sites; };
+    std::vector<MSite> msites;
+    std::vector<MGroup> mgroups;
+    bool meshOps = false;
+    if (!loopH.empty())
+        for (const auto& b : fn.blocks)
+            for (const auto& i : b.instrs) {
+                const int op = i.DxOp();
+                if (op == 168 || op == 169 || op == 171 || op == 172) meshOps = true;
+            }
+    if (meshOps) {
+        const auto loops = fn.NaturalLoops();
+        static const std::regex kCall(R"RX(^(\s*call void @[\w.$]+\()(.*?)(\)(?:\s*;.*)?)$)RX");
+        for (const auto& b : fn.blocks)
+            for (const auto& i : b.instrs) {
+                const int op = i.DxOp();
+                if (op != 168 && op != 169 && op != 171 && op != 172) continue;
+                if (where[&i] == 'Q') {
+                    res.error = "a mesh shader op inside its query region, which runs in compute (dx.op " +
+                                std::to_string(op) + ")";
+                    return res;
+                }
+                for (const auto& lp : loops)
+                    if (lp.body.count(b.label)) {
+                        res.error = "a mesh output inside a loop of a mesh shader whose query is in a loop: each pass "
+                                    "would write it again (the next part of plan step 6)";
+                        return res;
+                    }
+                std::smatch call;
+                if (!std::regex_match(i.line, call, kCall)) {
+                    res.error = "a mesh output of a shape the log does not know";
+                    return res;
+                }
+                if (mgroups.empty() || mgroups.back().label != b.label) {
+                    const std::set<std::string> on = Reach(fn, b.label, nullptr);
+                    for (const auto& g : mgroups)
+                        if (on.count(g.label)) {
+                            res.error = "mesh ops in an order the log cannot keep";
+                            return res;
+                        }
+                    mgroups.push_back({ b.label, K, {} });
+                    K += 1;
+                }
+                MSite site;
+                site.head = call[1].str();
+                site.tail = call[3].str();
+                for (const auto& arg : llm::SplitArgs(call[2].str())) {
+                    const size_t sp = arg.rfind(' ');
+                    const std::string ty = arg.substr(0, sp), v = arg.substr(sp + 1);
+                    if (!v.empty() && v[0] == '%') {
+                        if (!Dwords(ty)) {
+                            res.error = "a mesh op operand of type " + ty + " computed at run time";
+                            return res;
+                        }
+                        site.args.push_back({ ty, v, (int)K });
+                        K += (unsigned)Dwords(ty);
+                    } else {
+                        site.args.push_back({ ty, v, -1 });
+                    }
+                }
+                const_cast<llm::Instr&>(i).line = "  call void @sp.mlog(i32 " + std::to_string(msites.size()) + ")";
+                mgroups.back().sites.push_back((int)msites.size());
+                msites.push_back(site);
+            }
+    }
+
     // Groupshared arrays B reads that A wrote.
     struct Gs { std::string g, ty; unsigned n; std::string el; unsigned off; };
     std::vector<Gs> gs, saved;
@@ -3313,7 +3408,24 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
 
     // A line of part A (split.py's a_line): an output it writes (0.96.0) goes
     // to its word in the node, B or F writing it later.
+    // A mesh op logged (0.106.0, split.py's mlog): its block's word set, each
+    // operand computed at run time in its field.
+    auto mlog = [&](std::vector<std::string>& o, const std::string& line) {
+        static const std::regex kLog(R"RX(^  call void @sp\.mlog\(i32 (\d+)\)$)RX");
+        std::smatch m;
+        if (!std::regex_match(line, m, kLog)) return false;
+        const int n = std::stoi(m[1].str());
+        for (const auto& g : mgroups)
+            if (g.sites[0] == n) rawStore(o, addr(o, g.flag), "1");
+        for (const auto& a : msites[n].args)
+            if (a.f >= 0) {
+                const auto ws = toWords(o, a.v, a.ty);
+                for (size_t d = 0; d < ws.size(); ++d) rawStore(o, addr(o, (unsigned)a.f + (unsigned)d), ws[d]);
+            }
+        return true;
+    };
     auto aLine = [&](std::vector<std::string>& o, const std::string& line) {
+        if (mlog(o, line)) return;
         std::smatch m;
         if (aOut && std::regex_search(line, m, kStoreOut)) {
             std::string v = m[6].str();
@@ -3379,6 +3491,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
                                "", "sp.afirst:" })
             o.push_back(l);
         rawStore(o, "%sp.tb", "0");
+        for (const auto& g : mgroups) rawStore(o, addr(o, g.flag), "0");
         const llm::Block& entry = fn.blocks[0];
         const std::string elab = entry.index >= 0 ? entry.label.substr(1) : std::string("sp.a0");
         o.push_back("  br label %" + elab);
@@ -3760,6 +3873,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     auto bline = [&](std::string l, const std::string& label) {
         if (loopH.empty()) { Bt.push_back(l); return; }
         if (isResume(label)) l = relabel(l, loopH, "%sp.bres" + std::to_string(resumeIndex(label)));
+        if (mlog(Bt, l)) return;
         if (draw) {
             // A pixel shader (0.95.0): its outputs and its discard wait in the
             // node for part F; finishing says so.
@@ -3872,10 +3986,84 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         F.push_back("  ret void");
         F.push_back("");
     }
+    // Part F of a mesh shader's query in a loop (0.106.0), split.py's: each
+    // block's logged ops where its word is set, in the shader's order;
+    // SetMeshOutputCounts first, by every thread, with the counts a thread
+    // that logged it leaves in groupshared memory (0 and 0 when none did).
+    int n0 = -1;
+    if (meshOps) {
+        F.push_back("sp.bentry:");
+        prologue(F, 'B');
+        for (size_t n = 0; n < msites.size(); ++n)
+            if (msites[n].head.find("@dx.op.setMeshOutputCounts(") != std::string::npos) { n0 = (int)n; break; }
+        auto operand = [&](const MArg& a) {
+            if (a.f < 0) return a.v;
+            std::vector<std::string> ws;
+            for (int d = 0; d < Dwords(a.ty); ++d) {
+                const std::string w = fresh("l");
+                rawLoad(F, addr(F, (unsigned)a.f + (unsigned)d), w);
+                ws.push_back(w);
+            }
+            const std::string u = fresh("m");
+            fromWords(F, u, a.ty, ws);
+            return u;
+        };
+        if (n0 >= 0) {
+            size_t g0 = 0;
+            for (size_t g = 0; g < mgroups.size(); ++g)
+                if (std::find(mgroups[g].sites.begin(), mgroups[g].sites.end(), n0) != mgroups[g].sites.end()) {
+                    g0 = g;
+                    break;
+                }
+            push(F, { "  %sp.mp0 = getelementptr [2 x i32], [2 x i32] addrspace(3)* @sp.mcount, i32 0, i32 0",
+                      "  %sp.mp1 = getelementptr [2 x i32], [2 x i32] addrspace(3)* @sp.mcount, i32 0, i32 1",
+                      "  %sp.mz = icmp eq i32 %sp.fi, 0", "  br i1 %sp.mz, label %sp.mzs, label %sp.mzb", "", "sp.mzs:",
+                      "  store i32 0, i32 addrspace(3)* %sp.mp0, align 4",
+                      "  store i32 0, i32 addrspace(3)* %sp.mp1, align 4", "  br label %sp.mzb", "", "sp.mzb:" });
+            F.push_back(barrier);
+            rawLoad(F, addr(F, mgroups[g0].flag), "%sp.mzf");
+            push(F, { "  %sp.mzc = icmp ne i32 %sp.mzf, 0", "  br i1 %sp.mzc, label %sp.mzw, label %sp.mzr", "",
+                      "sp.mzw:" });
+            for (int k = 1; k <= 2; ++k) {
+                const std::string v = operand(msites[n0].args[k]);
+                F.push_back("  store i32 " + v + ", i32 addrspace(3)* %sp.mp" + std::to_string(k - 1) + ", align 4");
+            }
+            push(F, { "  br label %sp.mzr", "", "sp.mzr:" });
+            F.push_back(barrier);
+            push(F, { "  %sp.mn0 = load i32, i32 addrspace(3)* %sp.mp0, align 4",
+                      "  %sp.mn1 = load i32, i32 addrspace(3)* %sp.mp1, align 4" });
+            F.push_back(msites[n0].head + "i32 168, i32 %sp.mn0, i32 %sp.mn1" + msites[n0].tail);
+        }
+        for (size_t g = 0; g < mgroups.size(); ++g) {
+            std::vector<int> sites;
+            for (int n : mgroups[g].sites) if (n != n0) sites.push_back(n);
+            if (sites.empty()) continue;
+            const std::string gk = std::to_string(g);
+            rawLoad(F, addr(F, mgroups[g].flag), "%sp.mw" + gk);
+            push(F, { "  %sp.mc" + gk + " = icmp ne i32 %sp.mw" + gk + ", 0",
+                      "  br i1 %sp.mc" + gk + ", label %sp.mr" + gk + ", label %sp.mj" + gk, "", "sp.mr" + gk + ":" });
+            for (int n : sites) {
+                std::string l = msites[n].head;
+                for (size_t k = 0; k < msites[n].args.size(); ++k) {
+                    const MArg& a = msites[n].args[k];
+                    const std::string v = operand(a);
+                    l += (k ? ", " : "") + a.ty + " " + v;
+                }
+                F.push_back(l + msites[n].tail);
+            }
+            push(F, { "  br label %sp.mj" + gk, "", "sp.mj" + gk + ":" });
+        }
+        push(F, { "  ret void", "" });
+    }
     if (!MakeModule(text, fn, A, sm66, &res.a, &res.error) || !MakeModule(text, fn, Q, sm66, &res.q, &res.error) ||
         !MakeModule(text, fn, Bt, sm66, &res.b, &res.error))
         return res;
     if (!F.empty() && !MakeModule(text, fn, F, sm66, &res.f, &res.error)) return res;
+    if (n0 >= 0) {
+        // Before the line the function starts on (split.py inserts it there).
+        const size_t at = res.f.rfind("define ", 0) == 0 ? 0 : res.f.find("\ndefine ") + 1;
+        res.f.insert(at, "@sp.mcount = addrspace(3) global [2 x i32] undef, align 4\n");
+    }
     if (draw) {
         res.pixel = true;
         res.vertex = vs;
