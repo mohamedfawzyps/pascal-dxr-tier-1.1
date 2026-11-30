@@ -165,6 +165,16 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.110.0: PLAN STEP 6 d, A RAYQUERY AMPLIFICATION SHADER.** Split as a
+mesh shader is (tag 10 to tag 4), B the amplification shader again.
+**Its payload is a groupshared struct, which the split refused**: a struct
+is now saved a field at a time through a constant `getelementptr`. Part B's
+exit for a thread that left before the query dropped (`DispatchMesh` must
+dominate every exit). Indirect: a capture amplification shader. Refused by
+name, NEXT in order: its query in a loop, a RayQuery mesh shader behind an
+amplification shader (the payload crossing), and the remaining two-stage
+combinations.
+
 **0.109.0: PLAN STEP 6 d, A RAYQUERY MESH SHADER BESIDE A RAYQUERY PIXEL
 SHADER.** Two stages, as 0.101.0's vertex and pixel: the mesh stage's split
 (scratch at u1), its part B (or F) the pixel split's mesh shader, keyed per

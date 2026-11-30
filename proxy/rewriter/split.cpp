@@ -709,9 +709,45 @@ bool MeshModule(const std::string& text);
 bool MsAsCs(const std::string& text, std::string* out, MeshBack* back, std::string* why);
 bool CsAsMs(const std::string& text, const MeshBack& back, std::string* out, std::string* why);
 bool SinkMeshOps(const std::string& text, std::string* out, std::string* why);
+// split.py's _amp, _as_as_cs and _cs_as_as (0.110.0).
+struct AmpBack { std::string ampRef, ntRef; };
+bool AmpModule(const std::string& text);
+bool AsAsCs(const std::string& text, std::string* out, AmpBack* back, std::string* why);
+bool CsAsAs(const std::string& text, const AmpBack& back, std::string* out, std::string* why);
 }  // namespace
 
 SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool tess) {
+    if (AmpModule(text)) {
+        // An amplification shader (0.110.0): split as the compute shader it
+        // is, B the amplification shader again.
+        SplitResult r;
+        std::string cs;
+        AmpBack back;
+        if (!AsAsCs(text, &cs, &back, &r.error)) return r;
+        r = SplitAtQueryImpl(cs, false, vsRows, gsMode, tess);
+        if (!r.ok) return r;
+        if (r.loops) {
+            SplitResult f;
+            f.error = "an amplification shader with its query in a loop (the next part of plan step 6)";
+            return f;
+        }
+        static const std::regex kDm(R"RX(@dx\.op\.[\w.]+\(i32 173,)RX");
+        for (const std::string* part : { &r.a, &r.q })
+            if (std::regex_search(*part, kDm)) {
+                SplitResult f;
+                f.error = "an amplification shader's DispatchMesh before its query";
+                return f;
+            }
+        std::string b;
+        if (!CsAsAs(r.b, back, &b, &r.error)) {
+            r.ok = false;
+            return r;
+        }
+        r.b = b;
+        r.mesh = true;
+        r.amp = true;
+        return r;
+    }
     if (!MeshModule(text)) return SplitAtQueryImpl(text, false, vsRows, gsMode, tess);
     // A mesh shader (0.104.0): split as the compute shader it is, A and Q
     // compute shaders over the same groups, B the mesh shader again.
@@ -880,6 +916,70 @@ bool MsAsCs(const std::string& text0, std::string* out, MeshBack* back, std::str
     static const std::regex kSm(R"RX(^(!\d+ = !\{!)"ms"(, i32 \d+, i32 \d+\}))RX");
     std::vector<std::string> o;
     for (const auto& l : llm::SplitLines(text)) o.push_back(std::regex_replace(l, kSm, "$1\"cs\"$2"));
+    *out = Join(o);
+    return true;
+}
+
+bool AmpModule(const std::string& text) {
+    static const std::regex k(R"RX(^!\d+ = !\{!"as", i32 \d+, i32 \d+\})RX");
+    for (const auto& l : llm::SplitLines(text))
+        if (std::regex_search(l, k)) return true;
+    return false;
+}
+
+bool AsAsCs(const std::string& text0, std::string* out, AmpBack* back, std::string* why) {
+    std::string text = text0;
+    auto md = Md(text);
+    const int ep = EntryId(text);
+    const auto entry = llm::SplitArgs(md[ep]);
+    if (entry.size() < 5 || entry[4] == "null") { *why = "an amplification shader with no properties"; return false; }
+    const int pid = std::stoi(entry[4].substr(1));
+    const auto props = llm::SplitArgs(md[pid]);
+    size_t k = props.size();
+    for (size_t j = 0; j + 1 < props.size(); j += 2)
+        if (props[j] == "i32 10") { k = j; break; }
+    if (k == props.size()) { *why = "an amplification shader with no amplification state"; return false; }
+    back->ampRef = props[k + 1];
+    back->ntRef = llm::SplitArgs(md[std::stoi(back->ampRef.substr(1))])[0];
+    std::vector<std::string> p2(props.begin(), props.begin() + k);
+    p2.push_back("i32 4");
+    p2.push_back(back->ntRef);
+    p2.insert(p2.end(), props.begin() + k + 2, props.end());
+    text = SetNode(text, pid, JoinComma(p2));
+    static const std::regex kSm(R"RX(^(!\d+ = !\{!)"as"(, i32 \d+, i32 \d+\}))RX");
+    std::vector<std::string> o;
+    for (const auto& l : llm::SplitLines(text)) o.push_back(std::regex_replace(l, kSm, "$1\"cs\"$2"));
+    *out = Join(o);
+    return true;
+}
+
+bool CsAsAs(const std::string& text0, const AmpBack& back, std::string* out, std::string* why) {
+    std::string text = text0;
+    auto md = Md(text);
+    const int ep = EntryId(text);
+    const auto entry = llm::SplitArgs(md[ep]);
+    const int pid = std::stoi(entry[4].substr(1));
+    const auto props = llm::SplitArgs(md[pid]);
+    size_t k = props.size();
+    for (size_t j = 0; j + 1 < props.size(); j += 2)
+        if (props[j] == "i32 4" && props[j + 1] == back.ntRef) { k = j; break; }
+    if (k == props.size()) {
+        *why = "the amplification shader's part after its query lost its numthreads";
+        return false;
+    }
+    std::vector<std::string> p2(props.begin(), props.begin() + k);
+    p2.push_back("i32 10");
+    p2.push_back(back.ampRef);
+    p2.insert(p2.end(), props.begin() + k + 2, props.end());
+    text = SetNode(text, pid, JoinComma(p2));
+    // Every thread runs DispatchMesh, so B's path for a thread that left
+    // before the query never runs: an exit DispatchMesh would not dominate.
+    const std::string dead = "br i1 %sp.alc, label %sp.bgo, label %sp.bret\n\nsp.bret:\n  ret void\n";
+    for (size_t at = text.find(dead); at != std::string::npos; at = text.find(dead, at))
+        text.replace(at, dead.size(), "br label %sp.bgo\n");
+    static const std::regex kSm(R"RX(^(!\d+ = !\{!)"cs"(, i32 \d+, i32 \d+\}))RX");
+    std::vector<std::string> o;
+    for (const auto& l : llm::SplitLines(text)) o.push_back(std::regex_replace(l, kSm, "$1\"as\"$2"));
     *out = Join(o);
     return true;
 }
@@ -2927,21 +3027,49 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     }
 
     // Groupshared arrays B reads that A wrote.
-    struct Gs { std::string g, ty; unsigned n; std::string el; unsigned off; };
+    // A struct (0.110.0): an amplification shader's payload, saved a field at
+    // a time through a constant getelementptr to it.
+    struct Gs { std::string name, g, ty; unsigned n; std::string el; unsigned off; };
     std::vector<Gs> gs, saved;
     {
         static const std::regex kG(R"RX(^(@"[^"]+"|@[\w.$-]+) = (?:external )?addrspace\(3\) global (\[(\d+) x (i32|float|half|i16|double|i64)\]|i32|float|half|i16|double|i64))RX");
+        static const std::regex kS(R"RX(^(@"[^"]+"|@[\w.$-]+) = (?:external )?addrspace\(3\) global (%"[^"]+"|%[\w.$-]+)[, ])RX");
+        static const std::regex kT(R"RX(^(%"[^"]+"|%[\w.$-]+) = type \{ (.*) \}\s*$)RX");
+        static const std::regex kF(R"RX(^(\[(\d+) x (i32|float|half|i16|double|i64)\]|i32|float|half|i16|double|i64)$)RX");
         static const std::regex kAny(R"RX(^@\S+ = .*addrspace\(3\) global)RX");
+        std::map<std::string, std::string> structs;
         std::smatch gm;
+        for (const auto& line : llm::SplitLines(text))
+            if (std::regex_search(line, gm, kT) && !structs.count(gm[1].str())) structs[gm[1].str()] = gm[2].str();
         for (const auto& line : llm::SplitLines(text)) {
             if (std::regex_search(line, gm, kG)) {
                 Gs x;
-                x.g = gm[1].str();
+                x.name = x.g = gm[1].str();
                 x.ty = gm[2].str();
                 x.n = gm[3].matched ? (unsigned)std::stoul(gm[3].str()) : 0u;
                 x.el = gm[4].matched ? gm[4].str() : gm[2].str();
                 x.off = 0;
                 gs.push_back(x);
+            } else if (std::regex_search(line, gm, kS) && structs.count(gm[2].str())) {
+                const std::string name = gm[1].str(), sty = gm[2].str();
+                const auto fields = llm::SplitArgs(structs[sty]);
+                for (size_t f = 0; f < fields.size(); ++f) {
+                    std::smatch fm;
+                    if (!std::regex_match(fields[f], fm, kF)) {
+                        res.error = "a groupshared struct with a field of a shape the split does not save: " +
+                                    line.substr(0, 80);
+                        return res;
+                    }
+                    Gs x;
+                    x.name = name;
+                    x.g = "getelementptr inbounds (" + sty + ", " + sty + " addrspace(3)* " + name + ", i32 0, i32 " +
+                          std::to_string(f) + ")";
+                    x.ty = fm[1].str();
+                    x.n = fm[2].matched ? (unsigned)std::stoul(fm[2].str()) : 0u;
+                    x.el = fm[3].matched ? fm[3].str() : fm[1].str();
+                    x.off = 0;
+                    gs.push_back(x);
+                }
             } else if (std::regex_search(line, kAny)) {
                 res.error = "a groupshared variable of a shape the split does not save: " + line.substr(0, 80);
                 return res;
@@ -2953,7 +3081,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         bool inA = false, inB = false;
         for (const auto& b : fn.blocks)
             for (const auto& i : b.instrs) {
-                if (i.body.find(x.g) == std::string::npos) continue;
+                if (i.body.find(x.name) == std::string::npos) continue;
                 if (where[&i] == 'A') inA = true;
                 if (where[&i] == 'B' || rebuild['B'].count(i.result)) inB = true;
             }

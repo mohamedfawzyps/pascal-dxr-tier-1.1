@@ -814,9 +814,8 @@ HRESULT STDMETHODCALLTYPE Dxr11Device::CreatePipelineState(const D3D12_PIPELINE_
     const bool ampQ = ampS.pShaderBytecode && Dxr11ContainerUsesRayQuery(ampS.pShaderBytecode, (SIZE_T)ampS.BytecodeLength);
     if (!m_tier11 && ps.complete && (meshQ || ampQ) && ppPipelineState && riid == __uuidof(ID3D12PipelineState)) {
         std::string why;
-        if (ampQ) {
-            why = "a RayQuery amplification shader (the next part of plan step 6)";
-        } else if (ID3D12PipelineState* pso = Dxr11DrawPso::TryCreateMesh(m_real, pDesc, &why)) {
+        // 0.110.0: an amplification shader too.
+        if (ID3D12PipelineState* pso = Dxr11DrawPso::TryCreateMesh(m_real, pDesc, &why)) {
             *ppPipelineState = pso;
             return S_OK;
         }

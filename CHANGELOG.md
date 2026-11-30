@@ -24,6 +24,59 @@ not.
 
 ---
 
+## 0.110.0
+
+**Plan step 6 d: a RayQuery amplification shader is drawn.** Refused by
+name since 0.104.0.
+
+- **Split as a mesh shader is (0.104.0).** Its inputs are its group and
+  thread ids, so it is presented to the split as the compute shader it is
+  (`_as_as_cs` / `AsAsCs`): property tag 10, numthreads and payload size,
+  becomes tag 4. A and the query part are compute shaders over its groups,
+  run at the `DispatchMesh` before the application's own, which then runs
+  with part B, the amplification shader again, calling `DispatchMesh`.
+  Both rewriters, byte-identical.
+- **Its payload is a groupshared struct** (DXC keeps it whole, because
+  `DispatchMesh` takes a pointer to it), and the split refused any
+  groupshared variable that was not a scalar or a one-dimensional array of
+  scalars. So every RayQuery amplification shader would have been refused.
+  A struct is now saved a field at a time, each field a scalar or a
+  one-dimensional array of scalars, through a constant `getelementptr` to
+  it (the form DXC itself emits). Used when A writes it before the query;
+  a deeper field is refused by name.
+- **The validator wants `DispatchMesh` to dominate every exit.** Part B's
+  path for a thread that left before the query was such an exit. An
+  amplification shader cannot leave before `DispatchMesh`, so that path is
+  dropped for it.
+- **An indirect `DispatchMesh` counts amplification groups**, so the
+  capture (0.107.0) is an amplification shader dispatching no mesh groups,
+  beside a mesh shader of the same payload (`proxy/group_count_as.hlsl`).
+- **Refused by name, the rest of step 6:**
+  - an amplification shader with its query in a loop (its `DispatchMesh`
+    would have to be logged for a part F, as 0.106.0 does for a mesh
+    shader's outputs);
+  - a RayQuery mesh shader behind an amplification shader (the payload
+    crossing into the mesh split);
+  - a RayQuery amplification shader before a RayQuery mesh shader, or
+    beside a RayQuery pixel shader;
+  - a RayQuery pixel shader behind an amplification shader.
+- **Tests:**
+  - `as_rq` (each thread one cell, its query's result in the payload, read
+    by `ms_aspay`), at 6.5 and 6.6, and `as_rqpre` (the payload written
+    before the query too, behind a barrier, saved across it: 17 dwords a
+    group). Also indirect, with a count buffer, and with pipeline statistics
+    and an occlusion query around it: all match WARP's native run through
+    the shim.
+  - Poisons diverge:
+    - 28 (no query part);
+    - 34, new (part B drops its copy-in of saved groupshared memory: 13224
+      pixels on `as_rqpre`, and no difference on `as_rq`, which saves
+      nothing);
+    - 31, 11, 23, 25.
+  - `as_rqloop` is refused by both rewriters with the same message. The
+    debug layer is silent.
+  - Rewriter checks 208 of 208. Dispatch suite green (349 cases, 393 poisons diverge; the gitest --gpuinst pair passed), Escher 845 of 845 byte-identical.
+
 ## 0.109.0
 
 **Plan step 6 d: a RayQuery mesh shader beside a RayQuery pixel shader is

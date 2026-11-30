@@ -1582,7 +1582,21 @@ else {
         @{ f = 'ms_rq';         x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
         @{ f = 'ms_rq_loop';    x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31'); d = 'indirect, the mesh shader''s query in a loop' },
         @{ f = 'ms_rq';         x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around both' },
-        @{ f = 'ms_rq_loop';    x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around both' })
+        @{ f = 'ms_rq_loop';    x = @('--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around both' },
+        # 0.110.0: a RayQuery amplification shader before a mesh shader with
+        # none (--as, its own DispatchMesh of 4 x 4 cells from each of 4 x 4
+        # groups), split as a mesh shader is; its payload a groupshared struct,
+        # saved a field at a time when written before the query (as_rqpre).
+        # =34 drops part B's copy-in of saved groupshared memory; =23 and =28
+        # are the direct path's query poisons, as in 0.104.0.
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rq.hlsl'); p = @('28'); d = 'a RayQuery amplification shader, its result in the payload' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rq_sm66.hlsl'); p = @('28'); d = 'the same at Shader Model 6.6' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqpre.hlsl'); p = @('28', '34'); d = 'its payload written before the query too, saved across it' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqpre.hlsl', '--indirect'); p = @('31', '34'); d = 'an indirect DispatchMesh of it' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rq.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rq.hlsl', '--query', 'stats'); p = @('23', '28'); d = 'pipeline statistics around it' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqpre.hlsl', '--query', 'occ'); p = @('28'); d = 'an occlusion query around it' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rq.hlsl', '--indirect', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around an indirect one' })
     $k = 0
     foreach ($c in $msCases) {
         $k++
@@ -1595,7 +1609,7 @@ else {
         & .\pstest.exe warp $b @args6 | Out-Null
         Remove-Item env:DXR_TIER11_LOG
         $diff = & .\pstest.exe diff $a $b 2>&1
-        $split = (Test-Path $mlog) -and (Select-String -Path $mlog -Pattern 'RayQuery (mesh|pixel) shader SPLIT' -Quiet)
+        $split = (Test-Path $mlog) -and (Select-String -Path $mlog -Pattern 'RayQuery (mesh|pixel|amplification) shader SPLIT' -Quiet)
         $line = ($diff | Select-String 'pixels drawn').Line
         if ($diff -match 'query ') { $line += '; ' + ($diff | Select-String 'query ').Line }
         $name = (@($c.f) + $c.x) -join ' '

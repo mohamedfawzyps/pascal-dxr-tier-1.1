@@ -443,6 +443,12 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   mesh stage's split (scratch at u1) and the pixel split over its part B (or
   F), both at submit, the mesh stage's last list drawing the pixel stage's
   pass 0. Next: an amplification shader.
+- d. RayQuery amplification shader DONE 0.110.0: split as a mesh shader is,
+  B the amplification shader again; a groupshared struct (its payload) saved
+  a field at a time. Next, in order: its query in a loop (DispatchMesh logged
+  for a part F), a RayQuery mesh shader behind an amplification shader (the
+  payload crossing), a RayQuery amplification shader with a RayQuery mesh or
+  pixel shader, a RayQuery pixel shader behind an amplification shader.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

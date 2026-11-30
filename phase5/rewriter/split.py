@@ -1377,6 +1377,53 @@ def _sink_mesh_ops(text):
     return '\n'.join(out)
 
 
+def _amp(text):
+    return re.search(r'^!\d+ = !\{!"as", i32 \d+, i32 \d+\}', text, re.M) is not None
+
+
+def _as_as_cs(text):
+    """An amplification shader as the compute shader it is to the split
+    (0.110.0), as a mesh shader is: the shader model cs, its amplification
+    state's numthreads (tag 10: numthreads, payload bytes) as tag 4. With what
+    part B needs to be an amplification shader again."""
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = int(re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M).group(1))
+    entry = split_args(md[ep])
+    if entry[4] == 'null':
+        raise Unsupported('an amplification shader with no properties')
+    pid = int(entry[4][1:])
+    props = split_args(md[pid])
+    k = next((k for k in range(0, len(props) - 1, 2) if props[k] == 'i32 10'), None)
+    if k is None:
+        raise Unsupported('an amplification shader with no amplification state')
+    amp_ref = props[k + 1]
+    nt_ref = split_args(md[int(amp_ref[1:])])[0]
+    text = _set_node(text, pid, ', '.join(props[:k] + ['i32 4', nt_ref] + props[k + 2:]))
+    text = re.sub(r'^(!\d+ = !\{!)"as"(, i32 \d+, i32 \d+\})', r'\1"cs"\2', text, flags=re.M)
+    return text, (amp_ref, nt_ref)
+
+
+def _cs_as_as(text, back):
+    """Part B of an amplification shader's split an amplification shader
+    again (0.110.0)."""
+    amp_ref, nt_ref = back
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = int(re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M).group(1))
+    entry = split_args(md[ep])
+    pid = int(entry[4][1:])
+    props = split_args(md[pid])
+    k = next((k for k in range(0, len(props) - 1, 2) if props[k] == 'i32 4' and props[k + 1] == nt_ref), None)
+    if k is None:
+        raise Unsupported('the amplification shader\'s part after its query lost its numthreads')
+    text = _set_node(text, pid, ', '.join(props[:k] + ['i32 10', amp_ref] + props[k + 2:]))
+    # Every thread of an amplification shader runs DispatchMesh (the
+    # validator wants it to dominate every exit), so none leaves before the
+    # query and B's path for a thread that did never runs; it would be an exit
+    # DispatchMesh does not dominate.
+    text = text.replace('br i1 %sp.alc, label %sp.bgo, label %sp.bret\n\nsp.bret:\n  ret void\n', 'br label %sp.bgo\n')
+    return re.sub(r'^(!\d+ = !\{!)"cs"(, i32 \d+, i32 \d+\})', r'\1"as"\2', text, flags=re.M)
+
+
 def _cs_as_ms(text, back):
     """Part B of a mesh shader's split a mesh shader again (0.104.0)."""
     sig, mesh_ref, nt_ref, view = back
@@ -1400,6 +1447,21 @@ def _cs_as_ms(text, back):
 
 
 def split(text, tightened=False, vsrows=0, gs=False, tess=False):
+    if _amp(text):
+        # An amplification shader (0.110.0): split as the compute shader it
+        # is, A and Q compute shaders over the same groups, B the
+        # amplification shader again, its payload a groupshared struct (saved
+        # across the query a field at a time when A writes it).
+        cs, back = _as_as_cs(text)
+        a, q, b, info = split(cs, tightened, vsrows, gs, tess)
+        if info.get('loop'):
+            raise Unsupported('an amplification shader with its query in a loop (the next part of plan step 6)')
+        for part in (a, q):
+            if re.search(r'@dx\.op\.[\w.]+\(i32 173,', part):
+                raise Unsupported('an amplification shader\'s DispatchMesh before its query')
+        info['mesh'] = True
+        info['amp'] = True
+        return a, q, _cs_as_as(b, back), info
     if _mesh(text):
         # A mesh shader (0.104.0): split as the compute shader it is, A and Q
         # compute shaders over the same groups, B the mesh shader again,
@@ -1884,12 +1946,29 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
     # DXC leaves every one a scalar or a one-dimensional array of scalars
     # (vectors and nested arrays flattened, structs one array a field;
     # phase5/cases/reference/split_shapes_ref.hlsl).
+    # A struct (0.110.0): an amplification shader's payload, which DXC keeps
+    # whole (DispatchMesh takes a pointer to it); saved a field at a time,
+    # each field a scalar or a one-dimensional array of scalars, through a
+    # constant getelementptr to it.
+    structs = dict(re.findall(r'^(%"[^"]+"|%[\w.$-]+) = type \{ (.*) \}\s*$', text, re.M))
+    shape = r'(\[(\d+) x (i32|float|half|i16|double|i64)\]|i32|float|half|i16|double|i64)'
     gs = []
     for line in text.split('\n'):
-        gm = re.match(r'^(@"[^"]+"|@[\w.$-]+) = (?:external )?addrspace\(3\) global '
-                      r'(\[(\d+) x (i32|float|half|i16|double|i64)\]|i32|float|half|i16|double|i64)', line)
+        gm = re.match(r'^(@"[^"]+"|@[\w.$-]+) = (?:external )?addrspace\(3\) global ' + shape, line)
+        sm = re.match(r'^(@"[^"]+"|@[\w.$-]+) = (?:external )?addrspace\(3\) global (%"[^"]+"|%[\w.$-]+)[, ]', line)
         if gm:
-            gs.append((gm.group(1), gm.group(2), int(gm.group(3)) if gm.group(3) else 0, gm.group(4) or gm.group(2)))
+            gs.append((gm.group(1), gm.group(1), gm.group(2), int(gm.group(3)) if gm.group(3) else 0,
+                       gm.group(4) or gm.group(2)))
+        elif sm and sm.group(2) in structs:
+            for f, fty in enumerate(split_args(structs[sm.group(2)])):
+                fm = re.match('^' + shape + '$', fty)
+                if not fm:
+                    raise Unsupported('a groupshared struct with a field of a shape the split does not save: %s'
+                                      % line[:80])
+                sty = sm.group(2)
+                gs.append((sm.group(1), 'getelementptr inbounds (%s, %s addrspace(3)* %s, i32 0, i32 %d)'
+                           % (sty, sty, sm.group(1), f), fm.group(1), int(fm.group(2)) if fm.group(2) else 0,
+                           fm.group(3) or fm.group(1)))
         elif re.match(r'^@\S+ = .*addrspace\(3\) global', line):
             raise Unsupported('a groupshared variable of a shape the split does not save: %s' % line[:80])
     texts = {'A': [], 'B': []}
@@ -1900,8 +1979,8 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
             if i.result in rebuild['B']:
                 texts['B'].append(i.body)
     saved, G = [], 0
-    for g, ty, n, el in gs:
-        inA, inB = any(g in l for l in texts['A']), any(g in l for l in texts['B'])
+    for nm, g, ty, n, el in gs:
+        inA, inB = any(nm in l for l in texts['A']), any(nm in l for l in texts['B'])
         if (inA and inB) or (loop_h and (inA or inB)):   # in a loop, every round's parts
             saved.append((g, ty, n, el, G))
             G += max(n, 1) * _DWORDS[el]
