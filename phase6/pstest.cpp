@@ -980,7 +980,10 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         ComPtr<IDxcBlob> asb;
         if (!g_asFile.empty())
             asb = dxc.compile(ReadText(g_asFile), g_asFile.find("sm66") != std::string::npos ? L"as_6_6" : L"as_6_5");
-        auto psb = dxc.compile(kVsGridPS, L"ps_6_5");
+        // --ps (0.108.0): a RayQuery pixel shader behind the mesh shader.
+        auto psb = g_psFile.empty() ? dxc.compile(kVsGridPS, L"ps_6_5")
+                                    : dxc.compile(ReadText(g_psFile), g_psFile.find("sm66") != std::string::npos
+                                                                          ? L"ps_6_6" : L"ps_6_5");
         std::vector<BYTE> sb;
         auto add = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t, const void* v, size_t size, size_t align) {
             const size_t at = (sizeof(UINT) + align - 1) & ~(align - 1);

@@ -809,6 +809,92 @@ def gs_key(text, row_in, row_out, tess=False):
     return _resolve_attrs('\n'.join(lines).rstrip('\n') + '\n' + '\n'.join(add) + '\n')
 
 
+def mesh_rows(text):
+    """The rows a mesh shader's outputs take at a pixel shader behind it
+    (0.108.0): its vertex outputs', then its primitive outputs' (their own
+    signature, rows from 0, which the pixel shader sees after the vertex
+    rows; measured with DXC). The key goes in the first row after both."""
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M)
+    entry = split_args(md[int(ep.group(1))])
+    if entry[2] == 'null':
+        return 0
+    sig = split_args(md[int(entry[2][1:])])
+    v = _sig_rows(md, split_args(md[int(sig[1][1:])])) if sig[1] != 'null' else 0
+    p = _sig_rows(md, split_args(md[int(sig[2][1:])])) if len(sig) > 2 and sig[2] != 'null' else 0
+    return v + p
+
+
+def ms_key(text, row):
+    """The mesh shader before a split pixel shader (0.108.0). A pixel shader
+    behind a mesh shader sees one primitive's fragments with no id the
+    rasterizer makes (SV_PrimitiveID only if the mesh shader writes it), so
+    the mesh shader writes the key: a per-primitive nointerpolation uint3
+    DXR_TIER11_KEY, the pixel shader's row `row` (its primitive row that less
+    the vertex rows), of every primitive it emits indices for: its group (x,
+    and y | z << 16: a group id is below 65536 on each axis) and the
+    primitive's index. Written beside each EmitIndices, which every drawn
+    primitive has, so the validator's rule that SetMeshOutputCounts dominates
+    an output holds for these as it does for that."""
+    if not re.search(r'^!\d+ = !\{!"ms", i32 \d+, i32 \d+\}', text, re.M):
+        raise Unsupported('a mesh shader expected')
+    md = dict((int(a), b) for a, b in re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', text, re.M))
+    ep = re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M)
+    entry = split_args(md[int(ep.group(1))])
+    if entry[2] == 'null':
+        raise Unsupported('a mesh shader with no signature')
+    sig = split_args(md[int(entry[2][1:])])
+    while len(sig) < 3:
+        sig.append('null')
+    verts = _sig_rows(md, split_args(md[int(sig[1][1:])])) if sig[1] != 'null' else 0
+    prims = split_args(md[int(sig[2][1:])]) if sig[2] != 'null' else []
+    prow = row - verts
+    if prow < _sig_rows(md, prims) or row > 31:
+        raise Unsupported('a mesh shader whose outputs leave no row for the key')
+    if not re.search(r'@dx\.op\.emitIndices\(i32 169, ', text):
+        raise Unsupported('a mesh shader that emits no indices (it draws nothing, and the key would be written '
+                          'nowhere)')
+    nxt = max(md) + 1
+    kid = len(prims)
+    add = ['!%d = !{i32 0}' % nxt, '!%d = !{i32 3, i32 7}' % (nxt + 1),
+           '!%d = !{i32 %d, !"%s", i8 5, i8 0, !%d, i8 1, i32 1, i8 3, i32 %d, i8 0, !%d}'
+           % (nxt + 2, kid, KEY_SEMANTIC, nxt, prow, nxt + 1),
+           '!%d = !{%s}' % (nxt + 3, ', '.join(prims + ['!%d' % (nxt + 2)]))]
+    add.append('!%d = !{%s}' % (nxt + 4, ', '.join(sig[:2] + ['!%d' % (nxt + 3)] + sig[3:])))
+    text = _set_node(text, int(ep.group(1)), ', '.join(entry[:2] + ['!%d' % (nxt + 4)] + entry[3:]))
+    lines = [l for l in text.split('\n') if not l.startswith('!dx.viewIdState = ')]
+    fi = next(k for k, l in enumerate(lines) if l.startswith('define void @'))
+    at = fi + 1
+    if lines[at].endswith(':'):
+        at += 1
+    lines[at:at] = [
+        '  %sp.mx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)',
+        '  %sp.my = call i32 @dx.op.groupId.i32(i32 94, i32 1)  ; GroupId(component)',
+        '  %sp.mz = call i32 @dx.op.groupId.i32(i32 94, i32 2)  ; GroupId(component)',
+        '  %sp.mh = shl i32 %sp.mz, 16',
+        '  %sp.myz = or i32 %sp.my, %sp.mh']
+    out = []
+    for l in lines:
+        out.append(l)
+        m = re.search(r'@dx\.op\.emitIndices\(i32 169, ([^,]+),', l)
+        if m and l.startswith('  '):
+            p = m.group(1).strip()
+            for c, v in enumerate(('%sp.mx', '%sp.myz', p.split()[1])):
+                out.append('  call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 %d, i32 0, i8 %d, i32 %s, %s)  '
+                           '; StorePrimitiveOutput(outputSigId,rowIndex,colIndex,value,primitiveIndex)'
+                           % (kid, c, v, p))
+    lines = out
+    adds = []
+    for key, d in (('@dx.op.groupId.i32(', 'declare i32 @dx.op.groupId.i32(i32, i32) #RQNONE'),
+                   ('@dx.op.storePrimitiveOutput.i32(',
+                    'declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32) #RQNW')):
+        if not any(l.startswith('declare ') and key in l for l in lines):
+            adds += ['', '; Function Attrs: ' + _ATTR_TEXT[d.rsplit(' ', 1)[1]], d]
+    last = max(k for k, l in enumerate(lines) if l.startswith('declare ') or l == '}')
+    lines[last + 1:last + 1] = adds
+    return _resolve_attrs('\n'.join(lines).rstrip('\n') + '\n' + '\n'.join(add) + '\n')
+
+
 TESS_SEMANTIC = 'DXR_TIER11_TESS'   # a domain shader's (0.99.0): instance, domain u and v
 KEYA_SEMANTIC = 'DXR_TIER11_KEYA'   # behind tessellation (0.99.0): the triangle's domain points
 KEYB_SEMANTIC = 'DXR_TIER11_KEYB'

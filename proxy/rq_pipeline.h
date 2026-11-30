@@ -412,6 +412,9 @@ public:
     // its threads, for the scratch buffer.
     bool mesh = false;
     UINT G = 0, NT = 0;
+    // A RayQuery pixel shader behind a mesh shader (0.108.0): the pixel split,
+    // its passes DispatchMesh calls (directly or by ExecuteIndirect).
+    bool meshDraw = false;
     // A mesh shader's query in a loop (0.106.0): A, Q and B compute shaders
     // run in rounds at submit, as a compute shader's split in a loop is
     // (these parts, A pass1 and B passB, the query `q`); then part F, the

@@ -1105,6 +1105,23 @@ def main():
     else:
         print('  FAILED   %-34s input missing (build_phase5.bat)' % 'tess')
         ok.append(False)
+    # 0.108.0: a RayQuery pixel shader behind a mesh shader. The mesh shader
+    # writing the key per primitive (its outputs take 3 rows), and the split
+    # reading it as behind a geometry shader, at that row.
+    for f in ('ms_plain', 'ms_plain_sm66', 'ms_count'):
+        path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
+        if os.path.isfile(path):
+            ok.append(stage_checks('mesh key (%s)' % f, 'mskey', [path], ['3'])[0])
+        else:
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
+    for f in ('ps_ms', 'ps_ms_sm66', 'ps_ms_loop'):
+        path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
+        if os.path.isfile(path):
+            ok.append(split_checks(f, path, 3, True))
+        else:
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
     # 0.104.0: a RayQuery mesh shader split as a compute shader, part B a mesh
     # shader again. 0.105.0: its outputs before the query moved to its exit
     # (an if-then's under a flag); an if-else's refused by both.

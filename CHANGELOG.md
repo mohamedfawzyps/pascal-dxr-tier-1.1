@@ -24,6 +24,68 @@ not.
 
 ---
 
+## 0.108.0
+
+**Plan step 6 d: a RayQuery pixel shader behind a mesh shader is drawn.**
+Refused by name since 0.91.0 ("in a mesh pipeline").
+
+- **The key.** The pixel split finds a fragment's node by its pixel and
+  primitive, and behind a mesh shader the rasterizer makes no primitive id
+  (`SV_PrimitiveID` only if the mesh shader writes it). So the shim rewrites
+  the mesh shader (`ms_key` / `MsKey`, both rewriters, byte-identical) to
+  write a per-primitive nointerpolation `DXR_TIER11_KEY`: its group (x, and
+  y | z << 16, since a group id is below 65536 on each axis) and the
+  primitive's index, beside each `EmitIndices`, which every drawn primitive
+  has. The validator's rule that `SetMeshOutputCounts` dominates every output
+  therefore holds for the key as it does for the indices. The pixel shader
+  reads it as it does behind a geometry shader (0.98.0).
+- **Measured with DXC:** a mesh shader's per-primitive outputs are a
+  signature of their own, rows from 0, and the pixel shader sees them after
+  the vertex rows. So the key goes in the first row after both.
+- **The passes are `DispatchMesh` calls**, direct or by `ExecuteIndirect`
+  (per command, with a count buffer read as 0.93.0 reads one), on copies of
+  the application's mesh pipeline stream. The passes before the last run
+  the mesh shader without its UAV writes, as 0.103.0 does for a geometry
+  shader. The application's queries count the last pass alone.
+- **Refused by name:**
+  - a mesh shader that emits no indices (it draws nothing, and the key
+    would be written nowhere);
+  - a RayQuery mesh shader with a RayQuery pixel shader;
+  - an amplification shader.
+- **Tests:**
+  - `ms_plain` (cells grown to overlap their neighbours, three triangles a
+    group, two covering the same half at one depth, a per-primitive
+    `PRIMDATA`) behind `ps_ms` (its ray from the pixel, the coordinate and
+    `PRIMDATA`), at 6.5 and 6.6, with the query in a loop, the mesh shader
+    counting its groups in a UAV, indirect, with a count buffer, and with
+    pipeline statistics and an occlusion query around it: all match WARP's
+    native run through the shim.
+  - Poisons diverge: 32 (the key's group part 0, so groups collide), 33 (its
+    primitive index 0), 7 (no pass 1), 6, 27 (every pass writes the mesh
+    shader's UAV), 11, 25.
+  - **The first version of the test could not see poison 32**: the
+    shader scaled the whole grid rather than growing each cell, so no two
+    groups overlapped. Then the ray did not depend on the group, so two
+    colliding fragments computed the same ray anyway.
+  - The debug layer is silent. Rewriter checks 197 of 197. Dispatch suite
+    green on the last of 5 full runs (332 cases, 364 poisons diverge), Escher 845 of 845 byte-identical.
+- **The suite's poison checks, on the 1070's draws:**
+  - a poisoned run that crashed left no image and read as "not seen"
+    (`vsq_base --inst 2`, =9, once), so it is run again, up to 3 times;
+  - a poison that makes keys collide is seen only where a lookup finds the
+    other node, which depends on the order pass 1 wrote them in
+    (`vsq_base --inst 2 --stream`, =9: 1 run in 10 matched), so one that
+    matched is run again, up to twice, and the log says on which run it
+    diverged.
+- **NOT EXPLAINED, NOT FIXED:** `gitest --rgquery --gpuinst` and
+  `--chquery --gpuinst` (the RayQuery raygen and closest-hit, instances
+  written on the GPU, the 1070) failed together in 3 of 5 full suite runs on
+  0.108.0, against 0 of 3 on 0.107.0. They never failed outside a full run:
+  0 of 40 alone, and 0 of 8 in the suite cut off after that block, the two
+  DLLs alternated. This change touches nothing on that path that can be
+  seen. The failing output was not captured, because the suite printed
+  only "NOT ALL MATCH"; it now prints the failing layouts.
+
 ## 0.107.0
 
 **Plan step 6 d: an indirect DispatchMesh of a RayQuery mesh shader is

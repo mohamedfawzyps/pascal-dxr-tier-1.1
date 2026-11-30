@@ -42,6 +42,11 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows = 0, bool gsMode = 
 // split.py's gs_key. InRows: the rows a shader's inputs take.
 int InRows(const std::string& text);
 bool GsKey(const std::string& text, int rowIn, int rowOut, std::string* out, std::string* why, bool tess = false);
+// The mesh shader before a split pixel shader (0.108.0), writing the key per
+// primitive: split.py's ms_key. MeshRows: its vertex and primitive output rows
+// together, where a pixel shader behind it puts the key.
+int MeshRows(const std::string& text);
+bool MsKey(const std::string& text, int row, std::string* out, std::string* why);
 
 // Behind tessellation (0.99.0): the hull shader passing the instance on, the
 // domain shader writing DXR_TIER11_TESS (instance, domain u and v), and the

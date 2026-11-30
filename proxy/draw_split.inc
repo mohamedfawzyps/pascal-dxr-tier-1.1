@@ -286,6 +286,7 @@ bool Dxr11DrawPso::RecordCommandCount(ID3D12GraphicsCommandList4* cl, ID3D12Devi
 // others run with its targets unbound (BindDrawPass).
 struct DrawStages {
     D3D12_SHADER_BYTECODE vs{}, hs{}, ds{}, gs{}, ps{};
+    D3D12_SHADER_BYTECODE ms{};   // a mesh shader before the pixel shader (0.108.0)
 };
 struct DrawIn {
     ID3D12RootSignature* rs = nullptr;
@@ -293,6 +294,7 @@ struct DrawIn {
     D3D12_SHADER_BYTECODE gs{};       // a geometry shader before the pixel shader (0.98.0)
     D3D12_SHADER_BYTECODE hs{}, ds{};  // tessellation (0.99.0)
     bool otherStage = false;          // mesh or amplification
+    D3D12_SHADER_BYTECODE ms{}, as{};  // 0.108.0
     UINT soEntries = 0;
     UINT soRasterized = 0;   // 0.102.0
     UINT nodeMask = 0;
@@ -444,8 +446,14 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
         Dxr11ContainerUsesRayQuery(in.vs.pShaderBytecode, (SIZE_T)in.vs.BytecodeLength))
         return TryCreateVertexDraw(dev, in, make, why);
     if (!dev || !in.ps.pShaderBytecode) return fail("no pixel shader");
-    if (in.otherStage)
-        return fail("in a mesh pipeline (the next part of plan step 6)");
+    // Behind a mesh shader (0.108.0): its primitives have no id the
+    // rasterizer makes, so the mesh shader the shim rewrites writes the key per
+    // primitive (its group and the primitive's index), read as behind a
+    // geometry shader; no vertex shader, no instance.
+    const bool meshMode = in.ms.pShaderBytecode != nullptr;
+    if (in.as.pShaderBytecode)
+        return fail("behind an amplification shader (the next part of plan step 6)");
+    if (in.otherStage && !meshMode) return fail("in a mesh pipeline with no mesh shader");
     // Stream output (0.102.0): declared in every pass, written by the last
     // alone. A geometry shader's stream other than 0 rasterized would need the
     // key written on that stream, and GsKey writes it on stream 0.
@@ -460,14 +468,22 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     // The vertex shader passes the instance on (0.92.0): SV_PrimitiveID
     // starts again each instance, so the key needs it, and nothing in a pixel
     // shader gives it. Its row is past the vertex shader's outputs.
-    if (!over && !in.vs.pShaderBytecode) return fail("no vertex shader");
+    if (!over && !meshMode && !in.vs.pShaderBytecode) return fail("no vertex shader");
+    std::string msText;
+    if (meshMode) {
+        if (Dxr11ContainerUsesRayQuery(in.ms.pShaderBytecode, (SIZE_T)in.ms.BytecodeLength))
+            return fail("behind a RayQuery mesh shader (the next part of plan step 6)");
+        if (!dxch::Disassemble(in.ms.pShaderBytecode, (size_t)in.ms.BytecodeLength, &msText, &err))
+            return fail("its mesh shader could not be disassembled: " + err);
+        msText = llm::Normalize(msText);
+    }
     std::string vsText;
     // Over a RayQuery vertex shader's split (0.101.0): its part B (or F).
     std::vector<uint8_t> vsPlain;
     if (over) {
         vsText = over->vsText;
         if (!AssembleParts(vsText, &vsPlain, &err)) return fail("the vertex shader's part after its query: " + err);
-    } else {
+    } else if (!meshMode) {
         if (!dxch::Disassemble(in.vs.pShaderBytecode, (size_t)in.vs.BytecodeLength, &vsText, &err))
             return fail("its vertex shader could not be disassembled: " + err);
         vsText = llm::Normalize(vsText);
@@ -513,13 +529,43 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     }
     // The key's row: past the pixel shader's inputs and the outputs of the
     // stage before it (the shim's pass-through writes the pixel shader's own).
-    const rq::SplitResult s = tess ? rq::SplitAtQuery(folded, gsMode ? rq::VsOutputRows(gsText) : 0, false, true)
+    const rq::SplitResult s = meshMode ? rq::SplitAtQuery(folded, rq::MeshRows(msText), true)
+                              : tess ? rq::SplitAtQuery(folded, gsMode ? rq::VsOutputRows(gsText) : 0, false, true)
                               : gsMode ? rq::SplitAtQuery(folded, rq::VsOutputRows(gsText), true)
                                        : rq::SplitAtQuery(folded, rq::VsOutputRows(vsText));
     if (!s.ok) return fail(s.error);
     if (!s.pixel) return fail("the split did not take it for a pixel shader");
-    std::string vsOut, gsOut, hsOut, dsOut;
-    if (!rq::InstanceVs(vsText, (gsMode || tess) ? vsRow : s.instRow, &vsOut, &err)) return fail(err);
+    std::string vsOut, gsOut, hsOut, dsOut, msOut;
+    if (meshMode && !rq::MsKey(msText, s.instRow, &msOut, &err)) return fail(err);
+    // DXR_TIER11_SPLITPOISON=32, for the suite (0.108.0): the key's group part
+    // written as 0, so groups collide; =33: its primitive index as 0.
+    if (meshMode) {
+        char pv[8] = {};
+        const int poison = GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) ? std::atoi(pv) : 0;
+        if (poison == 32 || poison == 33) {
+            std::string o;
+            for (const auto& l : llm::SplitLines(msOut)) {
+                std::string x = l;
+                if (x.find("@dx.op.storePrimitiveOutput.i32(i32 172, ") != std::string::npos) {
+                    const bool col2 = x.find(", i8 2, i32 ") != std::string::npos;
+                    if (poison == 32 && !col2) {
+                        for (const char* v : { "i32 %sp.mx,", "i32 %sp.myz," }) {
+                            const size_t at = x.find(v);
+                            if (at != std::string::npos) x.replace(at, std::strlen(v), "i32 0,");
+                        }
+                    }
+                    if (poison == 33 && col2) {
+                        const size_t at = x.find(", i8 2, i32 ");
+                        const size_t end = x.find(',', at + 12);
+                        if (end != std::string::npos) x.replace(at + 12, end - (at + 12), "0");
+                    }
+                }
+                o += x + "\n";
+            }
+            msOut = o;
+        }
+    }
+    if (!meshMode && !rq::InstanceVs(vsText, (gsMode || tess) ? vsRow : s.instRow, &vsOut, &err)) return fail(err);
     if (tess && !rq::HsInst(hsText, vsRow, hsRow, &hsOut, &err)) return fail(err);
     if (tess && !rq::DsTess(dsText, hsRow, dsRow, &dsOut, &err)) return fail(err);
     if (gsMode && !rq::GsKey(gsText, tess ? dsRow : vsRow, s.instRow, &gsOut, &err, tess)) return fail(err);
@@ -548,7 +594,9 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     }
     if (tess && !gsMode && !rq::TessGs(dsOut, folded, dsRow, s.instRow, nv, &gsOut, &err, rot, allOut))
         return fail(err);
-    std::vector<uint8_t> a, b, qb, vs, fpart, gsb, hsb, dsb, gsqb, hsqb;
+    std::vector<uint8_t> a, b, qb, vs, fpart, gsb, hsb, dsb, gsqb, hsqb, msb, msqb;
+    if (meshMode && !AssembleParts(msOut, &msb, &err))
+        return fail("the mesh shader writing the key does not assemble: " + err);
     if ((gsMode || tess) && !AssembleParts(gsOut, &gsb, &err))
         return fail("the geometry shader writing the key does not assemble: " + err);
     if (tess && !AssembleParts(hsOut, &hsb, &err))
@@ -559,7 +607,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     // A vertex or domain shader's run count is the implementation's anyway
     // (the 1070 ran a vertex shader 1216 times for 578 vertices, 0.100.0).
     // DXR_TIER11_SPLITPOISON=27, for the suite: every pass writes.
-    std::string gsQuiet = gsOut, hsQuiet = hsOut;
+    std::string gsQuiet = gsOut, hsQuiet = hsOut, msQuiet = msOut;
     bool quiet = true;
     {
         char pv[8] = {};
@@ -567,6 +615,10 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     }
     if (quiet && (gsMode || tess) && !rq::QuietStage(gsOut, &gsQuiet, &err)) return fail(err);
     if (quiet && tess && !rq::QuietStage(hsOut, &hsQuiet, &err)) return fail(err);
+    // A mesh shader runs a group once per pass too (0.108.0).
+    if (quiet && meshMode && !rq::QuietStage(msOut, &msQuiet, &err)) return fail(err);
+    if (msQuiet != msOut && !AssembleParts(msQuiet, &msqb, &err))
+        return fail("the mesh shader without its UAV writes does not assemble: " + err);
     if (gsQuiet != gsOut && !AssembleParts(gsQuiet, &gsqb, &err))
         return fail("the geometry shader without its UAV writes does not assemble: " + err);
     if (hsQuiet != hsOut && !AssembleParts(hsQuiet, &hsqb, &err))
@@ -578,7 +630,8 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     if (s.loops && !AssembleParts(s.f, &fpart, &err))
         return fail("the part writing the outputs does not assemble: " + err);
     if (!AssembleParts(s.q, &qb, &err)) return fail("the query part does not assemble: " + err);
-    if (!AssembleParts(vsOut, &vs, &err)) return fail("the vertex shader passing the instance does not assemble: " + err);
+    if (!meshMode && !AssembleParts(vsOut, &vs, &err))
+        return fail("the vertex shader passing the instance does not assemble: " + err);
 
     auto* self = new (std::nothrow) Dxr11DrawPso();
     if (!self) return fail("out of memory");
@@ -598,6 +651,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     self->key = s.nodeKey;
     self->so = in.soEntries != 0;
     self->addedGs = tess && !gsMode;
+    self->meshDraw = meshMode;
 
     // Q: an ordinary RayQuery compute shader, lowered as any.
     D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
@@ -618,7 +672,8 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     const D3D12_SHADER_BYTECODE vsb{ vs.data(), vs.size() }, ab{ a.data(), a.size() }, bb{ b.data(), b.size() },
         fb{ fpart.data(), fpart.size() };
     DrawStages st;
-    st.vs = vsb;
+    if (!meshMode) st.vs = vsb;
+    if (meshMode) st.ms = D3D12_SHADER_BYTECODE{ msb.data(), msb.size() };
     st.gs = (gsMode || tess) ? D3D12_SHADER_BYTECODE{ gsb.data(), gsb.size() } : in.gs;
     if (tess) {
         st.hs = D3D12_SHADER_BYTECODE{ hsb.data(), hsb.size() };
@@ -628,6 +683,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     const DrawStages stLast = st;
     if (!gsqb.empty()) st.gs = D3D12_SHADER_BYTECODE{ gsqb.data(), gsqb.size() };
     if (!hsqb.empty()) st.hs = D3D12_SHADER_BYTECODE{ hsqb.data(), hsqb.size() };
+    if (!msqb.empty()) st.ms = D3D12_SHADER_BYTECODE{ msqb.data(), msqb.size() };
     auto with = [&](const D3D12_SHADER_BYTECODE& ps) { DrawStages t = st; t.ps = ps; return t; };
     // Pass 1 (and 0): part A, nothing written but the nodes, nothing tested.
     HRESULT hr = make(0, self->rs, with(ab), &self->pass1);
@@ -654,6 +710,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     // Over a vertex stage (0.101.0): its part B, on the shared signature (the
     // application's vertex shader is the Tier 1.1 one).
     app.vs = over ? D3D12_SHADER_BYTECODE{ vsPlain.data(), vsPlain.size() } : in.vs;
+    app.ms = in.ms;
     app.hs = in.hs;
     app.ds = in.ds;
     app.gs = in.gs;
@@ -668,7 +725,8 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     ProxyLog("[dxr-tier-11-proxy-log] RayQuery pixel shader SPLIT across its draw: %u dwords a node "
              "(%u values carried past the query)%s%s%s\n", s.K, s.stored, over ? ", over a RayQuery vertex shader's split" : "",
              s.loops ? ", the query in a loop: drawn in rounds, its outputs written by a last pass" : "",
-             tess ? (gsMode ? ", behind tessellation and its geometry shader"
+             meshMode ? ", behind a mesh shader writing the key per primitive"
+             : tess ? (gsMode ? ", behind tessellation and its geometry shader"
                             : ", behind tessellation, a pass-through geometry shader added") : "");
     return carrier;
 }
@@ -739,6 +797,8 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateStream(ID3D12Device5* dev, const D3D
     in.hs = p.Shader("hull");
     in.ds = p.Shader("domain");
     in.otherStage = p.Shader("mesh").pShaderBytecode || p.Shader("amplification").pShaderBytecode;
+    in.ms = p.Shader("mesh");
+    in.as = p.Shader("amplification");
     in.soEntries = p.soEntries;
     in.soRasterized = p.soRasterized;
     in.nodeMask = p.nodeMask;
@@ -759,6 +819,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateStream(ID3D12Device5* dev, const D3D
         if (g) *g = gs;
         if (auto* h = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS))) *h = sh.hs;
         if (auto* d = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS))) *d = sh.ds;
+        if (auto* m = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS))) *m = sh.ms;
         auto* f = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS));
         if (f) *f = ps;
         if (auto* c = static_cast<D3D12_CACHED_PIPELINE_STATE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)))

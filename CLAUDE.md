@@ -165,6 +165,21 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.108.0: PLAN STEP 6 d, A RAYQUERY PIXEL SHADER BEHIND A MESH SHADER.**
+The rasterizer makes no primitive id there, so the shim rewrites the mesh
+shader to write a per-primitive key (group, primitive index) beside each
+`EmitIndices` (`ms_key` / `MsKey`), read as behind a geometry shader. A mesh
+shader's primitive outputs are a signature of their own (rows from 0), which
+the pixel shader sees after the vertex rows (measured with DXC). Passes are
+`DispatchMesh` calls, direct or indirect. **The first test could not see a
+group collision** (no two groups overlapped). Refused by name: a mesh shader
+emitting no indices, a RayQuery mesh shader with a RayQuery pixel shader.
+**OPEN, NOT EXPLAINED: `gitest --rgquery/--chquery --gpuinst` failed in 3 of 5
+full suite runs on 0.108.0** (0 of 3 on 0.107.0; 0 of 40 alone, 0 of 8 in
+the suite cut after that block, DLLs alternated); the suite now prints the
+failing layouts. NEXT: those two stages together, then an amplification
+shader.
+
 **0.107.0: PLAN STEP 6 d, AN INDIRECT DispatchMesh.** Every command's group
 counts are captured by replaying it alone on a copy of the mesh pipeline
 with the shim's capture mesh shader (`group_count_ms.hlsl`), a count buffer

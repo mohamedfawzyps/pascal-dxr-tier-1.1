@@ -114,6 +114,15 @@ for %%f in ("%~dp0phase6\cases\ms\ms_*sm66.hlsl") do (
     "%DXC%" -T ms_6_6 -E main -Fc "%~dp0phase6\cases\ms\%%~nf.ll" "%%f" >nul 2>&1
     if exist "%~dp0phase6\cases\ms\%%~nf.ll" (echo   ok  case phase6\ms\%%~nf ^(ms_6_6^))
 )
+rem RayQuery pixel shaders behind a mesh shader (0.108.0).
+for %%f in ("%~dp0phase6\cases\ms\ps_*.hlsl") do (
+    "%DXC%" -T ps_6_5 -E main -Fc "%~dp0phase6\cases\ms\%%~nf.ll" "%%f" >nul 2>&1
+    if exist "%~dp0phase6\cases\ms\%%~nf.ll" (echo   ok  case phase6\ms\%%~nf ^(ps_6_5^))
+)
+for %%f in ("%~dp0phase6\cases\ms\ps_*sm66.hlsl") do (
+    "%DXC%" -T ps_6_6 -E main -Fc "%~dp0phase6\cases\ms\%%~nf.ll" "%%f" >nul 2>&1
+    if exist "%~dp0phase6\cases\ms\%%~nf.ll" (echo   ok  case phase6\ms\%%~nf ^(ps_6_6^))
+)
 for %%f in ("%~dp0phase6\cases\ms\as_*.hlsl") do (
     "%DXC%" -T as_6_5 -E main -Fc "%~dp0phase6\cases\ms\%%~nf.ll" "%%f" >nul 2>&1
     if exist "%~dp0phase6\cases\ms\%%~nf.ll" (echo   ok  case phase6\ms\%%~nf ^(as_6_5^))

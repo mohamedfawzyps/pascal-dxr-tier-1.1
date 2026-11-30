@@ -197,6 +197,22 @@ def cmd_gskey(src, dst, row_in, row_out, tess=False):
     return 0
 
 
+def cmd_mskey(src, dst, row):
+    """The mesh shader before a split pixel shader, writing the key
+    (0.108.0): see split.ms_key; `row` the key's row at the pixel shader."""
+    import split
+    text = normalize(io.open(src, encoding='utf-8').read())
+    try:
+        out = split.ms_key(text, row)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('key %s -> %s, the key out at row %d (outputs %d rows)' % (src, dst, row, split.mesh_rows(text)))
+    return 0
+
+
 def cmd_scratchreg(src, dst, reg):
     """A split part's node pool moved to u`reg` (0.101.0): see
     split.scratch_reg."""
@@ -273,6 +289,8 @@ def main(argv):
                          len(argv) >= 8 and argv[7] == 'gs', len(argv) >= 8 and argv[7] == 'tess')
     if len(argv) >= 5 and argv[1] == 'scratchreg':
         return cmd_scratchreg(argv[2], argv[3], int(argv[4]))
+    if len(argv) >= 5 and argv[1] == 'mskey':
+        return cmd_mskey(argv[2], argv[3], int(argv[4]))
     if len(argv) >= 6 and argv[1] == 'gskey':
         return cmd_gskey(argv[2], argv[3], int(argv[4]), int(argv[5]), len(argv) >= 7 and argv[6] == 'tess')
     if len(argv) >= 6 and argv[1] in ('hsinst', 'dstess'):

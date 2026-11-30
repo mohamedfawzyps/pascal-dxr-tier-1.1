@@ -746,6 +746,12 @@ void CountPass(ID3D12GraphicsCommandList4* cl, const Dxr11DrawPend& d, bool begi
 // Passes 1 and 2. An indirect draw runs its commands one by one, each with
 // its index at pool header dword 24 (0.93.0); a direct draw is command 0.
 void IssueDraw(ID3D12GraphicsCommandList4* cl, const Dxr11DrawPend& d, ID3D12Resource* scratch) {
+    if (!d.indirect && d.mesh) {
+        // A DispatchMesh (0.108.0).
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList6> l6;
+        if (SUCCEEDED(cl->QueryInterface(IID_PPV_ARGS(&l6)))) l6->DispatchMesh(d.args[0], d.args[1], d.args[2]);
+        return;
+    }
     if (!d.indirect) {
         if (d.indexed) cl->DrawIndexedInstanced(d.args[0], d.args[1], d.args[2], (INT)d.args[3], d.args[4]);
         else cl->DrawInstanced(d.args[0], d.args[1], d.args[2], d.args[4]);
@@ -772,13 +778,24 @@ void RefuseDraw(const char* why) {
 }  // namespace
 
 void Dxr11CommandList::DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e) {
-    if (m_drawPso->mesh) return;   // a draw call on a mesh pipeline: the runtime's error, nothing to draw
+    // A draw call on a mesh pipeline: the runtime's error, nothing to draw.
+    if (m_drawPso->mesh || m_drawPso->meshDraw) return;
     if (!a || !b) return;
     // An instanced draw needs nothing more (0.92.0): the vertex shader of
     // every pass writes its instance into the key.
     auto pend = std::make_shared<Dxr11DrawPend>();
     pend->indexed = indexed;
     pend->args[0] = a; pend->args[1] = b; pend->args[2] = c; pend->args[3] = (UINT)d; pend->args[4] = e;
+    DrawSplitCommon(pend);
+}
+
+// A DispatchMesh with a RayQuery pixel shader behind its mesh shader (0.108.0):
+// the pixel split, its passes DispatchMesh calls.
+void Dxr11CommandList::DrawSplitMesh(UINT x, UINT y, UINT z) {
+    if (!x || !y || !z) return;
+    auto pend = std::make_shared<Dxr11DrawPend>();
+    pend->mesh = true;
+    pend->args[0] = x; pend->args[1] = y; pend->args[2] = z;
     DrawSplitCommon(pend);
 }
 
@@ -791,14 +808,15 @@ void Dxr11CommandList::DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     bool rootArgs = false, mesh = false;
     if (!Dxr11DrawPso::DrawSignature(sig, &stride, &rootArgs, &mesh))
         return RefuseDraw("an ExecuteIndirect whose signature is not a draw signature this shim saw created");
-    // An indirect DispatchMesh (0.107.0).
-    if (m_drawPso->mesh != mesh)
+    // An indirect DispatchMesh (0.107.0), of a RayQuery mesh shader or of a
+    // RayQuery pixel shader behind a mesh shader (0.108.0).
+    if ((m_drawPso->mesh || m_drawPso->meshDraw) != mesh)
         return RefuseDraw(mesh ? "a DispatchMesh signature on a pipeline without a mesh shader (the runtime's error)"
                                : "a draw signature on a mesh pipeline (the runtime's error)");
     if (mesh && rootArgs)
         return RefuseDraw("an indirect DispatchMesh whose signature sets root arguments, which A and the query "
                           "would need per command (the next part of plan step 6)");
-    if (mesh) return MeshSplitIndirect(sig, maxCount, args, argOffset, countBuf, countOffset, stride);
+    if (mesh && m_drawPso->mesh) return MeshSplitIndirect(sig, maxCount, args, argOffset, countBuf, countOffset, stride);
     if (rootArgs)
         return RefuseDraw("an ExecuteIndirect whose signature sets root arguments, which the query part would "
                           "need per command (the next part of plan step 6)");
@@ -814,6 +832,7 @@ void Dxr11CommandList::DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     pend->stride = stride;
     pend->maxCount = maxCount;
     pend->commands = maxCount;
+    pend->mesh = mesh;
     DrawSplitCommon(pend);
 }
 
@@ -2272,6 +2291,7 @@ void STDMETHODCALLTYPE Dxr11CommandList::RSSetShadingRateImage(ID3D12Resource* i
 }
 void STDMETHODCALLTYPE Dxr11CommandList::DispatchMesh(UINT x, UINT y, UINT z) { WorkBarrier();
     if (m_drawPso && m_drawPso->mesh) return DispatchMeshSplit(x, y, z);   // 0.104.0
+    if (m_drawPso && m_drawPso->meshDraw) return DrawSplitMesh(x, y, z);   // 0.108.0
     if (m_real6) m_real6->DispatchMesh(x, y, z);
 }
 

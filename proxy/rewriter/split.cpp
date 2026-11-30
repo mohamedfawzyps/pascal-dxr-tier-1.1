@@ -1642,6 +1642,126 @@ bool GsKey(const std::string& text0, int rowIn, int rowOut, std::string* out, st
     return true;
 }
 
+// split.py's mesh_rows (0.108.0): a mesh shader's vertex output rows and
+// primitive output rows, which a pixel shader behind it sees one after the
+// other.
+int MeshRows(const std::string& text) {
+    auto md = Md(text);
+    const int ep = EntryId(text);
+    if (ep < 0) return 0;
+    const auto entry = llm::SplitArgs(md[ep]);
+    if (entry[2] == "null") return 0;
+    const auto sig = llm::SplitArgs(md[std::stoi(entry[2].substr(1))]);
+    const int v = sig[1] != "null" ? SigRows(md, llm::SplitArgs(md[std::stoi(sig[1].substr(1))])) : 0;
+    const int p = sig.size() > 2 && sig[2] != "null" ? SigRows(md, llm::SplitArgs(md[std::stoi(sig[2].substr(1))])) : 0;
+    return v + p;
+}
+
+// split.py's ms_key (0.108.0): the mesh shader before a split pixel shader,
+// writing a per-primitive DXR_TIER11_KEY (its group x, y | z << 16, the
+// primitive's index) beside every EmitIndices; `row` the key's row at the
+// pixel shader.
+bool MsKey(const std::string& text0, int row, std::string* out, std::string* why) {
+    if (!HasShaderModel(text0, "ms")) { *why = "a mesh shader expected"; return false; }
+    auto md = Md(text0);
+    const int ep = EntryId(text0);
+    const auto entry = llm::SplitArgs(md[ep]);
+    if (entry[2] == "null") { *why = "a mesh shader with no signature"; return false; }
+    auto sig = llm::SplitArgs(md[std::stoi(entry[2].substr(1))]);
+    while (sig.size() < 3) sig.push_back("null");
+    const int verts = sig[1] != "null" ? SigRows(md, llm::SplitArgs(md[std::stoi(sig[1].substr(1))])) : 0;
+    std::vector<std::string> prims;
+    if (sig[2] != "null") prims = llm::SplitArgs(md[std::stoi(sig[2].substr(1))]);
+    const int prow = row - verts;
+    if (prow < SigRows(md, prims) || row > 31) {
+        *why = "a mesh shader whose outputs leave no row for the key";
+        return false;
+    }
+    static const std::regex kEmit(R"RX(@dx\.op\.emitIndices\(i32 169, ([^,]+),)RX");
+    {
+        bool any = false;
+        for (const auto& l : llm::SplitLines(text0))
+            if (std::regex_search(l, kEmit)) any = true;
+        if (!any) {
+            *why = "a mesh shader that emits no indices (it draws nothing, and the key would be written nowhere)";
+            return false;
+        }
+    }
+    const int nxt = md.rbegin()->first + 1;
+    auto n = [](int v) { return "!" + std::to_string(v); };
+    const int kid = (int)prims.size();
+    std::vector<std::string> prims2 = prims;
+    prims2.push_back(n(nxt + 2));
+    std::vector<std::string> sig2(sig.begin(), sig.begin() + 2);
+    sig2.push_back(n(nxt + 3));
+    sig2.insert(sig2.end(), sig.begin() + 3, sig.end());
+    std::vector<std::string> add = {
+        n(nxt) + " = !{i32 0}", n(nxt + 1) + " = !{i32 3, i32 7}",
+        n(nxt + 2) + " = !{i32 " + std::to_string(kid) + ", !\"" + kKeySemantic + "\", i8 5, i8 0, " + n(nxt) +
+            ", i8 1, i32 1, i8 3, i32 " + std::to_string(prow) + ", i8 0, " + n(nxt + 1) + "}",
+        n(nxt + 3) + " = !{" + JoinArgs(prims2) + "}",
+        n(nxt + 4) + " = !{" + JoinArgs(sig2) + "}" };
+    std::vector<std::string> entry2(entry.begin(), entry.begin() + 2);
+    entry2.push_back(n(nxt + 4));
+    entry2.insert(entry2.end(), entry.begin() + 3, entry.end());
+    std::vector<std::string> lines;
+    for (const auto& l : llm::SplitLines(SetNode(text0, ep, JoinArgs(entry2))))
+        if (!StartsWith(l, "!dx.viewIdState = ")) lines.push_back(l);
+    size_t fi = 0;
+    while (fi < lines.size() && !StartsWith(lines[fi], "define void @")) ++fi;
+    if (fi == lines.size()) { *why = "a mesh shader with no function"; return false; }
+    size_t at = fi + 1;
+    if (at < lines.size() && !lines[at].empty() && lines[at].back() == ':') ++at;
+    const std::vector<std::string> init = {
+        "  %sp.mx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)",
+        "  %sp.my = call i32 @dx.op.groupId.i32(i32 94, i32 1)  ; GroupId(component)",
+        "  %sp.mz = call i32 @dx.op.groupId.i32(i32 94, i32 2)  ; GroupId(component)",
+        "  %sp.mh = shl i32 %sp.mz, 16",
+        "  %sp.myz = or i32 %sp.my, %sp.mh" };
+    lines.insert(lines.begin() + at, init.begin(), init.end());
+    std::vector<std::string> o2;
+    for (const auto& l : lines) {
+        o2.push_back(l);
+        std::smatch m;
+        if (StartsWith(l, "  ") && std::regex_search(l, m, kEmit)) {
+            std::string p = m[1].str();
+            while (!p.empty() && p.front() == ' ') p.erase(0, 1);
+            while (!p.empty() && p.back() == ' ') p.pop_back();
+            const std::string pv = p.substr(p.find(' ') + 1);
+            const std::string vals[3] = { "%sp.mx", "%sp.myz", pv };
+            for (int c = 0; c < 3; ++c)
+                o2.push_back("  call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 " + std::to_string(kid) +
+                             ", i32 0, i8 " + std::to_string(c) + ", i32 " + vals[c] + ", " + p +
+                             ")  ; StorePrimitiveOutput(outputSigId,rowIndex,colIndex,value,primitiveIndex)");
+        }
+    }
+    lines = o2;
+    std::vector<std::string> adds;
+    const std::pair<const char*, const char*> decls[] = {
+        { "@dx.op.groupId.i32(", "declare i32 @dx.op.groupId.i32(i32, i32) #RQNONE" },
+        { "@dx.op.storePrimitiveOutput.i32(",
+          "declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32) #RQNW" } };
+    for (const auto& kd : decls) {
+        bool declared = false;
+        for (const auto& l : lines)
+            if (StartsWith(l, "declare ") && l.find(kd.first) != std::string::npos) declared = true;
+        if (!declared) {
+            const std::string d = kd.second;
+            adds.push_back("");
+            adds.push_back("; Function Attrs: " + AttrText(d.substr(d.rfind(' ') + 1)));
+            adds.push_back(d);
+        }
+    }
+    size_t last = 0;
+    for (size_t k = 0; k < lines.size(); ++k)
+        if (StartsWith(lines[k], "declare ") || lines[k] == "}") last = k;
+    lines.insert(lines.begin() + last + 1, adds.begin(), adds.end());
+    std::string err;
+    *out = ResolveAttrs(RStripNl(Join(lines)) + "\n" + Join(add) + "\n", &err);
+    if (!err.empty()) { *why = err; return false; }
+    return true;
+}
+
 // split.py's hs_inst (0.99.0): the hull shader before a split pixel shader,
 // the draw's instance through it, from input control point 0 at `rowIn` to
 // every output control point at `rowOut`.

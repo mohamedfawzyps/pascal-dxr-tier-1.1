@@ -433,6 +433,12 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   A, the query, B without). Refused by name: a signature setting root
   arguments. Next: a RayQuery pixel shader behind a mesh shader, an
   amplification shader.
+- d. RayQuery pixel shader behind a mesh shader DONE 0.108.0: the mesh shader
+  rewritten to write a per-primitive key (group, primitive index) beside each
+  EmitIndices, read as behind a geometry shader; the passes DispatchMesh
+  calls, direct or indirect. Refused by name: a mesh shader emitting no
+  indices, a RayQuery mesh shader with a RayQuery pixel shader. Next: those
+  two together, then an amplification shader.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

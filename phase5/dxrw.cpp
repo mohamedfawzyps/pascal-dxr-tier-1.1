@@ -195,6 +195,22 @@ int main(int argc, char** argv) {
         std::printf("scratchreg %s -> %s, the scratch buffer at u%d\n", argv[2], argv[3], std::atoi(argv[4]));
         return 0;
     }
+    if (argc >= 5 && std::string(argv[1]) == "mskey") {
+        // The mesh shader before a split pixel shader, writing the key
+        // (0.108.0): <in.ll> <out.ll> <row>.
+        std::string raw;
+        if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
+        const std::string text = llm::Normalize(raw);
+        std::string out, why;
+        if (!rq::MsKey(text, std::atoi(argv[4]), &out, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        if (!WriteAll(argv[3], out)) { std::printf("cannot write %s\n", argv[3]); return 1; }
+        std::printf("key %s -> %s, the key out at row %d (outputs %d rows)\n", argv[2], argv[3], std::atoi(argv[4]),
+                    rq::MeshRows(text));
+        return 0;
+    }
     if (argc >= 6 && std::string(argv[1]) == "gskey") {
         // The geometry shader before a split pixel shader, writing the key
         // (0.98.0): <in.ll> <out.ll> <rowIn> <rowOut>.

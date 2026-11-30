@@ -857,7 +857,7 @@ foreach ($a in @(@(), @('--sm66'), @('--table'), @('--bindless'), @('--bindlessr
                  @('--sm66', '--dynmiss'), @('--sm66', '--indirectgpu'), @('--sm66', '--gpusbt'))) {
     $gi = & .\gitest.exe --rgquery @a 2>&1
     if ($gi -match 'ALL MATCH') { Write-Host "  gitest --rgquery $($a -join ' '): all layouts match" }
-    else { Write-Host "  gitest --rgquery $($a -join ' '): NOT ALL MATCH"; $failed++ }
+    else { Write-Host "  gitest --rgquery $($a -join ' '): NOT ALL MATCH"; $failed++; $gi | Where-Object { "$_" -notmatch '^\w+\s+MATCH|^$' } | Select-Object -Last 12 | ForEach-Object { Write-Host "    $_" } }
 }
 foreach ($p in @('1', '2')) {
     $env:DXR_TIER11_RGQ_POISON = $p
@@ -877,7 +877,7 @@ foreach ($a in @(@(), @('--sm66'), @('--table'), @('--bindless', '--warpglobal')
                  @('--twoscenes'), @('--rgquery'), @('--rgquery', '--sm66'), @('--sm66', '--indirectgpu'))) {
     $gi = & .\gitest.exe --chquery @a 2>&1
     if ($gi -match 'ALL MATCH') { Write-Host "  gitest --chquery $($a -join ' '): all layouts match" }
-    else { Write-Host "  gitest --chquery $($a -join ' '): NOT ALL MATCH"; $failed++ }
+    else { Write-Host "  gitest --chquery $($a -join ' '): NOT ALL MATCH"; $failed++; $gi | Where-Object { "$_" -notmatch '^\w+\s+MATCH|^$' } | Select-Object -Last 12 | ForEach-Object { Write-Host "    $_" } }
 }
 $env:DXR_TIER11_RGQ_POISON = '2'
 $gi = & .\gitest.exe --chquery mult 2>&1
@@ -1478,10 +1478,30 @@ else {
             $env:DXR_TIER11_SPLITPOISON = $p
             # 0.101.0: a run that writes no image must not compare as the last
             # one (a poison removing the device "matched" that way).
-            Remove-Item $b, "$b.so", "$b.q", "$b.u" -ErrorAction SilentlyContinue
-            & .\pstest.exe hw $b @args6 | Out-Null
-            Remove-Item env:DXR_TIER11_SPLITPOISON
+            # 0.108.0: one that crashed left no image and read as a poison not
+            # seen (vsq_base --inst 2, =9, once in a run; 6 of 6 diverge
+            # alone): run again, up to 3 times. =22 and =23 write none by design.
+            for ($t = 0; $t -lt 3; $t++) {
+                Remove-Item $b, "$b.so", "$b.q", "$b.u" -ErrorAction SilentlyContinue
+                & .\pstest.exe hw $b @args6 | Out-Null
+                if ((Test-Path $b) -or $p -eq '22' -or $p -eq '23') { break }
+            }
             $diff = & .\pstest.exe diff $a $b 2>&1
+            # 0.108.0: a poison that makes keys collide is seen only where a
+            # lookup finds the other node, which depends on the order pass 1
+            # wrote them in (vsq_base --inst 2 --stream, =9: 1 run in 10 drew
+            # every visible vertex from its own node). One that matched is run
+            # again, up to twice; one run diverging shows it.
+            $tries = 1
+            while ($tries -lt 3 -and -not ($c.m -and $c.m.ContainsKey($p)) -and (Test-Path $b) -and
+                   $diff -match 'RESULT: MATCH') {
+                Remove-Item $b, "$b.so", "$b.q", "$b.u" -ErrorAction SilentlyContinue
+                & .\pstest.exe hw $b @args6 | Out-Null
+                $diff = & .\pstest.exe diff $a $b 2>&1
+                $tries++
+            }
+            Remove-Item env:DXR_TIER11_SPLITPOISON
+            if ($tries -gt 1 -and $diff -match 'RESULT: DIVERGE') { Write-Host "  (=$p seen on run $tries of $tries)" }
             # 0.102.0: =22's pipeline is refused, so no image: it diverges.
             # 0.103.0: =23's segment Close fails, so no image either.
             if (-not (Test-Path $b) -and ($p -eq '22' -or $p -eq '23')) { $diff = 'RESULT: DIVERGE (no image)' }
@@ -1535,12 +1555,25 @@ else {
         @{ f = 'ms_loop';      x = @('--count'); p = @('11'); d = 'the query in a loop, a count buffer' },
         @{ f = 'ms_loopprim';  x = @('--indirect'); p = @('31', '30'); d = 'indices before the loop, indirect' },
         @{ f = 'ms_gs';        x = @('--indirect', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around an indirect one' },
-        @{ f = 'ms_base';      x = @('--count', '--query', 'occ'); p = @('25'); d = 'an occlusion query around one with a count buffer' })
+        @{ f = 'ms_base';      x = @('--count', '--query', 'occ'); p = @('25'); d = 'an occlusion query around one with a count buffer' },
+        # 0.108.0: a RayQuery pixel shader behind a mesh shader with no query
+        # (--ps), the pixel split's passes DispatchMesh calls, the key written
+        # per primitive by the mesh shader the shim rewrites; =32 writes the
+        # key's group part as 0 (groups collide), =33 its primitive index as 0,
+        # =7 runs no pass 1, =27 lets every pass write the mesh shader's UAV.
+        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl'); p = @('7', '32', '33'); d = 'a RayQuery pixel shader behind a mesh shader' },
+        @{ f = 'ms_plain_sm66'; x = @('--ps', 'phase6\cases\ms\ps_ms_sm66.hlsl'); p = @('32', '33'); d = 'the same at Shader Model 6.6' },
+        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms_loop.hlsl'); p = @('6', '32', '33'); d = 'its query in a loop' },
+        @{ f = 'ms_count';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl', '--uavout'); p = @('27', '32'); d = 'the mesh shader counting its groups in a UAV' },
+        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl', '--indirect'); p = @('32', '33'); d = 'an indirect DispatchMesh' },
+        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl', '--count'); p = @('11', '32'); d = 'with a count buffer' },
+        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around it' },
+        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_ms.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around it' })
     $k = 0
     foreach ($c in $msCases) {
         $k++
         $a = "ms_${k}_a.bin"; $b = "ms_${k}_b.bin"; $mlog = "ms_${k}.log"
-        Remove-Item $a, "$a.q", $b, "$b.q", $mlog -ErrorAction SilentlyContinue
+        Remove-Item $a, "$a.q", "$a.u", $b, "$b.q", "$b.u", $mlog -ErrorAction SilentlyContinue
         $args6 = @('--ms', "phase6\cases\ms\$($c.f).hlsl") + $c.x
         & .\pstest.exe warp $a @args6 | Out-Null
         $env:DXR_TIER11_ASTIER10 = '1'
@@ -1548,7 +1581,7 @@ else {
         & .\pstest.exe warp $b @args6 | Out-Null
         Remove-Item env:DXR_TIER11_LOG
         $diff = & .\pstest.exe diff $a $b 2>&1
-        $split = (Test-Path $mlog) -and (Select-String -Path $mlog -Pattern 'RayQuery mesh shader SPLIT' -Quiet)
+        $split = (Test-Path $mlog) -and (Select-String -Path $mlog -Pattern 'RayQuery (mesh|pixel) shader SPLIT' -Quiet)
         $line = ($diff | Select-String 'pixels drawn').Line
         if ($diff -match 'query ') { $line += '; ' + ($diff | Select-String 'query ').Line }
         $name = (@($c.f) + $c.x) -join ' '
@@ -1562,7 +1595,7 @@ else {
             # in 12 on 0.106.0 too): that run left no image, so it is run
             # again, up to 3 times.
             for ($t = 0; $t -lt 3; $t++) {
-                Remove-Item $b, "$b.q" -ErrorAction SilentlyContinue
+                Remove-Item $b, "$b.q", "$b.u" -ErrorAction SilentlyContinue
                 & .\pstest.exe warp $b @args6 | Out-Null
                 if (Test-Path $b) { break }
             }
@@ -1572,7 +1605,7 @@ else {
             else { Write-Host "  POISON NOT SEEN: $name, DXR_TIER11_SPLITPOISON=$p"; $failed++ }
         }
         Remove-Item env:DXR_TIER11_ASTIER10
-        Remove-Item $a, "$a.q", $b, "$b.q", $mlog -ErrorAction SilentlyContinue
+        Remove-Item $a, "$a.q", "$a.u", $b, "$b.q", "$b.u", $mlog -ErrorAction SilentlyContinue
     }
     $env:DXR_TIER11 = ''
 }
