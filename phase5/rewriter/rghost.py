@@ -244,6 +244,19 @@ def fix_flags(text, said):
         if fm:
             lines[n] = fm.group(1) + m.group(2) + fm.group(2)
             return '\n'.join(lines)
+    # Declared 0, so the entry's properties have no flags at all (0.113.0: an
+    # amplification shader made into the shim's capture): put them first.
+    if m.group(1) == '0':
+        ep = re.search(r'^!dx\.entryPoints = !\{!(\d+)\}', text, re.M)
+        if ep:
+            for n, l in enumerate(lines):
+                em = re.match(r'^!%s = !\{.*, (!\d+)\}$' % ep.group(1), l)
+                if em:
+                    for k, l2 in enumerate(lines):
+                        pm = re.match(r'^(!%s = !\{)(.*)$' % em.group(1)[1:], l2)
+                        if pm:
+                            lines[k] = pm.group(1) + 'i32 0, i64 ' + m.group(2) + ', ' + pm.group(2)
+                            return '\n'.join(lines)
     return None
 
 

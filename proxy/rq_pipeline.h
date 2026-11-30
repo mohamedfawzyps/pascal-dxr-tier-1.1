@@ -427,6 +427,15 @@ public:
     // mesh shader, no pixel shader (RecordMeshCounts).
     ID3D12PipelineState* meshCount = nullptr;
     ID3D12RootSignature* meshCountRs = nullptr;
+    // A RayQuery mesh shader behind an amplification shader (0.113.0,
+    // proxy/rewriter/asfed.inc): the application's amplification shader as
+    // the capture, a compute shader on `rs` writing each group's DispatchMesh
+    // (its mesh grid and payload, payBytes) to a capture buffer; pass2 runs
+    // the shim's amplification shader, dispatching each captured grid again
+    // with the key part B reads after the payload.
+    bool asFed = false;
+    ID3D12PipelineState* asCapture = nullptr;
+    UINT payBytes = 0;
     // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): this
     // object is the pixel stage, its vertex shader the vertex stage's part B
     // (or F), and `vsStage` the vertex stage (passes 0 and 1, Q, B's rounds;

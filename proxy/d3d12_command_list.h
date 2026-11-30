@@ -217,6 +217,10 @@ struct Dxr11PendingDispatch {
     bool                                         meshIndirect = false;
     bool                                         meshCounted = false;
     UINT                                         meshCmd = 0;
+    // A RayQuery mesh shader behind an amplification shader (0.113.0): the
+    // capture of its amplification shader in `readback`, read at submit into
+    // the tables A and the query run over (asfed.inc).
+    bool                                         meshAsFed = false;
     // An indirect DispatchRays of a GeometryIndex() pipeline: the scene it
     // traces, resolved when recorded, for the shim's table at submit.
     bool                                         giScenesSet = false;
@@ -506,7 +510,9 @@ private:
     const char* PrepareDraw(const std::shared_ptr<Dxr11DrawPend>& d, class Dxr11DrawPso* stage,
                             Dxr11PendingDispatch* pd);
     void QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback = nullptr, UINT cmd = 0,
-                       bool counted = false, ID3D12Resource* counts = nullptr);
+                       bool counted = false, ID3D12Resource* counts = nullptr, bool asFed = false);
+    // Behind an amplification shader (0.113.0): its capture now, the rest at submit.
+    void QueueMeshAsFed(UINT x, UINT y, UINT z);
     void MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset,
                            ID3D12Resource* countBuf, UINT64 countOffset, UINT stride);   // 0.107.0
     // A draw with a RayQuery pixel shader's pipeline bound (0.91.0).

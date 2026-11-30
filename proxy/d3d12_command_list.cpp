@@ -414,6 +414,24 @@ void SplitHeader(ID3D12GraphicsCommandList4* cl, ID3D12Resource* scratch, UINT n
     SplitHeaderAt(cl, scratch, 0, n, v);
 }
 
+// `v` at byte `at` of the scratch buffer (0.113.0: the tables of a mesh
+// shader behind an amplification shader), copied into the list as recorded.
+void SplitWords(ID3D12GraphicsCommandList4* cl, ID3D12Resource* scratch, UINT64 at, const std::vector<UINT>& v) {
+    SplitTransition(cl, scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> p;
+    const size_t kChunk = 4096;
+    for (size_t i = 0; i < v.size(); i += kChunk) {
+        const size_t n = (std::min)(kChunk, v.size() - i);
+        p.resize(n);
+        for (size_t k = 0; k < n; ++k) {
+            p[k].Dest = scratch->GetGPUVirtualAddress() + at + 4ull * (i + k);
+            p[k].Value = v[i + k];
+        }
+        cl->WriteBufferImmediate((UINT)n, p.data(), nullptr);
+    }
+    SplitTransition(cl, scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+
 }  // namespace
 
 // The scratch buffer for a split dispatch of x*y*z groups, used by `owner`,
@@ -421,8 +439,8 @@ void SplitHeader(ID3D12GraphicsCommandList4* cl, ID3D12Resource* scratch, UINT n
 // cannot run.
 static ID3D12Resource* SplitScratch(ID3D12Device* dev, Dxr11RayQueryPso::SplitParts& sp,
                                     const Dxr11Bindings& app, UINT x, UINT y, UINT z, const void* owner,
-                                    Dxr11Bindings* ext) {
-    const UINT64 bytes = 32 + (UINT64)x * y * z * ((UINT64)sp.NT * sp.K + sp.G) * 4;   // a 32-byte header
+                                    Dxr11Bindings* ext, UINT64 extra = 0) {
+    const UINT64 bytes = 32 + (UINT64)x * y * z * ((UINT64)sp.NT * sp.K + sp.G) * 4 + extra;   // a 32-byte header
     ID3D12Resource* scratch = nullptr;
     const char* refuse = nullptr;
     if (bytes > 0xFFFFFFF0ull)
@@ -544,6 +562,7 @@ void Dxr11CommandList::DispatchMeshSplit(UINT x, UINT y, UINT z) {
     Dxr11DrawPso* dp = m_drawPso;
     ID3D12Device5* dev = RealDevice();
     if (!x || !y || !z || !m_real6) return;
+    if (dp->asFed) return QueueMeshAsFed(x, y, z);
     if (dp->loops) return QueueMeshLoop(x, y, z);
     const UINT64 bytes = 32 + (UINT64)x * y * z * ((UINT64)dp->NT * dp->K + dp->G) * 4;
     ID3D12Resource* scratch = (dev && bytes <= 0xFFFFFFF0ull) ? dp->Scratch(dev, bytes, this) : nullptr;
@@ -601,8 +620,78 @@ void Dxr11CommandList::DispatchMeshSplit(UINT x, UINT y, UINT z) {
 // the same at submit, its groups read back first (`readback`, command `cmd`;
 // `counted`: skipped past what a count buffer let run), and without a loop A,
 // the query, then the mesh pipeline with B.
+// A RayQuery mesh shader behind an amplification shader (0.113.0,
+// proxy/rewriter/asfed.inc). Which mesh groups the amplification shader
+// launches, and with what payload, only it knows: so it runs now, ONCE, with
+// all its effects, as the compute shader it is, each group's DispatchMesh
+// written to a capture buffer (its mesh grid and payload), read back. At
+// submit the shim numbers every mesh group and writes the tables A and the
+// query part read; then the application's DispatchMesh with the shim's
+// amplification shader replaying the capture, and part B.
+void Dxr11CommandList::QueueMeshAsFed(UINT x, UINT y, UINT z) {
+    Dxr11DrawPso* dp = m_drawPso;
+    ID3D12Device5* dev = RealDevice();
+    auto refuse = [](const char* why) {
+        dstats::Add(dstats::kRefusedSplit);
+        static LONG once = 0;
+        if (InterlockedCompareExchange(&once, 1, 0) == 0)
+            ProxyLog("[dxr-tier-11-proxy-log] split RayQuery mesh dispatch behind an amplification shader REFUSED: "
+                     "%s. Nothing is drawn for it.\n", why);
+    };
+    const UINT64 groupsA = (UINT64)x * y * z;
+    const UINT64 bytes = 16 + groupsA * (16 + (UINT64)dp->payBytes);
+    if (!dev || !m_allocator) return refuse("no device or allocator (was Reset called?)");
+    if (bytes > 0xFFFFFFF0ull) return refuse("its capture would pass 4 GB");
+    ID3D12Resource* cap = dp->Scratch(dev, bytes, this);
+    Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+    {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = bytes; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                nullptr, IID_PPV_ARGS(&readback))))
+            readback.Reset();
+    }
+    if (!cap || !readback) return refuse("its capture buffer could not be created");
+    // The graphics bindings as compute ones, on the extended signature.
+    Dxr11Bindings ext;
+    ext.rootSig = dp->rs;
+    ext.heaps = m_bindings.heaps;
+    for (UINT i = 0; i < Dxr11Bindings::kMaxRootParams && i < Dxr11GfxState::kMaxRootParams; ++i)
+        ext.roots[i] = m_gfx.roots[i];
+    Dxr11RootParam u;
+    u.kind = Dxr11RootParam::UAV;
+    u.address = cap->GetGPUVirtualAddress();
+    ext.roots[dp->param] = u;
+    SuspendQueries(m_real);
+    const Dxr11Bindings app = m_bindings;
+    m_bindings = ext;
+    const UINT hdr[4] = { x, y, z, 0 };
+    SplitHeader(m_real, cap, 4, hdr);
+    ext.Replay(m_real);
+    m_real->SetPipelineState(dp->asCapture);
+    m_real->Dispatch(x, y, z);
+    SplitUavBarrier(m_real);
+    SplitTransition(m_real, cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    m_real->CopyBufferRegion(readback.Get(), 0, cap, 0, bytes);
+    SplitTransition(m_real, cap, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    gpuhold::Use(cap, this);
+    m_bindings = app;
+    RestoreComputeAfterCapture();
+    ResumeQueries(m_real);
+    m_gfx.Replay(m_real);
+    QueueMeshLoop(x, y, z, readback.Get(), 0, false, nullptr, true);
+    static LONG once = 0;
+    if (InterlockedCompareExchange(&once, 1, 0) == 0)
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh shader behind an amplification shader: its %ux%ux%u "
+                 "groups captured, the mesh groups split at submit\n", x, y, z);
+}
+
 void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback, UINT cmd, bool counted,
-                                     ID3D12Resource* counts) {
+                                     ID3D12Resource* counts, bool asFed) {
     // A RayQuery mesh shader beside a RayQuery pixel shader (0.109.0): the
     // pipeline bound is the pixel stage, the mesh stage under it. The mesh
     // stage's last list then draws the pixel stage's pass 0 instead of B (or
@@ -652,7 +741,8 @@ void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* rea
     pd.rqGroups[0] = x; pd.rqGroups[1] = y; pd.rqGroups[2] = z;
     pd.readback = readback;
     pd.counts = counts;   // the capture's UAV, alive until the segment has run
-    pd.meshIndirect = readback != nullptr;
+    pd.meshIndirect = readback != nullptr && !asFed;
+    pd.meshAsFed = asFed;
     pd.meshCmd = cmd;
     pd.meshCounted = counted;
     pd.meshF = fin;
@@ -868,6 +958,9 @@ void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     Dxr11DrawPso* dp = (m_drawPso->vsStage && m_drawPso->vsStage->mesh) ? m_drawPso->vsStage : m_drawPso;
     ID3D12Device5* dev = RealDevice();
     if (!maxCount || !args) return;
+    if (dp->asFed)
+        return RefuseDraw("an indirect DispatchMesh of a RayQuery mesh shader behind an amplification shader (the "
+                          "next part of plan step 6)");
     if (!dev || !m_allocator || !m_real6 || !dp->meshSplit)
         return RefuseDraw("an indirect DispatchMesh with no device or allocator (was Reset called?)");
     if (maxCount > (1u << 20)) return RefuseDraw("an indirect DispatchMesh of more than 1048576 commands");
@@ -2695,6 +2788,70 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             std::string rqConflict;
             UINT groups[3] = { 0, 0, 0 };
             UINT drawCount = 0;   // a pixel shader's draw (0.91.0): pass 0's count
+            // A mesh shader behind an amplification shader (0.113.0): its mesh
+            // groups (asN; A over asNx x asNy, rounded up) and the tables T
+            // and P, written after the split's region.
+            std::vector<UINT> asTable;
+            UINT asN = 0, asNx = 0, asNy = 0;
+            if (pend.rq && pend.meshAsFed && pend.meshF) {
+                const UINT ax = pend.meshF->args[0], ay = pend.meshF->args[1], az = pend.meshF->args[2];
+                const UINT64 nA = (UINT64)ax * ay * az;
+                const UINT64 RB = 16 + (UINT64)pend.meshF->dp->payBytes;
+                const UINT64 bytes = 16 + nA * RB;
+                void* mp = nullptr;
+                D3D12_RANGE rr{ 0, (SIZE_T)bytes };
+                if (!pend.readback || FAILED(pend.readback->Map(0, &rr, &mp)) || !mp) continue;
+                const UINT* cw = static_cast<const UINT*>(mp);
+                std::vector<UINT> T, P((size_t)(4 + nA * RB / 4));
+                P[0] = ax; P[1] = ay; P[2] = az; P[3] = (UINT)nA;
+                UINT64 n = 0;
+                const UINT64 kMax = (1ull << 30) / (pend.meshF->dp->NT ? pend.meshF->dp->NT : 1);
+                bool over = false;
+                for (UINT64 a = 0; a < nA && !over; ++a) {
+                    const UINT* rec = cw + (16 + a * RB) / 4;
+                    UINT* dst = P.data() + 4 + a * RB / 4;
+                    std::memcpy(dst, rec, (size_t)RB);
+                    // DXR_TIER11_SPLITPOISON, for the suite (0.113.0): =35
+                    // every group's first mesh group 0, so B finds another
+                    // group's records; =37 the captured payload zeroed.
+                    dst[3] = SplitPoison() == 35 ? 0u : (UINT)n;
+                    if (SplitPoison() == 37) std::memset(dst + 4, 0, (size_t)(RB - 16));
+                    const UINT64 cnt = (UINT64)rec[0] * rec[1] * rec[2];
+                    if (n + cnt > kMax) { over = true; break; }
+                    // =36: every mesh group's id 0, 0, 0 in A and the query.
+                    const bool p36 = SplitPoison() == 36;
+                    for (UINT gz = 0; gz < rec[2]; ++gz)
+                        for (UINT gy = 0; gy < rec[1]; ++gy)
+                            for (UINT gx = 0; gx < rec[0]; ++gx) {
+                                T.push_back((UINT)a);
+                                T.push_back(p36 ? 0u : gx);
+                                T.push_back(p36 ? 0u : gy);
+                                T.push_back(p36 ? 0u : gz);
+                            }
+                    n += cnt;
+                }
+                D3D12_RANGE nw{ 0, 0 };
+                pend.readback->Unmap(0, &nw);
+                if (over) {
+                    dstats::Add(dstats::kRefusedSplit);
+                    static LONG onceOver = 0;
+                    if (InterlockedCompareExchange(&onceOver, 1, 0) == 0)
+                        ProxyLog("[dxr-tier-11-proxy-log] split RayQuery mesh dispatch behind an amplification "
+                                 "shader REFUSED at submit: more mesh groups than one DispatchRays reaches. Nothing "
+                                 "is drawn for it.\n");
+                    continue;
+                }
+                // No mesh group: the amplification shader ran (its capture), and
+                // nothing is drawn, as on hardware.
+                if (!n) continue;
+                asN = (UINT)n;
+                asNx = asN < 65535u ? asN : 65535u;
+                asNy = (asN + asNx - 1) / asNx;
+                asTable = T;
+                asTable.insert(asTable.end(), P.begin(), P.end());
+                pend.rqDirect = true;
+                pend.rqGroups[0] = asN; pend.rqGroups[1] = 1; pend.rqGroups[2] = 1;
+            }
             if (pend.rq) {
                 // An indirect compute dispatch of a lowered pipeline. Zeros are
                 // a legitimately empty dispatch: no group ran, nothing to do.
@@ -2956,7 +3113,7 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                 pend.meshF ? pend.meshF->dp->meshSplit : pend.rq && pend.rqSplit ? pend.rq->Split() : nullptr;
             Dxr11Bindings ext;
             ID3D12Resource* scratch = sp ? SplitScratch(dev, *sp, pend.bindings, groups[0], groups[1],
-                                                        groups[2], slot->list.Get(), &ext)
+                                                        groups[2], slot->list.Get(), &ext, 4ull * asTable.size())
                                          : nullptr;
             // A draw (0.91.0): pass 1 before the query, whose bindings are the
             // graphics ones with the node pool appended.
@@ -2974,7 +3131,15 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                 dext.roots[pend.rqDraw->dp->param] = u;
             }
             const Dxr11Bindings& pq = sp ? ext : pend.rqDraw ? dext : pend.bindings;
-            if (sp && scratch) SplitBefore(slot->list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], 0);
+            if (sp && scratch && asN) {
+                // Behind an amplification shader (0.113.0): the tables and N,
+                // A over asNx x asNy (its groups past N leave), then the query
+                // part over the N mesh groups.
+                SplitWords(slot->list.Get(), scratch, 32 + 4ull * asN * (sp->NT * sp->K + sp->G), asTable);
+                SplitHeaderAt(slot->list.Get(), scratch, 5, 1, &asN);
+                SplitBefore(slot->list.Get(), *sp, scratch, ext, asNx, asNy, 1, 0);
+                SplitHeader(slot->list.Get(), scratch, 3, groups);
+            } else if (sp && scratch) SplitBefore(slot->list.Get(), *sp, scratch, ext, groups[0], groups[1], groups[2], 0);
             else pq.Replay(slot->list.Get());
             if (pend.rq && !pend.rqDirect) dstats::Add(dstats::kIndirect);
             // The query part, or the dispatch itself, on list `ql`.

@@ -779,6 +779,13 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
     r = SplitAtQueryImpl(sunk, false, vsRows, gsMode, tess);
     if (!r.ok) return r;
     static const std::regex kOp(R"RX(@dx\.op\.[\w.]+\(i32 (\d+))RX");
+    std::string ptype;
+    const bool fed = AsFedMeshPayload(cs, &ptype);
+    if (r.loops && fed) {
+        SplitResult f;
+        f.error = "a mesh shader behind an amplification shader with its query in a loop (the next part of plan step 6)";
+        return f;
+    }
     if (r.loops) {
         // The query in a loop (0.106.0): A, Q and B compute shaders run in
         // rounds, logging every mesh op; part F, the mesh shader, writes them
@@ -810,7 +817,7 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
     for (const std::string* part : { &r.a, &r.q })
         for (std::sregex_iterator it(part->begin(), part->end(), kOp), e; it != e; ++it) {
             const int op = std::stoi((*it)[1].str());
-            if (op >= 168 && op <= 172) {
+            if (op >= 168 && op <= 172 && !(fed && op == 170)) {
                 SplitResult f;
                 f.error = "a mesh shader op before its query (dx.op " + (*it)[1].str() +
                           "): the next part of plan step 6";
@@ -824,6 +831,24 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
     }
     r.b = b;
     r.mesh = true;
+    if (fed) {
+        // Behind an amplification shader (0.113.0): A and Q over the draw's
+        // mesh groups, their group ids and payload from the tables the shim
+        // writes at submit; B finds its group from the key the shim's
+        // amplification shader puts after the payload.
+        const unsigned NT = r.threads[0] * r.threads[1] * r.threads[2];
+        std::string a, q, b2;
+        if (!AsFedCompute(r.a, ptype, r.K, NT, r.G, true, &a, &r.error) ||
+            !AsFedCompute(r.q, ptype, r.K, NT, r.G, false, &q, &r.error) ||
+            !AsFedMesh(r.b, ptype, &b2, &r.payBytes, &r.error)) {
+            r.ok = false;
+            return r;
+        }
+        r.a = a;
+        r.q = q;
+        r.b = b2;
+        r.asFed = true;
+    }
     return r;
 }
 
@@ -2665,8 +2690,18 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     // Made again in a later part rather than stored: a handle, a cbuffer
     // read, a thread or group id, an address in groupshared memory or in a
     // local array.
+    // A mesh shader's payload, or an address in it (0.113.0): read-only, so
+    // each part reads it itself.
+    std::function<bool(const llm::Instr*)> payPtr = [&](const llm::Instr* d) -> bool {
+        if (d->DxOp() == 170) return true;
+        if (!StartsWith(d->body, "getelementptr ")) return false;
+        const auto ops = SplitOperands(*d, types);
+        if (ops.empty()) return false;
+        auto jt = defs.find(ops[0]);
+        return jt != defs.end() && payPtr(jt->second);
+    };
     auto rebuildable = [&](const llm::Instr* d) {
-        bool rb = RebuildOp(d->DxOp());
+        bool rb = RebuildOp(d->DxOp()) || payPtr(d);
         if (!rb && StartsWith(d->body, "extractvalue ")) {
             const auto ops = SplitOperands(*d, types);
             auto jt = ops.empty() ? defs.end() : defs.find(ops[0]);
@@ -4366,5 +4401,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
     res.ok = true;
     return res;
 }
+
+#include "asfed.inc"
 
 }  // namespace rq

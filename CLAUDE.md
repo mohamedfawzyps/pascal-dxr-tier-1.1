@@ -165,6 +165,16 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.113.0: PLAN STEP 6 d, A RAYQUERY MESH SHADER BEHIND AN AMPLIFICATION
+SHADER.** The amplification shader runs once, as compute, its DispatchMesh
+captured (mesh grid and payload); at submit the shim numbers the mesh groups
+and writes tables after the split's region; A and the query part run over
+them, reading group ids and payload from the tables; B runs behind the shim's
+own amplification shader, which replays the capture with a key after the
+payload (`asfed.py` / `asfed.inc`). `FixFlags` now adds a missing flags entry
+(declared 0). Refused by name: indirect, the query in a loop, no payload read,
+beside a RayQuery pixel shader. NEXT: those, in the plan's order.
+
 **0.112.0: THE gitest --gpuinst FAILURE WAS A REFUSAL THAT DREW NOTHING.**
 A RayQuery DXR shader's dispatch whose GPU-written scene was not read yet
 (a submission late) was refused at record time, one log line, counted
@@ -173,8 +183,7 @@ as GeometryIndex() dispatches have been since 0.54.0. `gitest --samelist`
 makes it certain (scene built in the tracing list); `DXR_TIER11_RGQ_NODEFER=1`
 brings the old refusal back and every layout diverges. Stats now count this
 path. **A refusal no counter sees is a silent wrong result with a log line.**
-NEXT: back to plan step 6 d, a RayQuery mesh shader behind an amplification
-shader (the payload crossing).
+
 
 **0.111.0: PLAN STEP 6 d, AN AMPLIFICATION SHADER'S QUERY IN A LOOP.** As
 0.106.0's mesh loop: A, Q and B in compute in rounds at submit,

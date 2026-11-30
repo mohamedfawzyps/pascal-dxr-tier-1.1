@@ -332,6 +332,30 @@ bool FixFlags(const std::string& in, const std::string& said, std::string* out) 
             return true;
         }
     }
+    // Declared 0, so the entry's properties have no flags at all (0.113.0: an
+    // amplification shader made into the shim's capture): put them first.
+    if (m[1].str() == "0") {
+        static const std::regex kEp(R"(^!dx\.entryPoints = !\{!(\d+)\})");
+        std::string ep;
+        for (const auto& l : lines) {
+            std::smatch em;
+            if (std::regex_search(l, em, kEp)) ep = em[1].str();
+        }
+        if (!ep.empty()) {
+            const std::regex kEntry("^!" + ep + " = !\\{.*, (!\\d+)\\}$");
+            for (const auto& l : lines) {
+                std::smatch em;
+                if (!std::regex_match(l, em, kEntry)) continue;
+                const std::string pre = em[1].str() + " = !{";
+                for (auto& l2 : lines)
+                    if (l2.compare(0, pre.size(), pre) == 0) {
+                        l2 = pre + "i32 0, i64 " + m[2].str() + ", " + l2.substr(pre.size());
+                        *out = Join(lines);
+                        return true;
+                    }
+            }
+        }
+    }
     return false;
 }
 

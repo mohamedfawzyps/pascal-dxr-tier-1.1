@@ -277,6 +277,39 @@ def cmd_lower(src, dst):
     return 0
 
 
+def cmd_ascapture(src, dst):
+    """The amplification shader in front of a split RayQuery mesh shader as
+    a compute shader writing its DispatchMesh to the capture buffer
+    (0.113.0): see asfed.py."""
+    import asfed
+    text = normalize(io.open(src, encoding='utf-8').read())
+    try:
+        out, pb = asfed.as_capture(text)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('capture %s: payload %d bytes' % (src, pb))
+    return 0
+
+
+def cmd_asreplay(src, dst, K, NT, G):
+    """The shim's amplification shader for the draw of a split RayQuery
+    mesh shader's part B (0.113.0): see asfed.py."""
+    import asfed
+    text = normalize(io.open(src, encoding='utf-8').read())
+    try:
+        out, pb = asfed.as_replay(text, K, NT, G)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('replay %s: payload %d bytes' % (src, pb))
+    return 0
+
+
 def main(argv):
     if len(argv) >= 3 and argv[1] == 'analyze':
         return cmd_analyze(argv[2])
@@ -303,6 +336,10 @@ def main(argv):
                           int(argv[8]) if len(argv) > 8 else 0, len(argv) > 9 and argv[9] == 'all')
     if len(argv) >= 5 and argv[1] == 'instvs':
         return cmd_instvs(argv[2], argv[3], int(argv[4]))
+    if len(argv) >= 4 and argv[1] == 'ascapture':
+        return cmd_ascapture(argv[2], argv[3])
+    if len(argv) >= 7 and argv[1] == 'asreplay':
+        return cmd_asreplay(argv[2], argv[3], int(argv[4]), int(argv[5]), int(argv[6]))
     if len(argv) >= 6 and argv[1] == 'pointraygen':
         return cmd_pointraygen(argv[2], argv[3], int(argv[4]), int(argv[5]))
     print(__doc__)

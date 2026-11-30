@@ -43,6 +43,7 @@ import re
 from dxil import Module, operand_name, split_args
 from lower import _resolve_attrs, _is_sm66, _operands, _type_names, HANDLE_TYPE
 from rayquery import Unsupported
+import asfed
 
 SPACE = 0x7FFF0000
 RESRET = '%dx.types.ResRet.i32'
@@ -1481,6 +1482,9 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         cs, back = _ms_as_cs(text)
         cs = _sink_mesh_ops(cs)
         a, q, b, info = split(cs, tightened, vsrows, gs, tess)
+        if info.get('loop') and asfed.mesh_payload(cs):
+            raise Unsupported('a mesh shader behind an amplification shader with its query in a loop (the next '
+                              'part of plan step 6)')
         if info.get('loop'):
             # The query in a loop (0.106.0): A, Q and B compute shaders run in
             # rounds, logging every mesh op; part F, the mesh shader, writes
@@ -1495,12 +1499,24 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
             info['mesh'] = True
             info['f'] = _cs_as_ms(info['f'], back)
             return a, q, b, info
+        ptype = asfed.mesh_payload(cs)
         for part in (a, q):
             for m in re.finditer(r'@dx\.op\.[\w.]+\(i32 (\d+)', part):
-                if int(m.group(1)) in _MESH_OPS:
+                if int(m.group(1)) in _MESH_OPS and not (ptype and m.group(1) == '170'):
                     raise Unsupported('a mesh shader op before its query (dx.op %s): the next part of plan step 6'
                                       % m.group(1))
         info['mesh'] = True
+        if ptype:
+            # Behind an amplification shader (0.113.0): A and Q over the
+            # draw's mesh groups, their group ids and payload from the
+            # tables the shim writes at submit; B finds its group from the
+            # key the shim's amplification shader puts after the payload.
+            NT = info['numthreads'][0] * info['numthreads'][1] * info['numthreads'][2]
+            a = asfed.asfed_compute(a, ptype, info['K'], NT, info['G'], True)
+            q = asfed.asfed_compute(q, ptype, info['K'], NT, info['G'], False)
+            b, info['paybytes'] = asfed.asfed_mesh(_cs_as_ms(b, back), ptype)
+            info['asfed'] = True
+            return a, q, b, info
         return a, q, _cs_as_ms(b, back), info
     text0 = text
     keyab = None
@@ -1690,13 +1706,21 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         memo_b[id(d)] = ok
         return ok
 
+    def pay_ptr(d):
+        """A mesh shader's payload, or an address in it (0.113.0): read-only,
+        so each part reads it itself."""
+        if d.dxop == 170:
+            return True
+        return d.body.startswith('getelementptr ') and any(
+            o in defs and pay_ptr(defs[o]) for o in _operands(d, types)[:1])
+
     def rebuildable(d, Y=None):
         """Made again in a later part rather than stored: a handle, a cbuffer
         read, a thread or group id, an address in groupshared memory or in a
         local array."""
         if draw and Y == 'B':
             return rebuildable_b(d)
-        return d.dxop in _REBUILD_OPS or (d.body.startswith('extractvalue ') and
+        return d.dxop in _REBUILD_OPS or pay_ptr(d) or (d.body.startswith('extractvalue ') and
                                           defs.get(_operands(d, types)[0], d).dxop in _REBUILD_OPS) or \
             (d.body.startswith('getelementptr ') and 'addrspace(3)' in d.body) or \
             (d.body.startswith(('getelementptr ', 'bitcast ')) and

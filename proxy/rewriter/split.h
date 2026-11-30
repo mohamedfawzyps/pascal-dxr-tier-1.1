@@ -29,6 +29,8 @@ struct SplitResult {
     bool amp = false;        // an amplification shader (0.110.0): mesh too, B the amplification shader
     int instRow = 0;         // the row the instance crosses from the vertex shader in (0.92.0)
     unsigned nodeKey = 0;    // a pixel node's dwords before its fields: the key and the link (0.93.0)
+    bool asFed = false;      // a mesh shader behind an amplification shader (0.113.0): asfed.py
+    unsigned payBytes = 0;   // its payload's bytes, the shim's key after them
 };
 
 // vsRows: for a pixel shader, the rows the vertex shader's outputs take
@@ -78,5 +80,20 @@ bool InstanceVs(const std::string& text, int row, std::string* out, std::string*
 // (0.101.0): a RayQuery vertex shader's parts beside a RayQuery pixel
 // shader's, whose passes have both pools bound at once. split.py's scratch_reg.
 bool ScratchRegister(const std::string& text, int reg, std::string* out, std::string* why);
+
+// A RayQuery mesh shader behind an amplification shader (0.113.0): split.py's
+// asfed.py. The payload type a mesh shader reads; the parts A and Q over the
+// draw's mesh groups and B behind the shim's amplification shader (done by
+// SplitAtQuery); the application's amplification shader as the capture, a
+// compute shader writing each DispatchMesh to the capture buffer; and the
+// shim's amplification shader dispatching each captured grid again with the
+// key after the payload. *pb: the payload's bytes.
+bool AsFedMeshPayload(const std::string& text, std::string* type);
+bool AsFedCompute(const std::string& text, const std::string& ptype, unsigned K, unsigned NT, unsigned G,
+                  bool guard, std::string* out, std::string* why);
+bool AsFedMesh(const std::string& text, const std::string& ptype, std::string* out, unsigned* pb, std::string* why);
+bool AsCapture(const std::string& text, std::string* out, unsigned* pb, std::string* why);
+bool AsReplay(const std::string& text, unsigned K, unsigned NT, unsigned G, std::string* out, unsigned* pb,
+              std::string* why);
 
 }  // namespace rq

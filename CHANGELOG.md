@@ -24,6 +24,64 @@ not.
 
 ---
 
+## 0.113.0
+
+**Plan step 6 d: a RayQuery mesh shader behind an amplification shader is
+drawn, its payload crossing into the split.** Refused by name since 0.104.0.
+
+- **Why it needs more than the mesh split (0.104.0).** That split runs part
+  A and the query part as compute shaders over the mesh groups, and part B
+  is the mesh shader again. Behind an amplification shader, which mesh
+  groups exist, and what payload each reads, is known only once the
+  amplification shader has run.
+- **So the shim runs it once, as the compute shader it is to the split**
+  (`as_capture`, proxy/rewriter/asfed.inc, phase5/rewriter/asfed.py). The
+  rest of the application's amplification shader runs as written. Its one
+  DispatchMesh writes that group's mesh grid and payload to a capture buffer
+  instead, read back. It runs only there, so its own effects happen exactly
+  once.
+- **At submit the shim numbers every mesh group of the draw**, group by
+  group, x fastest. After the split's region of the scratch buffer it writes
+  two tables with `WriteBufferImmediate`:
+  - per mesh group: its amplification group and its group id;
+  - per amplification group: its mesh grid, its first mesh group, and its
+    payload.
+- **Part A and the query part** run as compute over the mesh groups. Their
+  group ids and every read of the payload (a GEP chain into it, then its
+  loads) come from those tables. Part A's grid is rounded up past 65535
+  groups, and its groups past the last leave.
+- **Part B runs in the application's DispatchMesh** behind an amplification
+  shader of the shim's (`as_replay`). That shader dispatches each captured
+  grid again, with the captured payload and a key after it (the first mesh
+  group, the grid's x and y), from which B finds its records.
+- **Both rewriters, byte-identical**, on four mesh shaders and three
+  amplification shaders. The payload may hold 32- and 64-bit scalars, in
+  structs and arrays.
+- **Found doing it:** `FixFlags` could not fix a module whose declared flags
+  were 0, since then there is no flags entry to correct. It now adds one, in
+  both implementations.
+- **Refused by name**, each shown reached in the suite:
+  - an indirect DispatchMesh of such a pipeline;
+  - its query in a loop;
+  - a mesh shader behind an amplification shader that reads no payload;
+  - beside a RayQuery pixel shader.
+  The rest of step 6: these, a RayQuery amplification shader with a RayQuery
+  mesh or pixel shader, and a RayQuery pixel shader behind an amplification
+  shader.
+- **Tests** (pstest on WARP through `DXR_TIER11_ASTIER10`, WARP's native run
+  the oracle): all match.
+  - `ms_asq` behind `as_pay`, its payload read before the query and after
+    it, each amplification group dispatching a grid of its own (1 to 4 by 1
+    to 4);
+  - the same at 6.6;
+  - `ms_asqgs`, groupshared memory saved across the query;
+  - `ms_asq64`, 64-bit payload fields;
+  - `ms_asqbig`, 81920 mesh groups;
+  - pipeline statistics and an occlusion query around it.
+- **Poisons, all diverge:** 2, 28, 35 (every group's first mesh group 0), 36
+  (every mesh group's id 0) and 37 (the captured payload zeroed).
+- Rewriter checks 221 of 221. Dispatch suite all pass, 0 failures. Escher 845 of 845 byte-identical.
+
 ## 0.112.0
 
 **The open `gitest --gpuinst` failure is found and fixed: a RayQuery DXR

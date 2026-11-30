@@ -1620,7 +1620,21 @@ else {
         @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqloop.hlsl', '--indirect'); p = @('31', '6'); d = 'an indirect DispatchMesh of it' },
         @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqlooppre.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
         @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqloop.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around it' },
-        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqlooppre.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around it' })
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqlooppre.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around it' },
+        # 0.113.0: a RayQuery mesh shader behind a plain amplification shader,
+        # its payload read before the query and after it: the amplification
+        # shader captured in compute, A and the query part over the draw's
+        # mesh groups from the shim's tables, B behind the shim's own
+        # amplification shader replaying the capture. =35 gives every group's
+        # records the first mesh group 0, =36 every mesh group the id 0, =37
+        # zeroes the captured payload.
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl'); p = @('2', '28', '35', '36', '37'); d = 'a RayQuery mesh shader behind an amplification shader' },
+        @{ f = 'ms_asq_sm66';   x = @('--as', 'phase6\cases\ms\as_pay_sm66.hlsl'); p = @('35', '37'); d = 'the same at Shader Model 6.6' },
+        @{ f = 'ms_asqgs';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl'); p = @('35', '36'); d = 'groupshared memory saved across its query too' },
+        @{ f = 'ms_asq64';      x = @('--as', 'phase6\cases\ms\as_pay64.hlsl'); p = @('35', '37'); d = '64-bit fields in its payload' },
+        @{ f = 'ms_asqbig';     x = @('--as', 'phase6\cases\ms\as_paybig.hlsl'); p = @('36'); d = '81920 mesh groups, past one dimension of a dispatch' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--query', 'stats'); p = @('28'); d = 'pipeline statistics around it' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--query', 'occ'); p = @('35'); d = 'an occlusion query around it' })
     $k = 0
     foreach ($c in $msCases) {
         $k++
@@ -1658,6 +1672,25 @@ else {
         }
         Remove-Item env:DXR_TIER11_ASTIER10
         Remove-Item $a, "$a.q", "$a.u", $b, "$b.q", "$b.u", $mlog -ErrorAction SilentlyContinue
+    }
+    # Refused by name (0.113.0), each shown reached: an indirect DispatchMesh
+    # behind an amplification shader, and such a mesh shader's query in a loop.
+    foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_asq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect');
+                        w = 'indirect DispatchMesh of a RayQuery mesh shader behind an amplification shader' },
+                     @{ x = @('--ms', 'phase6\cases\ms\ms_asqloop.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
+                        w = 'behind an amplification shader with its query in a loop' },
+                     @{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
+                        w = 'behind an amplification shader that reads no payload' })) {
+        $mlog = 'ms_refuse.log'
+        Remove-Item $mlog -ErrorAction SilentlyContinue
+        $env:DXR_TIER11_ASTIER10 = '1'
+        $env:DXR_TIER11_LOG = $mlog
+        & .\pstest.exe warp ms_refuse.bin @($r.x) 2>&1 | Out-Null
+        Remove-Item env:DXR_TIER11_LOG
+        Remove-Item env:DXR_TIER11_ASTIER10
+        if ((Test-Path $mlog) -and (Select-String -Path $mlog -SimpleMatch $r.w -Quiet)) { Write-Host "  refused by name: $($r.w)" }
+        else { Write-Host "  REFUSAL NOT LOGGED: $($r.w)"; $failed++ }
+        Remove-Item $mlog, ms_refuse.bin, ms_refuse.bin.q, ms_refuse.bin.u -ErrorAction SilentlyContinue
     }
     $env:DXR_TIER11 = ''
 }
