@@ -1596,7 +1596,18 @@ else {
         @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rq.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
         @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rq.hlsl', '--query', 'stats'); p = @('23', '28'); d = 'pipeline statistics around it' },
         @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqpre.hlsl', '--query', 'occ'); p = @('28'); d = 'an occlusion query around it' },
-        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rq.hlsl', '--indirect', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around an indirect one' })
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rq.hlsl', '--indirect', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around an indirect one' },
+        # 0.111.0: its query in a loop: A, Q and B in compute in rounds at
+        # submit, DispatchMesh logged, part F the amplification shader copying
+        # the payload back in and calling it; =6 runs no round after the first,
+        # =34 drops the payload's copy-in in B and F.
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqloop.hlsl'); p = @('6', '28', '34'); d = 'an amplification shader with its query in a loop' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqloop_sm66.hlsl'); p = @('6'); d = 'the same at Shader Model 6.6' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqlooppre.hlsl'); p = @('6', '34'); d = 'its payload written before the loop too' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqloop.hlsl', '--indirect'); p = @('31', '6'); d = 'an indirect DispatchMesh of it' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqlooppre.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqloop.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around it' },
+        @{ f = 'ms_aspay';      x = @('--as', 'phase6\cases\ms\as_rqlooppre.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around it' })
     $k = 0
     foreach ($c in $msCases) {
         $k++

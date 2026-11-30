@@ -24,6 +24,61 @@ not.
 
 ---
 
+## 0.111.0
+
+**Plan step 6 d: an amplification shader with its query in a loop is
+drawn.** Refused by name in 0.110.0.
+
+- **As a mesh shader's query in a loop is (0.106.0).** Threads of one group
+  leave the loop in different rounds, so A, the query part and B all run in
+  compute, in rounds at submit.
+  - `DispatchMesh` is logged in each thread's record (a word for its block,
+    a field for each operand computed at run time), as a mesh shader's
+    outputs are.
+  - The payload is saved with the groupshared memory every round uses
+    (0.110.0's struct save).
+  - Part F, the amplification shader, copies the payload back in from the
+    last round's save, waits on a barrier, then calls `DispatchMesh` with
+    the thread's own logged operands. Both rewriters, byte-identical.
+- **`DispatchMesh` runs in every thread, unconditionally**, as 0.106.0's
+  part F runs `SetMeshOutputCounts`: the validator wants it to dominate
+  every exit, so it cannot sit under a "this ran" word.
+- The proxy needed nothing new beyond poison 34 reaching part F: the 0.106.0
+  machinery (rounds, then part F, direct or one command of an indirect
+  `DispatchMesh` at a time) takes the amplification shader's parts as they
+  are.
+- **Refused by name:**
+  - an amplification shader whose query is in a loop and that calls
+    `DispatchMesh` from more than one place;
+  - the rest of step 6: a RayQuery mesh shader behind an amplification
+    shader (the payload crossing into the mesh split), a RayQuery
+    amplification shader with a RayQuery mesh or pixel shader, and a
+    RayQuery pixel shader behind an amplification shader.
+- **Tests:**
+  - `as_rqloop` (1 to 3 rounds a thread), at 6.5 and 6.6, and
+    `as_rqlooppre` (the payload written before the loop too, behind a
+    barrier). Also indirect, with a count buffer, and with pipeline
+    statistics and an occlusion query around it: all match WARP's native
+    run through the shim.
+  - Poisons diverge: 6 (no round after the first), 28 (no query part), 34
+    (the payload's copy-in dropped, in B and F), 31, 11, 25.
+  - The debug layer is silent. Rewriter checks 210 of 210. Dispatch suite
+    green but for the gitest --gpuinst pair (the open failure, see below; 356 cases pass, 404 poisons diverge), Escher 845 of 845 byte-identical.
+- **THE OPEN gitest FAILURE (0.108.0) IS A REAL WRONG RESULT, now that the
+  suite prints it.** In this version's suite run, `gitest --rgquery
+  --gpuinst` and `--chquery --gpuinst` failed again together. WARP's
+  rerun was identical to its first run, and the 1070 was wrong on EVERY
+  pixel of whole layouts: `slots`, `zero1` and `mixrs` (all of 32768,
+  16384 and 32768 pixels, geometry and record data both), and for the
+  closest-hit form `mult`, `zero1`, `shared` and `mixrs`. The other
+  layouts of the same run matched. All-or-nothing per layout points at a
+  whole table or scene read taken from the wrong moment (the GPU-written
+  instance path: a save pass and a readback), not a shader fault. INFERRED,
+  not shown. It has only ever appeared in a full suite run (now 4 of 6
+  runs on 0.108.0 to 0.111.0, 0 of 3 on 0.107.0), never alone, so it
+  depends on timing or on what ran before. Not caused by this version's
+  change, whose path it does not touch; not fixed.
+
 ## 0.110.0
 
 **Plan step 6 d: a RayQuery amplification shader is drawn.** Refused by

@@ -165,6 +165,17 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.111.0: PLAN STEP 6 d, AN AMPLIFICATION SHADER'S QUERY IN A LOOP.** As
+0.106.0's mesh loop: A, Q and B in compute in rounds at submit,
+`DispatchMesh` logged, the payload saved every round; part F, the
+amplification shader, copies the payload back in and calls `DispatchMesh`
+unconditionally (it must dominate every exit). The proxy took it as it was.
+Refused by name: more than one `DispatchMesh` site. **The open `gitest --gpuinst`
+failure is a real wrong result** (every pixel of whole layouts on the 1070,
+WARP stable; full suite runs only): to be found. NEXT: a RayQuery mesh
+shader behind an amplification shader (the payload crossing), then the
+remaining two-stage combinations.
+
 **0.110.0: PLAN STEP 6 d, A RAYQUERY AMPLIFICATION SHADER.** Split as a
 mesh shader is (tag 10 to tag 4), B the amplification shader again.
 **Its payload is a groupshared struct, which the split refused**: a struct

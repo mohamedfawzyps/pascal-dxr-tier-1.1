@@ -1455,7 +1455,19 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         cs, back = _as_as_cs(text)
         a, q, b, info = split(cs, tightened, vsrows, gs, tess)
         if info.get('loop'):
-            raise Unsupported('an amplification shader with its query in a loop (the next part of plan step 6)')
+            # Its query in a loop (0.111.0): A, Q and B compute shaders in
+            # rounds, DispatchMesh logged; part F, the amplification shader,
+            # copies the payload back in and calls it.
+            for part in (a, q, b):
+                if re.search(r'@dx\.op\.[\w.]+\(i32 173,', part):
+                    raise Unsupported('an amplification shader\'s DispatchMesh inside its query region, which runs '
+                                      'in compute')
+            if 'f' not in info:
+                raise Unsupported('an amplification shader with its query in a loop and no DispatchMesh')
+            info['mesh'] = True
+            info['amp'] = True
+            info['f'] = _cs_as_as(info['f'], back)
+            return a, q, b, info
         for part in (a, q):
             if re.search(r'@dx\.op\.[\w.]+\(i32 173,', part):
                 raise Unsupported('an amplification shader\'s DispatchMesh before its query')
@@ -1905,13 +1917,15 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
     # ops ran and a field per operand computed at run time, and part F, the
     # mesh shader, runs them, in the shader's order. None may be inside a
     # loop, where each pass would write it again.
+    # An amplification shader's (0.110.0): its DispatchMesh, logged the same
+    # way, its payload saved with the groupshared memory every round uses.
     msites, mgroups = [], []   # (instr, [(arg, type, field or None)]); (label, flag field, [site])
-    mesh_ops = bool(loop_h) and any(i.dxop in (168, 169, 171, 172) for b in fn.blocks for i in b.instrs)
+    mesh_ops = bool(loop_h) and any(i.dxop in (168, 169, 171, 172, 173) for b in fn.blocks for i in b.instrs)
     if mesh_ops:
         loops = fn.natural_loops()
         for b in fn.blocks:
             for i in b.instrs:
-                if i.dxop not in (168, 169, 171, 172):
+                if i.dxop not in (168, 169, 171, 172, 173):
                     continue
                 if where[id(i)] == 'Q':
                     raise Unsupported('a mesh shader op inside its query region, which runs in compute '
@@ -2879,6 +2893,7 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         F = ['sp.bentry:']
         prologue(F, 'B')
         n0 = next((n for n, (c, _a) in enumerate(msites) if '@dx.op.setMeshOutputCounts(' in c.group(1)), None)
+        nd = [n for n, (c, _a) in enumerate(msites) if '@dx.op.dispatchMesh.' in c.group(1)]
 
         def operand(ty, v, f):
             if f is None:
@@ -2891,6 +2906,19 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
             u = fresh('m')
             from_words(F, u, ty, ws)
             return u
+        if nd:
+            # An amplification shader's (0.110.0): its payload copied back in
+            # from the last round's save, then DispatchMesh by every thread
+            # (the validator wants it to dominate every exit), its operands
+            # the thread's own logged ones (the group's, uniform).
+            if len(nd) > 1 or len(msites) > 1:
+                raise Unsupported('an amplification shader with its query in a loop and more than one DispatchMesh')
+            if saved:
+                gs_copy(F, False, 'sp.bentry')
+                F.append(barrier)
+            call, args = msites[nd[0]]
+            F.append(call.group(1) + ', '.join('%s %s' % (ty, operand(ty, v, f)) for ty, v, f in args) + call.group(3))
+            mgroups = []
         if n0 is not None:
             g0 = next(g for g, (_l, _f, sites) in enumerate(mgroups) if n0 in sites)
             F += ['  %sp.mp0 = getelementptr [2 x i32], [2 x i32] addrspace(3)* @sp.mcount, i32 0, i32 0',

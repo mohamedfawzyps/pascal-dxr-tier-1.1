@@ -449,6 +449,10 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   for a part F), a RayQuery mesh shader behind an amplification shader (the
   payload crossing), a RayQuery amplification shader with a RayQuery mesh or
   pixel shader, a RayQuery pixel shader behind an amplification shader.
+- d. Amplification shader's query in a loop DONE 0.111.0: rounds of A, Q and B
+  in compute, DispatchMesh logged, part F copying the payload back in and
+  calling it. Next: a RayQuery mesh shader behind an amplification shader
+  (the payload crossing), then the two-stage combinations with it.
 
 ### 7. Spec item 3, RayQuery in any-hit, intersection, callable
 

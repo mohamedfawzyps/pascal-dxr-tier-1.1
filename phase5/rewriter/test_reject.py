@@ -1162,15 +1162,15 @@ def main():
     # 0.106.0: the query in a loop, its mesh ops logged for a part F (checked
     # and validated beside B); one inside the loop refused by both.
     for f in ('ms_base', 'ms_gs', 'ms_alpha', 'ms_base_sm66', 'ms_outfirst', 'ms_outprim', 'ms_loop', 'ms_loop_sm66',
-              'ms_loopprim', 'ms_rq', 'ms_rq_sm66', 'ms_rq_loop', 'as_rq', 'as_rq_sm66', 'as_rqpre'):
+              'ms_loopprim', 'ms_rq', 'ms_rq_sm66', 'ms_rq_loop', 'as_rq', 'as_rq_sm66', 'as_rqpre',
+              'as_rqloop', 'as_rqloop_sm66', 'as_rqlooppre'):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if os.path.isfile(path):
             ok.append(split_checks(f, path))
         else:
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
             ok.append(False)
-    for name, why in (('ms_outelse', 'a mesh output before its query'), ('ms_loopin', 'a mesh output inside a loop'),
-                      ('as_rqloop', 'an amplification shader with its query in a loop')):
+    for name, why in (('ms_outelse', 'a mesh output before its query'), ('ms_loopin', 'a mesh output inside a loop')):
         early = os.path.join('phase6', 'cases', 'ms', name + '.ll')
         if not os.path.isfile(early):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % name)

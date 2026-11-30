@@ -726,12 +726,31 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
         if (!AsAsCs(text, &cs, &back, &r.error)) return r;
         r = SplitAtQueryImpl(cs, false, vsRows, gsMode, tess);
         if (!r.ok) return r;
-        if (r.loops) {
-            SplitResult f;
-            f.error = "an amplification shader with its query in a loop (the next part of plan step 6)";
-            return f;
-        }
         static const std::regex kDm(R"RX(@dx\.op\.[\w.]+\(i32 173,)RX");
+        if (r.loops) {
+            // Its query in a loop (0.111.0): A, Q and B in rounds, part F the
+            // amplification shader.
+            for (const std::string* part : { &r.a, &r.q, &r.b })
+                if (std::regex_search(*part, kDm)) {
+                    SplitResult f;
+                    f.error = "an amplification shader's DispatchMesh inside its query region, which runs in compute";
+                    return f;
+                }
+            if (r.f.empty()) {
+                SplitResult f;
+                f.error = "an amplification shader with its query in a loop and no DispatchMesh";
+                return f;
+            }
+            std::string ff;
+            if (!CsAsAs(r.f, back, &ff, &r.error)) {
+                r.ok = false;
+                return r;
+            }
+            r.f = ff;
+            r.mesh = true;
+            r.amp = true;
+            return r;
+        }
         for (const std::string* part : { &r.a, &r.q })
             if (std::regex_search(*part, kDm)) {
                 SplitResult f;
@@ -2968,7 +2987,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         for (const auto& b : fn.blocks)
             for (const auto& i : b.instrs) {
                 const int op = i.DxOp();
-                if (op == 168 || op == 169 || op == 171 || op == 172) meshOps = true;
+                if (op == 168 || op == 169 || op == 171 || op == 172 || op == 173) meshOps = true;
             }
     if (meshOps) {
         const auto loops = fn.NaturalLoops();
@@ -2976,7 +2995,7 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         for (const auto& b : fn.blocks)
             for (const auto& i : b.instrs) {
                 const int op = i.DxOp();
-                if (op != 168 && op != 169 && op != 171 && op != 172) continue;
+                if (op != 168 && op != 169 && op != 171 && op != 172 && op != 173) continue;
                 if (where[&i] == 'Q') {
                     res.error = "a mesh shader op inside its query region, which runs in compute (dx.op " +
                                 std::to_string(op) + ")";
@@ -4244,6 +4263,9 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
         prologue(F, 'B');
         for (size_t n = 0; n < msites.size(); ++n)
             if (msites[n].head.find("@dx.op.setMeshOutputCounts(") != std::string::npos) { n0 = (int)n; break; }
+        std::vector<int> nd;
+        for (size_t n = 0; n < msites.size(); ++n)
+            if (msites[n].head.find("@dx.op.dispatchMesh.") != std::string::npos) nd.push_back((int)n);
         auto operand = [&](const MArg& a) {
             if (a.f < 0) return a.v;
             std::vector<std::string> ws;
@@ -4256,6 +4278,26 @@ SplitResult SplitAtQueryImpl(const std::string& text0, bool tightened, int vsRow
             fromWords(F, u, a.ty, ws);
             return u;
         };
+        if (!nd.empty()) {
+            // An amplification shader's (0.110.0): the payload copied back in,
+            // then DispatchMesh by every thread, its own logged operands.
+            if (nd.size() > 1 || msites.size() > 1) {
+                res.error = "an amplification shader with its query in a loop and more than one DispatchMesh";
+                return res;
+            }
+            if (!saved.empty()) {
+                gsCopy(F, false, "sp.bentry");
+                F.push_back(barrier);
+            }
+            std::string l = msites[nd[0]].head;
+            for (size_t k = 0; k < msites[nd[0]].args.size(); ++k) {
+                const MArg& a = msites[nd[0]].args[k];
+                const std::string v = operand(a);
+                l += (k ? ", " : "") + a.ty + " " + v;
+            }
+            F.push_back(l + msites[nd[0]].tail);
+            mgroups.clear();
+        }
         if (n0 >= 0) {
             size_t g0 = 0;
             for (size_t g = 0; g < mgroups.size(); ++g)

@@ -999,6 +999,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
                 *t = o;
             }
     }
+    std::string tf = s.f;   // part F (0.106.0)
     // DXR_TIER11_SPLITPOISON=34, for the suite (0.110.0): part B never copies
     // the groupshared memory A saved back in (an amplification shader's
     // payload struct, a field at a time): its copy-in stores dropped.
@@ -1006,15 +1007,18 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         char pv[8] = {};
         if (GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) && std::atoi(pv) == 34) {
             static const std::regex kIn(R"RX(^  store \S+ %sp\.x\d+, \S+ addrspace\(3\)\*)RX");
-            std::string o;
-            for (const auto& l : llm::SplitLines(tb))
-                if (!std::regex_search(l, kIn)) o += l + "\n";
-            tb = o;
+            // And part F's (0.111.0): an amplification shader's payload, with
+            // its query in a loop, reaches F only through it.
+            for (std::string* t : { &tb, &tf }) {
+                std::string o;
+                for (const auto& l : llm::SplitLines(*t))
+                    if (!std::regex_search(l, kIn)) o += l + "\n";
+                *t = o;
+            }
         }
     }
     // DXR_TIER11_SPLITPOISON=30, for the suite (0.106.0): part F of a query
     // in a loop runs every logged mesh op whether its word says it ran or not.
-    std::string tf = s.f;
     {
         char pv[8] = {};
         if (s.loops && GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) && std::atoi(pv) == 30) {

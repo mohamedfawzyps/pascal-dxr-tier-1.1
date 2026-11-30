@@ -1,6 +1,7 @@
-// 0.110.0: an amplification shader with its query in a loop, refused by name
-// (the rounds would need its DispatchMesh logged for a part F, as 0.106.0
-// does for a mesh shader's outputs).
+// 0.111.0: an amplification shader with its query in a loop (1 to 3 rounds a
+// thread, so a group's threads leave it in different rounds): A, Q and B in
+// compute in rounds at submit, DispatchMesh logged, and part F, the
+// amplification shader, copying the payload back in and calling it.
 RaytracingAccelerationStructure scene : register(t0);
 struct Pay { float h[16]; uint base; };
 groupshared Pay pay;
