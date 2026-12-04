@@ -1133,7 +1133,9 @@ def main():
     # took %sp.mz, which the key's used too).
     import subprocess
     import tempfile
-    for f, part in (('ms_rq', 'b'), ('ms_rq_loop', 'f')):
+    # 0.117.0: behind an amplification shader, the key's group its place in
+    # the whole draw (%sp.gl), in part B and in a loop's part F.
+    for f, part in (('ms_rq', 'b'), ('ms_rq_loop', 'f'), ('ms_asqps', 'b'), ('ms_asqpsloop', 'f')):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if not os.path.isfile(path):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
@@ -1148,7 +1150,14 @@ def main():
             print('  FAILED   %-34s its part %s was not written' % ('mesh key (%s part %s)' % (f, part), part.upper()))
             ok.append(False)
             continue
-        ok.append(stage_checks('mesh key (%s part %s)' % (f, part.upper()), 'mskey', [src], ['3'], True)[0])
+        r = stage_checks('mesh key (%s part %s)' % (f, part.upper()), 'mskey', [src], ['3'], True)
+        good = isinstance(r, tuple) and r[0]
+        if good and f.startswith('ms_asq'):
+            keyed = '%sp.kgx = add i32 %sp.gl, 0' in io.open(r[1], encoding='utf-8').read()
+            print('  %s %-34s %s' % ('ok      ' if keyed else 'FAILED  ', 'mesh key group (%s)' % f,
+                                     'its place in the draw' if keyed else 'not %sp.gl'))
+            good = keyed
+        ok.append(good)
     for f in ('ps_ms', 'ps_ms_sm66', 'ps_ms_loop', 'ps_msq', 'ps_msq_sm66'):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if os.path.isfile(path):
@@ -1171,7 +1180,9 @@ def main():
               # the replay.
               'ms_asqloop', 'ms_asqloop_sm66',
               # 0.116.0: a payload declared and never read.
-              'ms_asnopay', 'ms_asnopayloop'):
+              'ms_asnopay', 'ms_asnopayloop',
+              # 0.117.0: beside a RayQuery pixel shader.
+              'ms_asqps', 'ms_asqpsloop'):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if os.path.isfile(path):
             ok.append(split_checks(f, path))

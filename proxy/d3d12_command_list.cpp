@@ -629,7 +629,9 @@ void Dxr11CommandList::DispatchMeshSplit(UINT x, UINT y, UINT z) {
 // query part read; then the application's DispatchMesh with the shim's
 // amplification shader replaying the capture, and part B.
 void Dxr11CommandList::QueueMeshAsFed(UINT x, UINT y, UINT z) {
-    Dxr11DrawPso* dp = m_drawPso;
+    // Beside a RayQuery pixel shader (0.117.0): the pixel stage is bound, the
+    // mesh stage under it.
+    Dxr11DrawPso* dp = (m_drawPso->vsStage && m_drawPso->vsStage->mesh) ? m_drawPso->vsStage : m_drawPso;
     ID3D12Device5* dev = RealDevice();
     auto refuse = [](const char* why) {
         dstats::Add(dstats::kRefusedSplit);
@@ -901,8 +903,10 @@ void Dxr11CommandList::DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UI
 // the pixel split, its passes DispatchMesh calls.
 void Dxr11CommandList::DrawSplitMesh(UINT x, UINT y, UINT z) {
     if (!x || !y || !z) return;
-    // Over a RayQuery mesh shader's split (0.109.0): both stages at submit.
-    if (m_drawPso->vsStage && m_drawPso->vsStage->mesh) return QueueMeshLoop(x, y, z);
+    // Over a RayQuery mesh shader's split (0.109.0): both stages at submit;
+    // behind an amplification shader (0.117.0), its capture first.
+    if (m_drawPso->vsStage && m_drawPso->vsStage->mesh)
+        return m_drawPso->vsStage->asFed ? QueueMeshAsFed(x, y, z) : QueueMeshLoop(x, y, z);
     auto pend = std::make_shared<Dxr11DrawPend>();
     pend->mesh = true;
     pend->args[0] = x; pend->args[1] = y; pend->args[2] = z;

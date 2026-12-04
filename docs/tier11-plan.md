@@ -468,6 +468,11 @@ helper lanes. Probe first on one pixel shader; decide per stage.
 - d. A payload declared and never read DONE 0.116.0: a stand-in type of its
   declared size (none declared, D3D12 refuses the pipeline). Next: beside a
   RayQuery pixel shader, then the other two-stage combinations.
+- d. Beside a RayQuery pixel shader DONE 0.117.0: the pixel split's passes
+  behind the shim's amplification shader, the key's group the mesh group's
+  place in the draw. Next: a RayQuery amplification shader with a RayQuery
+  mesh or pixel shader, then a RayQuery pixel shader behind an
+  amplification shader.
 - 0.112.0, not a plan step: a RayQuery DXR shader's dispatch (step 4) on a
   GPU-written scene not read yet is deferred to submit instead of refused
   (the intermittent gitest --gpuinst failure).

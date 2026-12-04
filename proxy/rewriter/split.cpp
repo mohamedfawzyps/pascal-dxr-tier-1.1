@@ -1895,13 +1895,26 @@ bool MsKey(const std::string& text0, int row, std::string* out, std::string* why
     if (fi == lines.size()) { *why = "a mesh shader with no function"; return false; }
     size_t at = fi + 1;
     if (at < lines.size() && !lines[at].empty() && lines[at].back() == ':') ++at;
-    const std::vector<std::string> init = {
-        "  %sp.kgx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)",
-        "  %sp.kgy = call i32 @dx.op.groupId.i32(i32 94, i32 1)  ; GroupId(component)",
-        "  %sp.kgz = call i32 @dx.op.groupId.i32(i32 94, i32 2)  ; GroupId(component)",
-        "  %sp.kgh = shl i32 %sp.kgz, 16",
-        "  %sp.kgyz = or i32 %sp.kgy, %sp.kgh" };
-    lines.insert(lines.begin() + at, init.begin(), init.end());
+    // Behind an amplification shader (0.117.0), the part B (or F) asfed.inc
+    // makes: mesh groups under different amplification groups share their
+    // group ids, so the group is its place in the whole draw, %sp.gl, which
+    // its entry block defines from the key.
+    size_t fedAt = lines.size();
+    for (size_t k = 0; k < lines.size() && fedAt == lines.size(); ++k)
+        if (StartsWith(lines[k], "  %sp.gl = add i32 %sp.l4, %sp.kb")) fedAt = k;
+    const bool fed = fedAt < lines.size();
+    if (fed) {
+        const std::vector<std::string> init = { "  %sp.kgx = add i32 %sp.gl, 0", "  %sp.kgyz = add i32 0, 0" };
+        lines.insert(lines.begin() + fedAt + 1, init.begin(), init.end());
+    } else {
+        const std::vector<std::string> init = {
+            "  %sp.kgx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)",
+            "  %sp.kgy = call i32 @dx.op.groupId.i32(i32 94, i32 1)  ; GroupId(component)",
+            "  %sp.kgz = call i32 @dx.op.groupId.i32(i32 94, i32 2)  ; GroupId(component)",
+            "  %sp.kgh = shl i32 %sp.kgz, 16",
+            "  %sp.kgyz = or i32 %sp.kgy, %sp.kgh" };
+        lines.insert(lines.begin() + at, init.begin(), init.end());
+    }
     std::vector<std::string> o2;
     for (const auto& l : lines) {
         o2.push_back(l);
@@ -1925,6 +1938,7 @@ bool MsKey(const std::string& text0, int row, std::string* out, std::string* why
         { "@dx.op.storePrimitiveOutput.i32(",
           "declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32) #RQNW" } };
     for (const auto& kd : decls) {
+        if (fed && kd.first == decls[0].first) continue;
         bool declared = false;
         for (const auto& l : lines)
             if (StartsWith(l, "declare ") && l.find(kd.first) != std::string::npos) declared = true;

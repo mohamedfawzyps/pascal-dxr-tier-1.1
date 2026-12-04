@@ -868,12 +868,20 @@ def ms_key(text, row):
     at = fi + 1
     if lines[at].endswith(':'):
         at += 1
-    lines[at:at] = [
-        '  %sp.kgx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)',
-        '  %sp.kgy = call i32 @dx.op.groupId.i32(i32 94, i32 1)  ; GroupId(component)',
-        '  %sp.kgz = call i32 @dx.op.groupId.i32(i32 94, i32 2)  ; GroupId(component)',
-        '  %sp.kgh = shl i32 %sp.kgz, 16',
-        '  %sp.kgyz = or i32 %sp.kgy, %sp.kgh']
+    # Behind an amplification shader (0.117.0), the part B (or F) asfed.py
+    # makes: mesh groups under different amplification groups share their
+    # group ids, so the group is its place in the whole draw, %sp.gl, which
+    # its entry block defines from the key.
+    fed = [k for k, l in enumerate(lines) if l.startswith('  %sp.gl = add i32 %sp.l4, %sp.kb')]
+    if fed:
+        lines[fed[0] + 1:fed[0] + 1] = ['  %sp.kgx = add i32 %sp.gl, 0', '  %sp.kgyz = add i32 0, 0']
+    else:
+        lines[at:at] = [
+            '  %sp.kgx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)',
+            '  %sp.kgy = call i32 @dx.op.groupId.i32(i32 94, i32 1)  ; GroupId(component)',
+            '  %sp.kgz = call i32 @dx.op.groupId.i32(i32 94, i32 2)  ; GroupId(component)',
+            '  %sp.kgh = shl i32 %sp.kgz, 16',
+            '  %sp.kgyz = or i32 %sp.kgy, %sp.kgh']
     out = []
     for l in lines:
         out.append(l)
@@ -886,9 +894,9 @@ def ms_key(text, row):
                            % (kid, c, v, p))
     lines = out
     adds = []
-    for key, d in (('@dx.op.groupId.i32(', 'declare i32 @dx.op.groupId.i32(i32, i32) #RQNONE'),
-                   ('@dx.op.storePrimitiveOutput.i32(',
-                    'declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32) #RQNW')):
+    for key, d in ((() if fed else (('@dx.op.groupId.i32(', 'declare i32 @dx.op.groupId.i32(i32, i32) #RQNONE'),)) +
+                   (('@dx.op.storePrimitiveOutput.i32(',
+                     'declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32) #RQNW'),)):
         if not any(l.startswith('declare ') and key in l for l in lines):
             adds += ['', '; Function Attrs: ' + _ATTR_TEXT[d.rsplit(' ', 1)[1]], d]
     last = max(k for k, l in enumerate(lines) if l.startswith('declare ') or l == '}')

@@ -165,12 +165,20 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.117.0: PLAN STEP 6 d, A RAYQUERY MESH SHADER BEHIND AN AMPLIFICATION
+SHADER, BESIDE A RAYQUERY PIXEL SHADER.** 0.109.0's two stages with
+0.113.0's capture: the pixel split's passes run behind the shim's
+amplification shader, and the key's group is the mesh group's place in the
+draw (`%sp.gl`): mesh groups under different amplification groups share
+their ids (poison 38 puts the id back, diverges). NEXT: a RayQuery
+amplification shader with a RayQuery mesh or pixel shader, then a RayQuery
+pixel shader behind an amplification shader.
+
 **0.116.0: PLAN STEP 6 d, A PAYLOAD DECLARED AND NEVER READ.** D3D12 itself
 refuses a mesh shader declaring NO payload behind an amplification shader
 (measured: payload sizes differ). Declared and unread, DXC leaves only the
 size in the mesh state: the split stands in that many dwords
-(`%struct.sp_mpay`), then the usual path. Refused by name: beside a RayQuery
-pixel shader. NEXT: that.
+(`%struct.sp_mpay`), then the usual path.
 
 **0.115.0: PLAN STEP 6 d, ITS QUERY IN A LOOP.** The 0.106.0 rounds over the
 draw's mesh groups: A, Q and B in compute, all over A's rounded-up grid,

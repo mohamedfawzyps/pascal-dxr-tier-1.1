@@ -1656,7 +1656,20 @@ else {
         # its stand-in that many dwords.
         @{ f = 'ms_asnopay';    x = @('--as', 'phase6\cases\ms\as_pay.hlsl'); p = @('2', '28', '35', '36'); d = 'a payload declared and never read' },
         @{ f = 'ms_asnopay';    x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect'); p = @('31', '35'); d = 'an indirect DispatchMesh of it' },
-        @{ f = 'ms_asnopayloop'; x = @('--as', 'phase6\cases\ms\as_pay.hlsl'); p = @('6', '35', '36'); d = 'its query in a loop' })
+        @{ f = 'ms_asnopayloop'; x = @('--as', 'phase6\cases\ms\as_pay.hlsl'); p = @('6', '35', '36'); d = 'its query in a loop' },
+        # 0.117.0: beside a RayQuery pixel shader, the pixel split's passes
+        # behind the shim's amplification shader, the key's group the mesh
+        # group's place in the whole draw. Cells overlap across amplification
+        # groups, so =38, the key's group the mesh group's id as without an
+        # amplification shader, collides.
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('2', '28', '32', '33', '35', '36', '37', '38'); d = 'a RayQuery mesh shader behind an amplification shader beside a RayQuery pixel shader' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_ms_loop.hlsl'); p = @('6', '38'); d = 'the pixel shader''s query in a loop' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '35', '38'); d = 'an indirect DispatchMesh of both' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around both' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around both' },
+        @{ f = 'ms_asqpsloop';  x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('6', '30', '35', '38'); d = 'the mesh shader''s query in a loop' },
+        @{ f = 'ms_asqpsloop';  x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '6'); d = 'indirect, the mesh shader''s query in a loop' })
     $k = 0
     foreach ($c in $msCases) {
         $k++

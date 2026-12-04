@@ -24,6 +24,34 @@ not.
 
 ---
 
+## 0.117.0
+
+**Plan step 6 d: a RayQuery mesh shader behind an amplification shader,
+beside a RayQuery pixel shader, is drawn.** Refused by name since 0.113.0.
+
+- Measured first: the shape runs natively on WARP.
+- **Two stages, as 0.109.0's:** the mesh stage's split (0.113.0 to 0.115.0:
+  the capture, the tables, A and the query part over the mesh groups), its
+  scratch buffer at u1, the capture and the shim's amplification shader
+  moved there too. Its part B (or F) is the pixel split's mesh shader, and
+  every pass of the pixel split runs behind the shim's amplification shader
+  in place of the application's, the carrier too.
+- **The key's group is the mesh group's place in the whole draw**
+  (`%sp.gl`, from the key the replay passes), not its group id: mesh
+  groups under different amplification groups share their group ids.
+  Both rewriters, byte-identical.
+- An indirect DispatchMesh captures the amplification grid, as 0.114.0's.
+- **Tests** (WARP through `DXR_TIER11_ASTIER10`), all match WARP's native
+  run: `ms_asqps` (cells overlapping across amplification groups) with
+  `ps_msq`; the pixel shader's query in a loop; indirect; a count buffer;
+  pipeline statistics and occlusion queries around both; `ms_asqpsloop`
+  (the mesh shader's query in a loop), direct and indirect.
+- **Poisons, all diverge:** 2, 28, 32, 33, 35, 36, 37, 6, 30, 31, 11, 25,
+  and the new **38**: the key's group the mesh group's id, as without an
+  amplification shader. It diverges in every case, so the overlap the key
+  has to separate is really there.
+- Rewriter checks 228 of 228. Dispatch suite all pass (0 failures). Escher 845 of 845 byte-identical.
+
 ## 0.116.0
 
 **Plan step 6 d: a RayQuery mesh shader behind an amplification shader that

@@ -290,6 +290,7 @@ bool Dxr11DrawPso::RecordCommandCount(ID3D12GraphicsCommandList4* cl, ID3D12Devi
 struct DrawStages {
     D3D12_SHADER_BYTECODE vs{}, hs{}, ds{}, gs{}, ps{};
     D3D12_SHADER_BYTECODE ms{};   // a mesh shader before the pixel shader (0.108.0)
+    D3D12_SHADER_BYTECODE as{};   // the shim's amplification shader before it (0.117.0)
 };
 struct DrawIn {
     ID3D12RootSignature* rs = nullptr;
@@ -316,6 +317,9 @@ struct PixelOver {
     ID3D12RootSignature* rs = nullptr;
     UINT param = 0, drawParam = 0, vsParam = 0;
     Dxr11DrawPso* vsStage = nullptr;
+    // A mesh stage behind an amplification shader (0.117.0): the shim's own,
+    // replaying its capture, in every pass in place of the application's.
+    D3D12_SHADER_BYTECODE as{};
 };
 
 struct Dxr11DrawMaker {
@@ -457,7 +461,9 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     // primitive (its group and the primitive's index), read as behind a
     // geometry shader; no vertex shader, no instance.
     const bool meshMode = in.ms.pShaderBytecode != nullptr;
-    if (in.as.pShaderBytecode)
+    // Over a RayQuery mesh shader's split behind an amplification shader
+    // (0.117.0): its passes behind the shim's amplification shader.
+    if (in.as.pShaderBytecode && !(over && meshMode && over->as.pShaderBytecode))
         return fail("behind an amplification shader (the next part of plan step 6)");
     if (in.otherStage && !meshMode) return fail("in a mesh pipeline with no mesh shader");
     // Stream output (0.102.0): declared in every pass, written by the last
@@ -555,6 +561,18 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     if (meshMode) {
         char pv[8] = {};
         const int poison = GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) ? std::atoi(pv) : 0;
+        // =38 (0.117.0): behind an amplification shader, the key's group the
+        // mesh group's id as without one, so groups under different
+        // amplification groups collide.
+        if (poison == 38) {
+            std::string o;
+            for (const auto& l : llm::SplitLines(msOut)) {
+                if (l == "  %sp.kgx = add i32 %sp.gl, 0") o += "  %sp.kgx = add i32 %sp.g0, 0\n";
+                else if (l == "  %sp.kgyz = add i32 0, 0") o += "  %sp.kgyz = add i32 %sp.g1, 0\n";
+                else o += l + "\n";
+            }
+            msOut = o;
+        }
         if (poison == 32 || poison == 33) {
             std::string o;
             for (const auto& l : llm::SplitLines(msOut)) {
@@ -687,6 +705,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     DrawStages st;
     if (!meshMode) st.vs = vsb;
     if (meshMode) st.ms = D3D12_SHADER_BYTECODE{ msb.data(), msb.size() };
+    if (meshMode && over) st.as = over->as;
     st.gs = (gsMode || tess) ? D3D12_SHADER_BYTECODE{ gsb.data(), gsb.size() } : in.gs;
     if (tess) {
         st.hs = D3D12_SHADER_BYTECODE{ hsb.data(), hsb.size() };
@@ -724,6 +743,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     // application's vertex shader is the Tier 1.1 one).
     app.vs = over && !meshMode ? D3D12_SHADER_BYTECODE{ vsPlain.data(), vsPlain.size() } : in.vs;
     app.ms = over && meshMode ? D3D12_SHADER_BYTECODE{ vsPlain.data(), vsPlain.size() } : in.ms;
+    if (over && meshMode) app.as = over->as;
     app.hs = in.hs;
     app.ds = in.ds;
     app.gs = in.gs;
@@ -844,6 +864,9 @@ static ID3D12PipelineState* StreamDraw(ID3D12Device5* dev, const D3D12_PIPELINE_
         if (auto* h = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS))) *h = sh.hs;
         if (auto* d = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS))) *d = sh.ds;
         if (auto* m = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS))) *m = sh.ms;
+        // The shim's amplification shader (0.117.0), where one is given.
+        if (sh.as.pShaderBytecode)
+            if (auto* a = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS))) *a = sh.as;
         auto* f = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS));
         if (f) *f = ps;
         if (auto* c = static_cast<D3D12_CACHED_PIPELINE_STATE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)))
@@ -968,9 +991,6 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     const bool both = usesRq(px);
     if (ampQ && both)
         return fail("a RayQuery amplification shader beside a RayQuery pixel shader (the next part of plan step 6)");
-    if (fedAs && both)
-        return fail("a RayQuery mesh shader behind an amplification shader beside a RayQuery pixel shader (the next "
-                    "part of plan step 6)");
     if (!p.rootSignature) return fail("its root signature is only in its shaders, not seen created");
     const D3D12_SHADER_BYTECODE& stage = ampQ ? as : ms;
     std::string text, folded, err;
@@ -998,6 +1018,11 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         if (cpb != s.payBytes)
             return fail("its amplification and mesh shaders' payload types differ in size (" + std::to_string(cpb) +
                         " and " + std::to_string(s.payBytes) + " bytes)");
+        // Beside a RayQuery pixel shader (0.117.0): the mesh stage's scratch
+        // buffer at u1, for the capture and the replay as for its parts.
+        if (both && (!rq::ScratchRegister(std::string(ct), 1, &ct, &err) ||
+                     !rq::ScratchRegister(std::string(rt), 1, &rt, &err)))
+            return fail(err);
         if (!AssembleParts(ct, &capBytes, &err)) return fail("its amplification shader's capture does not assemble: " + err);
         if (!AssembleParts(rt, &replayBytes, &err)) return fail("the shim's amplification shader does not assemble: " + err);
     }
@@ -1138,8 +1163,12 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         // pipeline with this stage's part B (or F) as its mesh shader, on the
         // same root signature. It holds this stage; the application holds its
         // carrier. Its indirect DispatchMesh captures with this stage's
-        // capture pipeline, made below first.
-        HRESULT hc = dev->CreateRootSignature(0, g_groupCountMS, sizeof(g_groupCountMS), IID_PPV_ARGS(&self->meshCountRs));
+        // capture pipeline, made below first. Behind an amplification shader
+        // (0.117.0) the counts are its groups, as below, and every pass of the
+        // pixel stage runs behind the shim's amplification shader.
+        const bool capAs = fedAs;
+        HRESULT hc = capAs ? dev->CreateRootSignature(0, g_groupCountAS, sizeof(g_groupCountAS), IID_PPV_ARGS(&self->meshCountRs))
+                           : dev->CreateRootSignature(0, g_groupCountMS, sizeof(g_groupCountMS), IID_PPV_ARGS(&self->meshCountRs));
         if (FAILED(hc)) return bail("the driver did not create its group count capture's root signature");
         {
             psostream::Stream st;
@@ -1148,7 +1177,13 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
             auto* m = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS));
             if (!r || !m) return bail("its group count capture's stream has no root signature or mesh shader");
             *r = self->meshCountRs;
-            *m = D3D12_SHADER_BYTECODE{ g_groupCountMS, sizeof(g_groupCountMS) };
+            *m = capAs ? D3D12_SHADER_BYTECODE{ g_groupCountASMS, sizeof(g_groupCountASMS) }
+                       : D3D12_SHADER_BYTECODE{ g_groupCountMS, sizeof(g_groupCountMS) };
+            if (capAs) {
+                auto* a = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS));
+                if (!a) return bail("its group count capture's stream has no amplification shader");
+                *a = D3D12_SHADER_BYTECODE{ g_groupCountAS, sizeof(g_groupCountAS) };
+            }
             if (auto* ps = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS))) *ps = {};
             if (auto* c = static_cast<D3D12_CACHED_PIPELINE_STATE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)))
                 *c = {};
@@ -1163,13 +1198,15 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         over.drawParam = self->drawParam;
         over.vsParam = vsParam;
         over.vsStage = self;
+        if (fedAs) over.as = D3D12_SHADER_BYTECODE{ replayBytes.data(), replayBytes.size() };
         std::string pwhy;
         ID3D12PipelineState* carrier = StreamDraw(dev, desc, &pwhy, &over);
         self->Release();
         if (!carrier) return fail("its pixel shader: " + pwhy);
-        ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh shader SPLIT at its query beside a RayQuery pixel shader: %u "
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh shader SPLIT at its query%s beside a RayQuery pixel shader: %u "
                  "dwords a thread (%u values stored), %u a group, numthreads(%u,%u,%u)%s; the pixel shader split over "
-                 "its part after the query\n", s.K, s.stored, s.G, s.threads[0], s.threads[1], s.threads[2],
+                 "its part after the query\n", fedAs ? " behind an amplification shader, its payload captured," : "",
+                 s.K, s.stored, s.G, s.threads[0], s.threads[1], s.threads[2],
                  s.loops ? ", in a loop: rounds at submit, then part F" : "");
         return carrier;
     }
