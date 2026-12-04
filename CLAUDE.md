@@ -165,11 +165,17 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.116.0: PLAN STEP 6 d, A PAYLOAD DECLARED AND NEVER READ.** D3D12 itself
+refuses a mesh shader declaring NO payload behind an amplification shader
+(measured: payload sizes differ). Declared and unread, DXC leaves only the
+size in the mesh state: the split stands in that many dwords
+(`%struct.sp_mpay`), then the usual path. Refused by name: beside a RayQuery
+pixel shader. NEXT: that.
+
 **0.115.0: PLAN STEP 6 d, ITS QUERY IN A LOOP.** The 0.106.0 rounds over the
 draw's mesh groups: A, Q and B in compute, all over A's rounded-up grid,
 each leaving past N, their ids and payload from the tables; part F behind
-the shim's amplification shader, found by the key. Both rewriters. Refused
-by name: no payload read, beside a RayQuery pixel shader. NEXT: those.
+the shim's amplification shader, found by the key. Both rewriters.
 
 **0.114.0: PLAN STEP 6 d, ITS INDIRECT DispatchMesh.** Each command's grid
 is the amplification shader's, captured as 0.107.0's are (the 0.110.0 shim

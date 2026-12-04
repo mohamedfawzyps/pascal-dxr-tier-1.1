@@ -148,6 +148,28 @@ def mesh_payload(text):
     return m.group(1) if m else None
 
 
+# A payload a mesh shader declares and never reads (0.116.0): DXC leaves no
+# getMeshPayload and no type for it, only its size in the mesh state, which
+# D3D12 holds to the amplification shader's. It stands as this many dwords.
+UNREAD = '%struct.sp_mpay'
+
+
+def declared_payload(text):
+    """The payload bytes a mesh shader's mesh state declares (0 for none)."""
+    nid, f = _state(text, 9)
+    return int(f[4].split()[1])
+
+
+def with_unread(text, pb):
+    """`text` with the stand-in type of an unread payload of `pb` bytes."""
+    if pb % 4:
+        raise Unsupported('a mesh shader declaring a payload of %d bytes it never reads, not whole dwords' % pb)
+    lines = text.split('\n')
+    last = max(k for k, l in enumerate(lines) if re.match(r'^%[\w.$"<>-]+ = type ', l))
+    lines.insert(last + 1, '%s = type { [%d x i32] }' % (UNREAD, pb // 4))
+    return '\n'.join(lines)
+
+
 def _sm66(text):
     """Shader Model 6.6 or later, of any kind of shader."""
     m = re.search(r'^!\d+ = !\{!"\w+", i32 (\d+), i32 (\d+)\}', text, re.M)

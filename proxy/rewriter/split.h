@@ -89,6 +89,10 @@ bool ScratchRegister(const std::string& text, int reg, std::string* out, std::st
 // shim's amplification shader dispatching each captured grid again with the
 // key after the payload. *pb: the payload's bytes.
 bool AsFedMeshPayload(const std::string& text, std::string* type);
+// 0.116.0: a payload declared and never read, its bytes and its stand-in.
+extern const char* const kUnreadPay;
+unsigned AsFedDeclaredPayload(const std::string& text);
+bool AsFedWithUnread(const std::string& text, unsigned pb, std::string* out, std::string* why);
 bool AsFedCompute(const std::string& text, const std::string& ptype, unsigned K, unsigned NT, unsigned G,
                   bool guard, std::string* out, std::string* why);
 bool AsFedMesh(const std::string& text, const std::string& ptype, std::string* out, unsigned* pb, std::string* why);

@@ -982,8 +982,8 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     if (!s.mesh || s.amp != ampQ)
         return fail(ampQ ? "the split did not take it for an amplification shader" : "the split did not take it for a mesh shader");
     if (fedAs && !s.asFed)
-        return fail("a RayQuery mesh shader behind an amplification shader that reads no payload (the next part of "
-                    "plan step 6)");
+        return fail("a RayQuery mesh shader declaring no payload behind an amplification shader (D3D12 refuses that "
+                    "pipeline too: the payload sizes differ)");
     // The amplification shader's capture and the shim's own (0.113.0).
     std::vector<uint8_t> capBytes, replayBytes;
     if (fedAs) {

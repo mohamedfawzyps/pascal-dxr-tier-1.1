@@ -24,6 +24,34 @@ not.
 
 ---
 
+## 0.116.0
+
+**Plan step 6 d: a RayQuery mesh shader behind an amplification shader that
+declares the payload and never reads it is drawn.** Refused by name in
+0.113.0 as "reads no payload".
+
+- **Measured first, on WARP natively:** a mesh shader declaring NO payload
+  behind an amplification shader with one is refused by D3D12 itself
+  (`CreatePipelineState` E_INVALIDARG: the payload sizes differ). So the
+  real case is a payload declared and unread.
+- **In that case DXC leaves no getMeshPayload and no type for it**, only
+  the size in the mesh state, which D3D12 holds to the amplification
+  shader's. The split stands in a type of that many dwords
+  (`%struct.sp_mpay`, `with_unread` / `AsFedWithUnread`). Everything else
+  is the 0.113.0 to 0.115.0 path: the capture, the tables, part B (or F)
+  behind the shim's amplification shader, finding its group from the key.
+  Both rewriters, byte-identical.
+- The undeclared case stays refused by name, worded as the pipeline D3D12
+  refuses too.
+- **Tests** (WARP through `DXR_TIER11_ASTIER10`), all match WARP's native run:
+  - `ms_asnopay` behind `as_pay`, its ray from its group id alone;
+  - the same, indirect;
+  - `ms_asnopayloop`, its query in a loop.
+- **Poisons, all diverge:** 2, 28, 31, 35, 36 and 6.
+- **Still refused by name:** a RayQuery mesh shader behind an amplification
+  shader beside a RayQuery pixel shader.
+- Rewriter checks 224 of 224. Dispatch suite all pass, 0 failures. Escher 845 of 845 byte-identical.
+
 ## 0.115.0
 
 **Plan step 6 d: a RayQuery mesh shader behind an amplification shader,

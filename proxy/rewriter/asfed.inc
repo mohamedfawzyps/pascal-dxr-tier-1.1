@@ -357,6 +357,32 @@ std::string AfWithResources(const std::string& text0) {
 
 }  // namespace
 
+// A payload a mesh shader declares and never reads (0.116.0): only its size
+// in the mesh state, which D3D12 holds to the amplification shader's. It
+// stands as this many dwords.
+const char* const kUnreadPay = "%struct.sp_mpay";
+
+unsigned AsFedDeclaredPayload(const std::string& text) {
+    int nid = -1;
+    std::vector<std::string> f;
+    if (!AfState(text, 9, &nid, &f) || f.size() < 5) return 0;
+    return (unsigned)std::stoul(Field2(f[4]));
+}
+
+bool AsFedWithUnread(const std::string& text, unsigned pb, std::string* out, std::string* why) {
+    if (pb % 4) {
+        *why = "a mesh shader declaring a payload of " + std::to_string(pb) + " bytes it never reads, not whole dwords";
+        return false;
+    }
+    auto lines = llm::SplitLines(text);
+    int last = -1;
+    for (size_t k = 0; k < lines.size(); ++k)
+        if (AfIsType(lines[k])) last = (int)k;
+    lines.insert(lines.begin() + last + 1, std::string(kUnreadPay) + " = type { [" + std::to_string(pb / 4) + " x i32] }");
+    *out = Join(lines);
+    return true;
+}
+
 bool AsFedMeshPayload(const std::string& text, std::string* type) {
     static const std::regex k(R"RX(= call (%[\w.$-]+)\* @dx\.op\.getMeshPayload\.[\w.$-]+\(i32 170\))RX");
     std::smatch m;

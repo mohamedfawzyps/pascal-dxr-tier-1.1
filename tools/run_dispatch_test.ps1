@@ -1651,7 +1651,12 @@ else {
         @{ f = 'ms_asqloop_sm66'; x = @('--as', 'phase6\cases\ms\as_pay_sm66.hlsl'); p = @('6', '35'); d = 'the same at Shader Model 6.6' },
         @{ f = 'ms_asqloop';    x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect'); p = @('31', '6'); d = 'an indirect DispatchMesh of it' },
         @{ f = 'ms_asqloop';    x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--count', '--query', 'occ'); p = @('11'); d = 'a count buffer and an occlusion query' },
-        @{ f = 'ms_asqloopbig'; x = @('--as', 'phase6\cases\ms\as_paybig.hlsl'); p = @('6', '36'); d = '81920 mesh groups in rounds' })
+        @{ f = 'ms_asqloopbig'; x = @('--as', 'phase6\cases\ms\as_paybig.hlsl'); p = @('6', '36'); d = '81920 mesh groups in rounds' },
+        # 0.116.0: a mesh shader declaring the payload and never reading it,
+        # its stand-in that many dwords.
+        @{ f = 'ms_asnopay';    x = @('--as', 'phase6\cases\ms\as_pay.hlsl'); p = @('2', '28', '35', '36'); d = 'a payload declared and never read' },
+        @{ f = 'ms_asnopay';    x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect'); p = @('31', '35'); d = 'an indirect DispatchMesh of it' },
+        @{ f = 'ms_asnopayloop'; x = @('--as', 'phase6\cases\ms\as_pay.hlsl'); p = @('6', '35', '36'); d = 'its query in a loop' })
     $k = 0
     foreach ($c in $msCases) {
         $k++
@@ -1690,10 +1695,10 @@ else {
         Remove-Item env:DXR_TIER11_ASTIER10
         Remove-Item $a, "$a.q", "$a.u", $b, "$b.q", "$b.u", $mlog -ErrorAction SilentlyContinue
     }
-    # Refused by name (0.113.0), shown reached: a mesh shader behind an
-    # amplification shader reading no payload.
+    # Refused by name, shown reached: a mesh shader declaring no payload
+    # behind an amplification shader, which D3D12 refuses too (0.116.0).
     foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
-                        w = 'behind an amplification shader that reads no payload' })) {
+                        w = 'declaring no payload behind an amplification shader' })) {
         $mlog = 'ms_refuse.log'
         Remove-Item $mlog -ErrorAction SilentlyContinue
         $env:DXR_TIER11_ASTIER10 = '1'

@@ -1483,6 +1483,15 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         cs = _sink_mesh_ops(cs)
         a, q, b, info = split(cs, tightened, vsrows, gs, tess)
         ptype = asfed.mesh_payload(cs)
+        if not ptype:
+            # A payload it declares and never reads (0.116.0): behind an
+            # amplification shader all the same.
+            pb = asfed.declared_payload(text)
+            if pb:
+                ptype = asfed.UNREAD
+                a, q, b = (asfed.with_unread(t, pb) for t in (a, q, b))
+                if 'f' in info:
+                    info['f'] = asfed.with_unread(info['f'], pb)
         if info.get('loop'):
             # The query in a loop (0.106.0): A, Q and B compute shaders run in
             # rounds, logging every mesh op; part F, the mesh shader, writes

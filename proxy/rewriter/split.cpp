@@ -780,7 +780,32 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
     if (!r.ok) return r;
     static const std::regex kOp(R"RX(@dx\.op\.[\w.]+\(i32 (\d+))RX");
     std::string ptype;
-    const bool fed = AsFedMeshPayload(cs, &ptype);
+    bool fed = AsFedMeshPayload(cs, &ptype);
+    if (!fed) {
+        // A payload it declares and never reads (0.116.0): behind an
+        // amplification shader all the same.
+        const unsigned pb = AsFedDeclaredPayload(text);
+        if (pb) {
+            fed = true;
+            ptype = kUnreadPay;
+            for (std::string* t : { &r.a, &r.q, &r.b }) {
+                std::string o;
+                if (!AsFedWithUnread(*t, pb, &o, &r.error)) {
+                    r.ok = false;
+                    return r;
+                }
+                *t = o;
+            }
+            if (!r.f.empty()) {
+                std::string o;
+                if (!AsFedWithUnread(r.f, pb, &o, &r.error)) {
+                    r.ok = false;
+                    return r;
+                }
+                r.f = o;
+            }
+        }
+    }
     if (r.loops) {
         // The query in a loop (0.106.0): A, Q and B compute shaders run in
         // rounds, logging every mesh op; part F, the mesh shader, writes them

@@ -1169,7 +1169,9 @@ def main():
               'ms_asq', 'ms_asq_sm66', 'ms_asqgs', 'ms_asq64',
               # 0.115.0: and its query in a loop, A, Q and B compute, F behind
               # the replay.
-              'ms_asqloop', 'ms_asqloop_sm66'):
+              'ms_asqloop', 'ms_asqloop_sm66',
+              # 0.116.0: a payload declared and never read.
+              'ms_asnopay', 'ms_asnopayloop'):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if os.path.isfile(path):
             ok.append(split_checks(f, path))
