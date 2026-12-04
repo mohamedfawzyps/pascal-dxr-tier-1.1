@@ -4217,6 +4217,13 @@ the lowered version on the 1070. No RTX card needed.
 it the shim stands aside and the comparison is the unmodified path against
 itself, which passes and means nothing. It warns if DXC is not there.
 
+Per step (decided 2026-12-04): `.\tools\run_dispatch_test.ps1 -Only ms` runs
+one section (compute, ps, ms; `-Match <regex>` narrows to cases) and says
+PARTIAL RUN on its last line; the full suite every third step and before any
+game run. `.\tools\escher_cmp.ps1` holds `phase5out\dxrw.exe` against the
+outputs kept in `phase5out\escher-ref` (`-Seed` makes them, `-Accept` takes an
+intended change), only when a step changes the rewriter.
+
 Phase 5 has its own end-to-end check, `.\tools\run_rewriter_test.ps1`:
 lower each pattern with the rewriter, assemble and sign with `dxilrt`, run on
 the 1070, diff against WARP. It also runs the refusal tests, because an

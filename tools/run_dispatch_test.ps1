@@ -13,10 +13,34 @@
 # WARP running the same shader natively is the oracle, every run.
 #
 #   .\tools\run_dispatch_test.ps1
+#   .\tools\run_dispatch_test.ps1 -Only ms            one section
+#   .\tools\run_dispatch_test.ps1 -Only ms -Match 'ms_asq'   and some of its cases
+#
+# A partial run says so on its last line: it is not the suite.
+
+param(
+    # Only these sections: compute (raytest and gitest), ps (pstest: pixel,
+    # vertex, geometry and tessellation stages), ms (mesh and amplification).
+    [string[]]$Only = @(),
+    # Within them only the cases whose name or arguments match this regex,
+    # and none of the checks tied to no one case.
+    [string]$Match = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
+# -Only, split on commas too (powershell -File passes one string).
+$Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$known = @('compute', 'ps', 'ms')
+foreach ($s in $Only) { if ($known -notcontains $s) { Write-Host "unknown section '$s'; sections: $($known -join ', ')"; Pop-Location; exit 1 } }
+function Use-Section($s) { (-not $Only.Count) -or ($Only -contains $s) }
+# The cases of a list whose description (made by $key) matches -Match.
+function Select-Cases($list, $key) {
+    if (-not $Match) { return $list }
+    return @($list | Where-Object { (& $key $_) -match $Match })
+}
+
 
 if (-not (Test-Path '.\d3d12.dll')) {
     Write-Host 'd3d12.dll missing; run build_proxy.bat first.'
@@ -546,7 +570,11 @@ $cases = @(
 )
 
 $failed = 0
+if (Use-Section 'compute') {
+# Sections are not indented, to keep the history readable: each "if"
+# opened for -Only or -Match closes at a comment naming it.
 $env:DXR_TIER11 = '1'
+$cases = Select-Cases $cases { param($c) (@($c.name) + $c.extra) -join ' ' }
 foreach ($c in $cases) {
     $n = $c.name
     Write-Host ''
@@ -582,6 +610,8 @@ foreach ($c in $cases) {
     Remove-Item $a, $b -ErrorAction SilentlyContinue
 }
 $env:DXR_TIER11 = ''
+# The checks below are each tied to no one case: skipped under -Match.
+if (-not $Match) {
 
 # Tier 1.1 is ON by default now: a proxy DLL only sits beside an executable
 # because somebody put it there, and that is the opt-in. What has to be proven
@@ -1148,7 +1178,10 @@ $gi = & .\gitest.exe --deserialize --gpuinst 2>&1
 Remove-Item env:DXR_TIER11_DECODE_POISON
 if ($gi -match 'DIVERGE') { Write-Host '  gitest --deserialize --gpuinst : diverges poisoned' }
 else { Write-Host '  NOT SENSITIVE: gitest --deserialize matched with the decode poisoned'; $failed++ }
+} # -Match
+} # section compute
 
+if ((Use-Section 'ps') -or (Use-Section 'ms')) {
 # Plan step 6 (0.91.0): a RayQuery PIXEL shader, split across its draw. pstest
 # draws three overlapping triangles (overdraw passing the depth test, and one
 # behind drawn last) with the case's pixel shader: natively on WARP, through
@@ -1453,11 +1486,13 @@ else {
            d = 'a RayQuery vertex shader before a counting geometry shader' })
     # 0.96.0: modules made by hand (phase6\cases\hand), DXIL DXC does not emit,
     # assembled and signed here; pstest takes the container on both sides.
+    if (Use-Section 'ps') {
     foreach ($h in Get-ChildItem phase6\cases\hand\*.ll) {
         $said = & .\phase5out\dxilrt.exe asm $h.FullName ($h.FullName -replace '\.ll$', '.dxil') 2>&1 | Out-String
         if ($said -notmatch 'validated and signed ok') { Write-Host "  FAIL: $($h.Name) does not assemble"; $failed++ }
     }
     $k = 0
+    $psCases = Select-Cases $psCases { param($c) (@($c.n, $c.v, $c.f) + $c.x) -join ' ' }
     foreach ($c in $psCases) {
         $k++
         $a = "ps_${k}_a.bin"; $b = "ps_${k}_b.bin"
@@ -1527,6 +1562,8 @@ else {
         }
         Remove-Item $a, "$a.so", "$a.q", "$a.u", $b, "$b.so", "$b.q", "$b.u" -ErrorAction SilentlyContinue
     }
+    } # section ps
+    if (Use-Section 'ms') {
     # 0.104.0: RayQuery MESH shaders (pstest --ms, DispatchMesh). No Tier 1.0
     # card here has mesh shaders (the 1070's MeshShaderTier is 0), so the shim
     # treats WARP as Tier 1.0 (DXR_TIER11_ASTIER10, environment only) and is
@@ -1671,6 +1708,7 @@ else {
         @{ f = 'ms_asqpsloop';  x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('6', '30', '35', '38'); d = 'the mesh shader''s query in a loop' },
         @{ f = 'ms_asqpsloop';  x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '6'); d = 'indirect, the mesh shader''s query in a loop' })
     $k = 0
+    $msCases = Select-Cases $msCases { param($c) (@($c.f) + $c.x) -join ' ' }
     foreach ($c in $msCases) {
         $k++
         $a = "ms_${k}_a.bin"; $b = "ms_${k}_b.bin"; $mlog = "ms_${k}.log"
@@ -1708,6 +1746,7 @@ else {
         Remove-Item env:DXR_TIER11_ASTIER10
         Remove-Item $a, "$a.q", "$a.u", $b, "$b.q", "$b.u", $mlog -ErrorAction SilentlyContinue
     }
+    if (-not $Match) {
     # Refused by name, shown reached: a mesh shader declaring no payload
     # behind an amplification shader, which D3D12 refuses too (0.116.0).
     foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
@@ -1723,10 +1762,16 @@ else {
         else { Write-Host "  REFUSAL NOT LOGGED: $($r.w)"; $failed++ }
         Remove-Item $mlog, ms_refuse.bin, ms_refuse.bin.q, ms_refuse.bin.u -ErrorAction SilentlyContinue
     }
+    } # -Match
+    } # section ms
     $env:DXR_TIER11 = ''
 }
+} # sections ps and ms
 
 Write-Host ''
+if ($Only.Count -or $Match) {
+    Write-Host "PARTIAL RUN, NOT THE SUITE: sections $(if ($Only.Count) { $Only -join ', ' } else { 'all' })$(if ($Match) { ", cases matching '$Match'" })."
+}
 if ($failed -eq 0) {
     Write-Host 'DISPATCH PATH: RayQuery compute shaders run on the 1070 and match WARP.'
 } else {
