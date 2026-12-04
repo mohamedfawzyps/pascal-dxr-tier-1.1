@@ -526,6 +526,21 @@ def as_capture(text):
     return sp._module(text, fn, body, sm66), lay.size
 
 
+def as_capture_part(text):
+    """Part B of a RayQuery amplification shader's split (0.118.0, its query
+    not in a loop) as the capture in front of a split RayQuery mesh shader:
+    its own scratch buffer moved to u1 and its handle renamed (%sp.sh, at 6.6
+    %sp.shb), then the capture of as_capture, which takes u0."""
+    import split as sp
+    if not re.search(r'^!\d+ = !\{!"as", i32 \d+, i32 \d+\}', text, re.M):
+        raise Unsupported('the part after the amplification shader\'s query is not an amplification shader')
+    text = sp.scratch_reg(text, 1)
+    if re.search(r'%sp\.shb?(?![\w.$-])', text):
+        raise Unsupported('the part after the amplification shader\'s query already names %sp.sh')
+    text = re.sub(r'%sp\.(hb?)(?![\w.$-])', lambda m: '%sp.s' + m.group(1), text)
+    return as_capture(text)
+
+
 def as_replay(text, K, NT, G):
     """An amplification shader of the shim's over the application's grid:
     each group's captured mesh grid dispatched again, its payload the

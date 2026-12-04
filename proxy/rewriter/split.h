@@ -97,6 +97,7 @@ bool AsFedCompute(const std::string& text, const std::string& ptype, unsigned K,
                   bool guard, std::string* out, std::string* why);
 bool AsFedMesh(const std::string& text, const std::string& ptype, std::string* out, unsigned* pb, std::string* why);
 bool AsCapture(const std::string& text, std::string* out, unsigned* pb, std::string* why);
+bool AsCapturePart(const std::string& text, std::string* out, unsigned* pb, std::string* why);
 bool AsReplay(const std::string& text, unsigned K, unsigned NT, unsigned G, std::string* out, unsigned* pb,
               std::string* why);
 

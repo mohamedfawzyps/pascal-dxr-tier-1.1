@@ -165,6 +165,16 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.118.0: PLAN STEP 6 d, A RAYQUERY AMPLIFICATION SHADER IN FRONT OF A
+RAYQUERY MESH SHADER.** The amplification shader split as 0.110.0's (its
+scratch at u1), its A and query in compute over its groups; its part B
+turned into 0.113.0's capture (`as_capture_part`), after which the mesh
+split runs as behind a plain amplification shader. Poisons 39 and 40 (its A,
+its query) diverge. Checked per the new routine: ms section only. NEXT, each
+refused by name: its query in a loop, the pair indirect, a RayQuery
+amplification shader beside a RayQuery pixel shader; then a RayQuery pixel
+shader behind an amplification shader.
+
 **0.117.0: PLAN STEP 6 d, A RAYQUERY MESH SHADER BEHIND AN AMPLIFICATION
 SHADER, BESIDE A RAYQUERY PIXEL SHADER.** 0.109.0's two stages with
 0.113.0's capture: the pixel split's passes run behind the shim's

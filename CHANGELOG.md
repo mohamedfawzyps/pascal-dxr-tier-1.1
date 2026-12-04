@@ -24,6 +24,37 @@ not.
 
 ---
 
+## 0.118.0
+
+**Plan step 6 d: a RayQuery amplification shader in front of a RayQuery
+mesh shader is drawn.** Refused by name since 0.110.0.
+
+- Measured first: the shape runs natively on WARP (`as_rqpay` in front of
+  `ms_asq`).
+- **Two stages, the amplification shader's split feeding the mesh
+  shader's.** The amplification shader is split as 0.110.0 splits one
+  alone, its scratch buffer at u1: its part A and query part run as compute
+  over its groups. Its part B, which would dispatch the mesh groups, is
+  turned into the capture instead (`as_capture_part` / `AsCapturePart`: its
+  scratch handle moved to u1 and renamed, then 0.113.0's capture at u0).
+  From the capture on, the mesh shader's split runs as behind a plain
+  amplification shader (0.113.0, 0.115.0). Both rewriters, byte-identical.
+- **Tests** (WARP through `DXR_TIER11_ASTIER10`), all match WARP's native
+  run: `ms_asq` and `ms_asq_sm66` in front of `as_rqpay` (each thread's
+  payload and the grid's height from the queries, the base saved across
+  the query); the mesh shader's query in a loop; pipeline statistics and
+  occlusion queries around both.
+- **Poisons, all diverge:** the new **39** (no part A of the amplification
+  shader) and **40** (no query part of it), 34 (its capture never copies the
+  saved base back in), and the mesh stage's 2, 28, 35, 36, 37, 6, 25.
+- **Refused by name, each shown reached, NEXT in order:** the amplification
+  shader's query in a loop, an indirect DispatchMesh of the pair, and a
+  RayQuery amplification shader beside a RayQuery pixel shader.
+- Checks, per the per-step routine: rewriter checks all pass (4 new);
+  dispatch suite section ms only (84 cases, 162 poisons, 4 refusals), not
+  the full suite; Escher 845 of 845 byte-identical against the kept
+  reference.
+
 ## 0.117.0
 
 **Plan step 6 d: a RayQuery mesh shader behind an amplification shader,

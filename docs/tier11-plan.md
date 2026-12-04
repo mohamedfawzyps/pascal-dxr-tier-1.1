@@ -473,6 +473,12 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   place in the draw. Next: a RayQuery amplification shader with a RayQuery
   mesh or pixel shader, then a RayQuery pixel shader behind an
   amplification shader.
+- d. RayQuery amplification shader in front of a RayQuery mesh shader DONE
+  0.118.0: the amplification shader's split (scratch at u1) with its part B
+  as the capture, then the mesh split as behind a plain one. Next, refused
+  by name: its query in a loop, the pair indirect, a RayQuery amplification
+  shader beside a RayQuery pixel shader; then a RayQuery pixel shader behind
+  an amplification shader.
 - 0.112.0, not a plan step: a RayQuery DXR shader's dispatch (step 4) on a
   GPU-written scene not read yet is deferred to submit instead of refused
   (the intermittent gitest --gpuinst failure).

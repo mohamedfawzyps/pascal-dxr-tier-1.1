@@ -747,6 +747,49 @@ bool AsCapture(const std::string& text0, std::string* out, unsigned* pb, std::st
     return true;
 }
 
+// Part B of a RayQuery amplification shader's split (0.118.0, its query not
+// in a loop) as the capture in front of a split RayQuery mesh shader: its own
+// scratch buffer moved to u1 and its handle renamed (%sp.sh, at 6.6
+// %sp.shb), then AsCapture's capture, which takes u0.
+bool AsCapturePart(const std::string& text0, std::string* out, unsigned* pb, std::string* why) {
+    static const std::regex kAs(R"RX(^!\d+ = !\{!"as", i32 \d+, i32 \d+\})RX");
+    bool amp = false;
+    for (const auto& l : llm::SplitLines(text0))
+        if (std::regex_search(l, kAs)) { amp = true; break; }
+    if (!amp) {
+        *why = "the part after the amplification shader's query is not an amplification shader";
+        return false;
+    }
+    std::string text;
+    if (!ScratchRegister(text0, 1, &text, why)) return false;
+    auto nameEnd = [&](size_t at) {
+        return at >= text.size() || !(std::isalnum((unsigned char)text[at]) || text[at] == '_' || text[at] == '.' ||
+                                      text[at] == '$' || text[at] == '-');
+    };
+    for (size_t at = text.find("%sp.sh"); at != std::string::npos; at = text.find("%sp.sh", at + 1))
+        if (nameEnd(at + 6) || (text[at + 6] == 'b' && nameEnd(at + 7)))
+        {
+            *why = "the part after the amplification shader's query already names %sp.sh";
+            return false;
+        }
+    std::string r;
+    r.reserve(text.size() + 64);
+    for (size_t at = 0;;) {
+        const size_t h = text.find("%sp.h", at);
+        if (h == std::string::npos) { r.append(text, at, std::string::npos); break; }
+        r.append(text, at, h - at);
+        const bool plain = nameEnd(h + 5), b = !plain && text[h + 5] == 'b' && nameEnd(h + 6);
+        if (plain || b) {
+            r += b ? "%sp.shb" : "%sp.sh";
+            at = h + (b ? 6 : 5);
+        } else {
+            r += "%sp.h";
+            at = h + 5;
+        }
+    }
+    return AsCapture(r, out, pb, why);
+}
+
 bool AsReplay(const std::string& text0, unsigned K, unsigned NT, unsigned G, std::string* out, unsigned* pb,
               std::string* why) {
     const std::string text = AfWithResources(text0);

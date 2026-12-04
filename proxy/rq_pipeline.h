@@ -436,6 +436,15 @@ public:
     bool asFed = false;
     ID3D12PipelineState* asCapture = nullptr;
     UINT payBytes = 0;
+    // And a RayQuery amplification shader in front of it (0.118.0): split too,
+    // its part A (asA) and query part (asQ) compute over the amplification
+    // grid, its scratch buffer at u1 (root parameter asParam), asK and asG
+    // its dwords a thread and a group, asNT its threads; asCapture is then its
+    // part B as the capture, reading that scratch buffer.
+    ID3D12PipelineState* asA = nullptr;
+    ID3D12PipelineState* asQCarrier = nullptr;
+    Dxr11RayQueryPso* asQ = nullptr;        // owned by asQCarrier
+    UINT asParam = 0, asK = 0, asG = 0, asNT = 0;
     // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): this
     // object is the pixel stage, its vertex shader the vertex stage's part B
     // (or F), and `vsStage` the vertex stage (passes 0 and 1, Q, B's rounds;

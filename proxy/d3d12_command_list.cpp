@@ -658,6 +658,16 @@ void Dxr11CommandList::QueueMeshAsFed(UINT x, UINT y, UINT z) {
             readback.Reset();
     }
     if (!cap || !readback) return refuse("its capture buffer could not be created");
+    // A RayQuery amplification shader in front (0.118.0): its split's own
+    // scratch buffer, at u1, as a RayQuery amplification shader's alone
+    // (0.110.0).
+    ID3D12Resource* asScratch = nullptr;
+    if (dp->asA) {
+        const UINT64 abytes = 32 + groupsA * ((UINT64)dp->asNT * dp->asK + dp->asG) * 4;
+        if (abytes > 0xFFFFFFF0ull) return refuse("its amplification shader's scratch buffer would pass 4 GB");
+        asScratch = dp->Scratch(dev, abytes, this);
+        if (!asScratch) return refuse("its amplification shader's scratch buffer could not be created");
+    }
     // The graphics bindings as compute ones, on the extended signature.
     Dxr11Bindings ext;
     ext.rootSig = dp->rs;
@@ -668,11 +678,36 @@ void Dxr11CommandList::QueueMeshAsFed(UINT x, UINT y, UINT z) {
     u.kind = Dxr11RootParam::UAV;
     u.address = cap->GetGPUVirtualAddress();
     ext.roots[dp->param] = u;
+    if (asScratch) {
+        Dxr11RootParam ua;
+        ua.kind = Dxr11RootParam::UAV;
+        ua.address = asScratch->GetGPUVirtualAddress();
+        ext.roots[dp->asParam] = ua;
+    }
     SuspendQueries(m_real);
     const Dxr11Bindings app = m_bindings;
     m_bindings = ext;
     const UINT hdr[4] = { x, y, z, 0 };
     SplitHeader(m_real, cap, 4, hdr);
+    if (asScratch) {
+        // Its part A and its query part over its groups, as DispatchMeshSplit
+        // runs them; then the capture is its part B. DXR_TIER11_SPLITPOISON,
+        // for the suite: =39 no part A, =40 no query part.
+        const UINT ahdr[5] = { x, y, z, 0, 0 };
+        SplitHeader(m_real, asScratch, 5, ahdr);
+        ext.Replay(m_real);
+        m_real->SetPipelineState(dp->asA);
+        if (SplitPoison() != 39) m_real->Dispatch(x, y, z);
+        SplitUavBarrier(m_real);
+        Dxr11RayQueryPso* const appRq = m_rqPso;
+        m_rqPso = dp->asQ;
+        if (SplitPoison() != 40) DispatchLowered(x, y, z);
+        m_rqPso = appRq;
+        m_bindings = ext;
+        WorkBarrier();   // a query part deferred to submit: the capture in the segment after it
+        SplitUavBarrier(m_real);
+        gpuhold::Use(asScratch, this);
+    }
     ext.Replay(m_real);
     m_real->SetPipelineState(dp->asCapture);
     m_real->Dispatch(x, y, z);
@@ -967,6 +1002,12 @@ void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
         return RefuseDraw("an indirect DispatchMesh with no device or allocator (was Reset called?)");
     if (maxCount > (1u << 20)) return RefuseDraw("an indirect DispatchMesh of more than 1048576 commands");
     if (!stride) stride = (UINT)sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
+    // Its amplification shader a RayQuery one too (0.118.0): split at its
+    // query, which at submit needs the lowered dispatch a list of the shim's
+    // cannot make yet.
+    if (dp->asA)
+        return RefuseDraw("an indirect DispatchMesh of a RayQuery amplification shader in front of a RayQuery mesh "
+                          "shader (the next part of plan step 6)");
     Microsoft::WRL::ComPtr<ID3D12Resource> counts, readback;
     std::string why;
     SuspendQueries(m_real);

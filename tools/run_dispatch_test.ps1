@@ -1706,7 +1706,16 @@ else {
         @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around both' },
         @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around both' },
         @{ f = 'ms_asqpsloop';  x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('6', '30', '35', '38'); d = 'the mesh shader''s query in a loop' },
-        @{ f = 'ms_asqpsloop';  x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '6'); d = 'indirect, the mesh shader''s query in a loop' })
+        @{ f = 'ms_asqpsloop';  x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '6'); d = 'indirect, the mesh shader''s query in a loop' },
+        # 0.118.0: a RayQuery amplification shader in front of a RayQuery mesh
+        # shader: its A and query compute over its groups, its part B the
+        # capture. =39 runs no A of it, =40 no query part of it; =34 its B
+        # (the capture) never copies the base saved across its query back in.
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl'); p = @('39', '40', '34', '2', '28', '35', '36', '37'); d = 'a RayQuery amplification shader in front of a RayQuery mesh shader' },
+        @{ f = 'ms_asq_sm66';   x = @('--as', 'phase6\cases\ms\as_rqpay_sm66.hlsl'); p = @('40', '35'); d = 'the same at Shader Model 6.6' },
+        @{ f = 'ms_asqloop';    x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl'); p = @('6', '39', '40'); d = 'the mesh shader''s query in a loop' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--query', 'stats'); p = @('25', '40'); d = 'pipeline statistics around both' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around both' })
     $k = 0
     $msCases = Select-Cases $msCases { param($c) (@($c.f) + $c.x) -join ' ' }
     foreach ($c in $msCases) {
@@ -1748,9 +1757,17 @@ else {
     }
     if (-not $Match) {
     # Refused by name, shown reached: a mesh shader declaring no payload
-    # behind an amplification shader, which D3D12 refuses too (0.116.0).
+    # behind an amplification shader, which D3D12 refuses too (0.116.0); and
+    # the next parts of plan step 6 (0.118.0).
     foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
-                        w = 'declaring no payload behind an amplification shader' })) {
+                        w = 'declaring no payload behind an amplification shader' },
+                     # 0.118.0: the next parts of plan step 6.
+                     @{ x = @('--ms', 'phase6\cases\ms\ms_asq.hlsl', '--as', 'phase6\cases\ms\as_rqloop.hlsl');
+                        w = 'a RayQuery amplification shader with its query in a loop in front of a RayQuery mesh shader' },
+                     @{ x = @('--ms', 'phase6\cases\ms\ms_asq.hlsl', '--as', 'phase6\cases\ms\as_rqpay.hlsl', '--indirect');
+                        w = 'an indirect DispatchMesh of a RayQuery amplification shader in front of a RayQuery mesh shader' },
+                     @{ x = @('--ms', 'phase6\cases\ms\ms_asqps.hlsl', '--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl');
+                        w = 'a RayQuery amplification shader beside a RayQuery pixel shader' })) {
         $mlog = 'ms_refuse.log'
         Remove-Item $mlog -ErrorAction SilentlyContinue
         $env:DXR_TIER11_ASTIER10 = '1'

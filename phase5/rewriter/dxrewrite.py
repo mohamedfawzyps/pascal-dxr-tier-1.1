@@ -294,6 +294,22 @@ def cmd_ascapture(src, dst):
     return 0
 
 
+def cmd_aspartcapture(src, dst):
+    """Part B of a RayQuery amplification shader's split as the capture in
+    front of a split RayQuery mesh shader (0.118.0): see asfed.py."""
+    import asfed
+    text = normalize(io.open(src, encoding='utf-8').read())
+    try:
+        out, pb = asfed.as_capture_part(text)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('part capture %s: payload %d bytes' % (src, pb))
+    return 0
+
+
 def cmd_asreplay(src, dst, K, NT, G):
     """The shim's amplification shader for the draw of a split RayQuery
     mesh shader's part B (0.113.0): see asfed.py."""
@@ -338,6 +354,8 @@ def main(argv):
         return cmd_instvs(argv[2], argv[3], int(argv[4]))
     if len(argv) >= 4 and argv[1] == 'ascapture':
         return cmd_ascapture(argv[2], argv[3])
+    if len(argv) >= 4 and argv[1] == 'aspartcapture':
+        return cmd_aspartcapture(argv[2], argv[3])
     if len(argv) >= 7 and argv[1] == 'asreplay':
         return cmd_asreplay(argv[2], argv[3], int(argv[4]), int(argv[5]), int(argv[6]))
     if len(argv) >= 6 and argv[1] == 'pointraygen':

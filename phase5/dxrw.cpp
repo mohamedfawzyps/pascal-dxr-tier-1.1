@@ -261,6 +261,21 @@ int main(int argc, char** argv) {
         std::printf("capture %s: payload %u bytes\n", argv[2], pb);
         return 0;
     }
+    if (argc >= 4 && std::string(argv[1]) == "aspartcapture") {
+        // Part B of a RayQuery amplification shader's split as the capture
+        // in front of a split RayQuery mesh shader (0.118.0): <in.ll> <out.ll>.
+        std::string raw;
+        if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
+        std::string out, why;
+        unsigned pb = 0;
+        if (!rq::AsCapturePart(llm::Normalize(raw), &out, &pb, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        if (!WriteAll(argv[3], out)) { std::printf("cannot write %s\n", argv[3]); return 1; }
+        std::printf("part capture %s: payload %u bytes\n", argv[2], pb);
+        return 0;
+    }
     if (argc >= 7 && std::string(argv[1]) == "asreplay") {
         // The shim's amplification shader for part B's draw (0.113.0):
         // <in.ll> <out.ll> <K> <NT> <G>.
