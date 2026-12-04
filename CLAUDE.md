@@ -165,12 +165,16 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.115.0: PLAN STEP 6 d, ITS QUERY IN A LOOP.** The 0.106.0 rounds over the
+draw's mesh groups: A, Q and B in compute, all over A's rounded-up grid,
+each leaving past N, their ids and payload from the tables; part F behind
+the shim's amplification shader, found by the key. Both rewriters. Refused
+by name: no payload read, beside a RayQuery pixel shader. NEXT: those.
+
 **0.114.0: PLAN STEP 6 d, ITS INDIRECT DispatchMesh.** Each command's grid
 is the amplification shader's, captured as 0.107.0's are (the 0.110.0 shim
 pair); at submit the amplification shader's capture runs over it on a list
-of the shim's, waited for, then the direct path. Proxy only. Refused by
-name: the query in a loop, no payload read, beside a RayQuery pixel shader.
-NEXT: the query in a loop.
+of the shim's, waited for, then the direct path. Proxy only.
 
 **0.113.0: PLAN STEP 6 d, A RAYQUERY MESH SHADER BEHIND AN AMPLIFICATION
 SHADER.** The amplification shader runs once, as compute, its DispatchMesh

@@ -1166,7 +1166,10 @@ def main():
               'as_rqloop', 'as_rqloop_sm66', 'as_rqlooppre',
               # 0.113.0: behind an amplification shader, its payload read
               # from the shim's tables in A and Q, B's from the replay's.
-              'ms_asq', 'ms_asq_sm66', 'ms_asqgs', 'ms_asq64'):
+              'ms_asq', 'ms_asq_sm66', 'ms_asqgs', 'ms_asq64',
+              # 0.115.0: and its query in a loop, A, Q and B compute, F behind
+              # the replay.
+              'ms_asqloop', 'ms_asqloop_sm66'):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if os.path.isfile(path):
             ok.append(split_checks(f, path))
@@ -1183,8 +1186,7 @@ def main():
             continue
         ok.append(stage_checks('capture (%s)' % f, 'ascapture', [path], [], True)[0])
         ok.append(stage_checks('replay (%s)' % f, 'asreplay', [path], ['8', '4', '1'], True)[0])
-    for name, why in (('ms_outelse', 'a mesh output before its query'), ('ms_loopin', 'a mesh output inside a loop'),
-                      ('ms_asqloop', 'behind an amplification shader with its query in a loop')):
+    for name, why in (('ms_outelse', 'a mesh output before its query'), ('ms_loopin', 'a mesh output inside a loop')):
         early = os.path.join('phase6', 'cases', 'ms', name + '.ll')
         if not os.path.isfile(early):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % name)

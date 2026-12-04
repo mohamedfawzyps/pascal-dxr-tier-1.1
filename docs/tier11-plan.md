@@ -462,6 +462,9 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   grid captured, the amplification shader's capture run at submit over it.
   Next: its query in a loop, no payload read, beside a RayQuery pixel
   shader, then the other two-stage combinations.
+- d. Its query in a loop DONE 0.115.0: the rounds of A, Q and B over the
+  mesh groups, F behind the replay. Next: no payload read, beside a
+  RayQuery pixel shader, then the other two-stage combinations.
 - 0.112.0, not a plan step: a RayQuery DXR shader's dispatch (step 4) on a
   GPU-written scene not read yet is deferred to submit instead of refused
   (the intermittent gitest --gpuinst failure).

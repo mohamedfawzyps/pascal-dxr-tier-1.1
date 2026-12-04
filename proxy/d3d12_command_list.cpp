@@ -2929,6 +2929,11 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                 asTable.insert(asTable.end(), P.begin(), P.end());
                 pend.rqDirect = true;
                 pend.rqGroups[0] = asN; pend.rqGroups[1] = 1; pend.rqGroups[2] = 1;
+                // Its query in a loop (0.115.0): A, the query part and B all
+                // over A's grid, every round, each leaving past N.
+                if (pend.meshF->dp->loops) {
+                    pend.rqGroups[0] = asNx; pend.rqGroups[1] = asNy;
+                }
             }
             if (pend.rq) {
                 // An indirect compute dispatch of a lowered pipeline. Zeros are

@@ -24,6 +24,34 @@ not.
 
 ---
 
+## 0.115.0
+
+**Plan step 6 d: a RayQuery mesh shader behind an amplification shader,
+with its query in a loop, is drawn.** Refused by name in 0.113.0.
+
+- **The 0.106.0 rounds, over the draw's mesh groups.** A, the query part
+  and B all run in compute, in rounds at submit. Each reads its group id
+  and payload from the 0.113.0 tables.
+- **All three run over A's grid**, rounded up past 65535 groups, and each
+  leaves past N, so one grid serves every round with no header changed
+  between parts.
+- **Part F, the mesh shader**, writes the logged mesh ops behind the shim's
+  amplification shader. It finds its group from the key, as 0.113.0's part
+  B does.
+- **Both rewriters, byte-identical.** The proxy change is the grid the
+  rounds run over.
+- **Tests** (WARP through `DXR_TIER11_ASTIER10`), all match WARP's native run:
+  - `ms_asqloop` (1 or 2 rounds a thread) behind `as_pay`, and the same at
+    6.6;
+  - indirect;
+  - a count buffer with an occlusion query open around it;
+  - `ms_asqloopbig`, 81920 mesh groups in rounds.
+- **Poisons, all diverge:** 6 (no round after the first), 28, 31, 11, 35, 36
+  and 37.
+- **Still refused by name:** a mesh shader behind an amplification shader
+  that reads no payload, and one beside a RayQuery pixel shader.
+- Rewriter checks 222 of 222. Dispatch suite all pass, 0 failures. Escher 845 of 845 byte-identical.
+
 ## 0.114.0
 
 **Plan step 6 d: an indirect DispatchMesh of a RayQuery mesh shader behind

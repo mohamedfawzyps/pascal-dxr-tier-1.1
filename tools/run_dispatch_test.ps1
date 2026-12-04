@@ -1642,7 +1642,16 @@ else {
         @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect'); p = @('31', '35', '36', '37'); d = 'an indirect DispatchMesh of it' },
         @{ f = 'ms_asq_sm66';   x = @('--as', 'phase6\cases\ms\as_pay_sm66.hlsl', '--indirect'); p = @('35'); d = 'the same at Shader Model 6.6' },
         @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
-        @{ f = 'ms_asqgs';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect', '--query', 'stats'); p = @('28'); d = 'pipeline statistics around an indirect one, groupshared saved' })
+        @{ f = 'ms_asqgs';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect', '--query', 'stats'); p = @('28'); d = 'pipeline statistics around an indirect one, groupshared saved' },
+        # 0.115.0: its query in a loop: A, Q and B in compute in rounds over
+        # the mesh groups (A's rounded-up grid, each part leaving past N), then
+        # part F behind the shim's amplification shader. =6 runs no round
+        # after the first.
+        @{ f = 'ms_asqloop';    x = @('--as', 'phase6\cases\ms\as_pay.hlsl'); p = @('6', '28', '35', '36', '37'); d = 'its query in a loop' },
+        @{ f = 'ms_asqloop_sm66'; x = @('--as', 'phase6\cases\ms\as_pay_sm66.hlsl'); p = @('6', '35'); d = 'the same at Shader Model 6.6' },
+        @{ f = 'ms_asqloop';    x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect'); p = @('31', '6'); d = 'an indirect DispatchMesh of it' },
+        @{ f = 'ms_asqloop';    x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--count', '--query', 'occ'); p = @('11'); d = 'a count buffer and an occlusion query' },
+        @{ f = 'ms_asqloopbig'; x = @('--as', 'phase6\cases\ms\as_paybig.hlsl'); p = @('6', '36'); d = '81920 mesh groups in rounds' })
     $k = 0
     foreach ($c in $msCases) {
         $k++
@@ -1681,11 +1690,9 @@ else {
         Remove-Item env:DXR_TIER11_ASTIER10
         Remove-Item $a, "$a.q", "$a.u", $b, "$b.q", "$b.u", $mlog -ErrorAction SilentlyContinue
     }
-    # Refused by name (0.113.0), each shown reached: a mesh shader behind an
-    # amplification shader with its query in a loop, or reading no payload.
-    foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_asqloop.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
-                        w = 'behind an amplification shader with its query in a loop' },
-                     @{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
+    # Refused by name (0.113.0), shown reached: a mesh shader behind an
+    # amplification shader reading no payload.
+    foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
                         w = 'behind an amplification shader that reads no payload' })) {
         $mlog = 'ms_refuse.log'
         Remove-Item $mlog -ErrorAction SilentlyContinue

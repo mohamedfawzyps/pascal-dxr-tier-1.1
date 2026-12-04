@@ -781,11 +781,6 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
     static const std::regex kOp(R"RX(@dx\.op\.[\w.]+\(i32 (\d+))RX");
     std::string ptype;
     const bool fed = AsFedMeshPayload(cs, &ptype);
-    if (r.loops && fed) {
-        SplitResult f;
-        f.error = "a mesh shader behind an amplification shader with its query in a loop (the next part of plan step 6)";
-        return f;
-    }
     if (r.loops) {
         // The query in a loop (0.106.0): A, Q and B compute shaders run in
         // rounds, logging every mesh op; part F, the mesh shader, writes them
@@ -793,7 +788,7 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
         for (const std::string* part : { &r.a, &r.q, &r.b })
             for (std::sregex_iterator it(part->begin(), part->end(), kOp), e; it != e; ++it) {
                 const int op = std::stoi((*it)[1].str());
-                if (op >= 168 && op <= 172) {
+                if (op >= 168 && op <= 172 && !(fed && op == 170)) {
                     SplitResult f;
                     f.error = "a mesh shader op inside its query region, which runs in compute (dx.op " +
                               (*it)[1].str() + ")";
@@ -812,6 +807,25 @@ SplitResult SplitAtQuery(const std::string& text, int vsRows, bool gsMode, bool 
         }
         r.f = ff;
         r.mesh = true;
+        if (fed) {
+            // Behind an amplification shader (0.115.0): A, Q and B, all
+            // compute, over the draw's mesh groups in A's rounded-up grid, each
+            // leaving past N; part F finds its group from the key.
+            const unsigned NT = r.threads[0] * r.threads[1] * r.threads[2];
+            std::string a, q, b, f2;
+            if (!AsFedCompute(r.a, ptype, r.K, NT, r.G, true, &a, &r.error) ||
+                !AsFedCompute(r.q, ptype, r.K, NT, r.G, true, &q, &r.error) ||
+                !AsFedCompute(r.b, ptype, r.K, NT, r.G, true, &b, &r.error) ||
+                !AsFedMesh(r.f, ptype, &f2, &r.payBytes, &r.error)) {
+                r.ok = false;
+                return r;
+            }
+            r.a = a;
+            r.q = q;
+            r.b = b;
+            r.f = f2;
+            r.asFed = true;
+        }
         return r;
     }
     for (const std::string* part : { &r.a, &r.q })

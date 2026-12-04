@@ -1482,24 +1482,32 @@ def split(text, tightened=False, vsrows=0, gs=False, tess=False):
         cs, back = _ms_as_cs(text)
         cs = _sink_mesh_ops(cs)
         a, q, b, info = split(cs, tightened, vsrows, gs, tess)
-        if info.get('loop') and asfed.mesh_payload(cs):
-            raise Unsupported('a mesh shader behind an amplification shader with its query in a loop (the next '
-                              'part of plan step 6)')
+        ptype = asfed.mesh_payload(cs)
         if info.get('loop'):
             # The query in a loop (0.106.0): A, Q and B compute shaders run in
             # rounds, logging every mesh op; part F, the mesh shader, writes
             # them once every thread has left the loop.
             for part in (a, q, b):
                 for m in re.finditer(r'@dx\.op\.[\w.]+\(i32 (\d+)', part):
-                    if int(m.group(1)) in _MESH_OPS:
+                    if int(m.group(1)) in _MESH_OPS and not (ptype and m.group(1) == '170'):
                         raise Unsupported('a mesh shader op inside its query region, which runs in compute '
                                           '(dx.op %s)' % m.group(1))
             if 'f' not in info:
                 raise Unsupported('a mesh shader with its query in a loop writing no output')
             info['mesh'] = True
+            if ptype:
+                # Behind an amplification shader (0.115.0): A, Q and B, all
+                # compute, over the draw's mesh groups in A's rounded-up grid,
+                # each leaving past N; part F finds its group from the key.
+                NT = info['numthreads'][0] * info['numthreads'][1] * info['numthreads'][2]
+                a = asfed.asfed_compute(a, ptype, info['K'], NT, info['G'], True)
+                q = asfed.asfed_compute(q, ptype, info['K'], NT, info['G'], True)
+                b = asfed.asfed_compute(b, ptype, info['K'], NT, info['G'], True)
+                info['f'], info['paybytes'] = asfed.asfed_mesh(_cs_as_ms(info['f'], back), ptype)
+                info['asfed'] = True
+                return a, q, b, info
             info['f'] = _cs_as_ms(info['f'], back)
             return a, q, b, info
-        ptype = asfed.mesh_payload(cs)
         for part in (a, q):
             for m in re.finditer(r'@dx\.op\.[\w.]+\(i32 (\d+)', part):
                 if int(m.group(1)) in _MESH_OPS and not (ptype and m.group(1) == '170'):

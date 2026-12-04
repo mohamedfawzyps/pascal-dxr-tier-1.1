@@ -1,5 +1,5 @@
-// 0.113.0: ms_asq.hlsl with its query in a loop (1 or 2 rounds a thread),
-// refused by name in 0.113.0: the next part of plan step 6.
+// 0.115.0: ms_asq.hlsl with its query in a loop (1 or 2 rounds a thread).
+// Drawn since 0.115.0: A, Q and B in rounds over the mesh groups, then F.
 RaytracingAccelerationStructure scene : register(t0);
 struct Pay { float h[16]; uint base; uint w; };
 struct VO { float4 p : SV_Position; float4 v : TEXCOORD0; };
