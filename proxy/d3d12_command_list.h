@@ -221,6 +221,10 @@ struct Dxr11PendingDispatch {
     // capture of its amplification shader in `readback`, read at submit into
     // the tables A and the query run over (asfed.inc).
     bool                                         meshAsFed = false;
+    // Of an indirect DispatchMesh (0.114.0): command meshCmd's amplification
+    // grid read at submit from `readback`, as meshIndirect's, and the
+    // amplification shader captured there, on a list of the shim's.
+    bool                                         meshAsFedIndirect = false;
     // An indirect DispatchRays of a GeometryIndex() pipeline: the scene it
     // traces, resolved when recorded, for the shim's table at submit.
     bool                                         giScenesSet = false;
@@ -510,7 +514,8 @@ private:
     const char* PrepareDraw(const std::shared_ptr<Dxr11DrawPend>& d, class Dxr11DrawPso* stage,
                             Dxr11PendingDispatch* pd);
     void QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback = nullptr, UINT cmd = 0,
-                       bool counted = false, ID3D12Resource* counts = nullptr, bool asFed = false);
+                       bool counted = false, ID3D12Resource* counts = nullptr, bool asFed = false,
+                       bool asFedIndirect = false);
     // Behind an amplification shader (0.113.0): its capture now, the rest at submit.
     void QueueMeshAsFed(UINT x, UINT y, UINT z);
     void MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset,

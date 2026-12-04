@@ -1203,10 +1203,10 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     // shader dropped, on the capture's root signature.
     // With an amplification shader (0.110.0) the counts are its groups: the
     // capture is an amplification shader dispatching no mesh groups, beside a
-    // mesh shader of the same payload. Behind one (0.113.0) an indirect
-    // DispatchMesh is refused by name, so there is none.
-    if (!fedAs) {
-    hr = ampQ ? dev->CreateRootSignature(0, g_groupCountAS, sizeof(g_groupCountAS), IID_PPV_ARGS(&self->meshCountRs))
+    // mesh shader of the same payload. Behind one (0.114.0) the same: its
+    // groups are the amplification shader's.
+    const bool capAs = ampQ || fedAs;
+    hr = capAs ? dev->CreateRootSignature(0, g_groupCountAS, sizeof(g_groupCountAS), IID_PPV_ARGS(&self->meshCountRs))
               : dev->CreateRootSignature(0, g_groupCountMS, sizeof(g_groupCountMS), IID_PPV_ARGS(&self->meshCountRs));
     if (FAILED(hr)) return bail("the driver did not create its group count capture's root signature");
     {
@@ -1216,9 +1216,9 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         auto* m = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS));
         if (!r || !m) return bail("its group count capture's stream has no root signature or mesh shader");
         *r = self->meshCountRs;
-        *m = ampQ ? D3D12_SHADER_BYTECODE{ g_groupCountASMS, sizeof(g_groupCountASMS) }
-                  : D3D12_SHADER_BYTECODE{ g_groupCountMS, sizeof(g_groupCountMS) };
-        if (ampQ) {
+        *m = capAs ? D3D12_SHADER_BYTECODE{ g_groupCountASMS, sizeof(g_groupCountASMS) }
+                   : D3D12_SHADER_BYTECODE{ g_groupCountMS, sizeof(g_groupCountMS) };
+        if (capAs) {
             auto* a = static_cast<D3D12_SHADER_BYTECODE*>(st.Find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS));
             if (!a) return bail("its group count capture's stream has no amplification shader");
             *a = D3D12_SHADER_BYTECODE{ g_groupCountAS, sizeof(g_groupCountAS) };
@@ -1229,7 +1229,6 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         D3D12_PIPELINE_STATE_STREAM_DESC sd = st.Desc();
         hr = dev2->CreatePipelineState(&sd, IID_PPV_ARGS(&self->meshCount));
         if (FAILED(hr)) return bail("the driver did not create its group count capture's pipeline");
-    }
     }
     // What the application holds: part B's pipeline again, never drawn with.
     ID3D12PipelineState* carrier = nullptr;

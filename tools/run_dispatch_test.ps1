@@ -1634,7 +1634,15 @@ else {
         @{ f = 'ms_asq64';      x = @('--as', 'phase6\cases\ms\as_pay64.hlsl'); p = @('35', '37'); d = '64-bit fields in its payload' },
         @{ f = 'ms_asqbig';     x = @('--as', 'phase6\cases\ms\as_paybig.hlsl'); p = @('36'); d = '81920 mesh groups, past one dimension of a dispatch' },
         @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--query', 'stats'); p = @('28'); d = 'pipeline statistics around it' },
-        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--query', 'occ'); p = @('35'); d = 'an occlusion query around it' })
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--query', 'occ'); p = @('35'); d = 'an occlusion query around it' },
+        # 0.114.0: an indirect DispatchMesh of it: each command's amplification
+        # grid captured as 0.107.0's are, the amplification shader's capture
+        # run at submit over it. =31 reads command 0's grid for every command,
+        # =11 ignores the count buffer.
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect'); p = @('31', '35', '36', '37'); d = 'an indirect DispatchMesh of it' },
+        @{ f = 'ms_asq_sm66';   x = @('--as', 'phase6\cases\ms\as_pay_sm66.hlsl', '--indirect'); p = @('35'); d = 'the same at Shader Model 6.6' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
+        @{ f = 'ms_asqgs';      x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect', '--query', 'stats'); p = @('28'); d = 'pipeline statistics around an indirect one, groupshared saved' })
     $k = 0
     foreach ($c in $msCases) {
         $k++
@@ -1673,11 +1681,9 @@ else {
         Remove-Item env:DXR_TIER11_ASTIER10
         Remove-Item $a, "$a.q", "$a.u", $b, "$b.q", "$b.u", $mlog -ErrorAction SilentlyContinue
     }
-    # Refused by name (0.113.0), each shown reached: an indirect DispatchMesh
-    # behind an amplification shader, and such a mesh shader's query in a loop.
-    foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_asq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect');
-                        w = 'indirect DispatchMesh of a RayQuery mesh shader behind an amplification shader' },
-                     @{ x = @('--ms', 'phase6\cases\ms\ms_asqloop.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
+    # Refused by name (0.113.0), each shown reached: a mesh shader behind an
+    # amplification shader with its query in a loop, or reading no payload.
+    foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_asqloop.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
                         w = 'behind an amplification shader with its query in a loop' },
                      @{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
                         w = 'behind an amplification shader that reads no payload' })) {

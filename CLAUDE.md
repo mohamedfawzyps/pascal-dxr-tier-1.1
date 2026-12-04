@@ -165,6 +165,13 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.114.0: PLAN STEP 6 d, ITS INDIRECT DispatchMesh.** Each command's grid
+is the amplification shader's, captured as 0.107.0's are (the 0.110.0 shim
+pair); at submit the amplification shader's capture runs over it on a list
+of the shim's, waited for, then the direct path. Proxy only. Refused by
+name: the query in a loop, no payload read, beside a RayQuery pixel shader.
+NEXT: the query in a loop.
+
 **0.113.0: PLAN STEP 6 d, A RAYQUERY MESH SHADER BEHIND AN AMPLIFICATION
 SHADER.** The amplification shader runs once, as compute, its DispatchMesh
 captured (mesh grid and payload); at submit the shim numbers the mesh groups
@@ -172,8 +179,8 @@ and writes tables after the split's region; A and the query part run over
 them, reading group ids and payload from the tables; B runs behind the shim's
 own amplification shader, which replays the capture with a key after the
 payload (`asfed.py` / `asfed.inc`). `FixFlags` now adds a missing flags entry
-(declared 0). Refused by name: indirect, the query in a loop, no payload read,
-beside a RayQuery pixel shader. NEXT: those, in the plan's order.
+(declared 0). Refused by name: indirect (done in 0.114.0), the query in a
+loop, no payload read, beside a RayQuery pixel shader.
 
 **0.112.0: THE gitest --gpuinst FAILURE WAS A REFUSAL THAT DREW NOTHING.**
 A RayQuery DXR shader's dispatch whose GPU-written scene was not read yet

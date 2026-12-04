@@ -24,6 +24,34 @@ not.
 
 ---
 
+## 0.114.0
+
+**Plan step 6 d: an indirect DispatchMesh of a RayQuery mesh shader behind
+an amplification shader is drawn.** Refused by name in 0.113.0.
+
+- **Each command's grid is the amplification shader's.** It is captured at
+  the `ExecuteIndirect` as 0.107.0 captures a mesh grid, through the same
+  pair of shim shaders a RayQuery amplification shader's indirect form uses
+  (0.110.0), and a count buffer is read the same way.
+- **At submit, per command:** its grid is read back, then the amplification
+  shader's capture (0.113.0) runs over that grid on a list of the shim's,
+  submitted and waited for. From there it is the direct path: the mesh
+  groups numbered, the tables written, A and the query part, then the draw
+  behind the shim's own amplification shader.
+- **The proxy alone changed**; no rewriter change.
+- **Tests** (WARP through `DXR_TIER11_ASTIER10`), all match WARP's native run:
+  - `ms_asq` behind `as_pay`, indirect, and the same at 6.6;
+  - with a count buffer;
+  - `ms_asqgs` indirect, with pipeline statistics open around it.
+- **Poisons, all diverge:** 31 (every command reads command 0's grid), 11
+  (the count buffer ignored), 35, 36, 37 and 28.
+- **Still refused by name**, each reached in the suite:
+  - such a mesh shader's query in a loop;
+  - one that reads no payload;
+  - one beside a RayQuery pixel shader.
+- Dispatch suite all pass, 0 failures. No rewriter change, so the rewriter checks and the
+  Escher comparison were not rerun.
+
 ## 0.113.0
 
 **Plan step 6 d: a RayQuery mesh shader behind an amplification shader is

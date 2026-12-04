@@ -691,7 +691,7 @@ void Dxr11CommandList::QueueMeshAsFed(UINT x, UINT y, UINT z) {
 }
 
 void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback, UINT cmd, bool counted,
-                                     ID3D12Resource* counts, bool asFed) {
+                                     ID3D12Resource* counts, bool asFed, bool asFedIndirect) {
     // A RayQuery mesh shader beside a RayQuery pixel shader (0.109.0): the
     // pipeline bound is the pixel stage, the mesh stage under it. The mesh
     // stage's last list then draws the pixel stage's pass 0 instead of B (or
@@ -743,6 +743,7 @@ void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* rea
     pd.counts = counts;   // the capture's UAV, alive until the segment has run
     pd.meshIndirect = readback != nullptr && !asFed;
     pd.meshAsFed = asFed;
+    pd.meshAsFedIndirect = asFedIndirect;
     pd.meshCmd = cmd;
     pd.meshCounted = counted;
     pd.meshF = fin;
@@ -958,9 +959,6 @@ void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     Dxr11DrawPso* dp = (m_drawPso->vsStage && m_drawPso->vsStage->mesh) ? m_drawPso->vsStage : m_drawPso;
     ID3D12Device5* dev = RealDevice();
     if (!maxCount || !args) return;
-    if (dp->asFed)
-        return RefuseDraw("an indirect DispatchMesh of a RayQuery mesh shader behind an amplification shader (the "
-                          "next part of plan step 6)");
     if (!dev || !m_allocator || !m_real6 || !dp->meshSplit)
         return RefuseDraw("an indirect DispatchMesh with no device or allocator (was Reset called?)");
     if (maxCount > (1u << 20)) return RefuseDraw("an indirect DispatchMesh of more than 1048576 commands");
@@ -974,7 +972,10 @@ void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     if (countBuf) RestoreComputeAfterCapture();
     m_gfx.Replay(m_real);
     if (!ok) return RefuseDraw(("an indirect DispatchMesh: " + why).c_str());
-    for (UINT k = 0; k < maxCount; ++k) QueueMeshLoop(0, 0, 0, readback.Get(), k, countBuf != nullptr, counts.Get());
+    // Behind an amplification shader (0.114.0): each command's grid is the
+    // amplification shader's, captured at submit.
+    for (UINT k = 0; k < maxCount; ++k)
+        QueueMeshLoop(0, 0, 0, readback.Get(), k, countBuf != nullptr, counts.Get(), dp->asFed, dp->asFed);
     static LONG once = 0;
     if (InterlockedCompareExchange(&once, 1, 0) == 0)
         ProxyLog("[dxr-tier-11-proxy-log] indirect DispatchMesh of a RayQuery mesh shader: %u commands%s, their "
@@ -2793,6 +2794,83 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             // and P, written after the split's region.
             std::vector<UINT> asTable;
             UINT asN = 0, asNx = 0, asNy = 0;
+            // A command of an indirect DispatchMesh behind an amplification
+            // shader (0.114.0): its amplification grid, read back, and (whether
+            // a count buffer let it run) as a command of 0.107.0's; then the
+            // amplification shader's capture over that grid, on a list of the
+            // shim's, waited for. DXR_TIER11_SPLITPOISON=31 and 11 as there.
+            if (pend.rq && pend.meshAsFed && pend.meshAsFedIndirect && pend.meshF) {
+                const UINT cmd = SplitPoison() == 31 ? 0 : pend.meshCmd;
+                UINT g3[3] = { 0, 0, 0 }, ran = 0xFFFFFFFFu;
+                void* gp = nullptr;
+                D3D12_RANGE gr{ 0, 16 + 12 * (SIZE_T)(cmd + 1) };
+                if (!pend.readback || FAILED(pend.readback->Map(0, &gr, &gp)) || !gp) continue;
+                std::memcpy(g3, static_cast<const char*>(gp) + 16 + 12 * (size_t)cmd, 12);
+                if (pend.meshCounted && SplitPoison() != 11) std::memcpy(&ran, gp, 4);
+                D3D12_RANGE gnw{ 0, 0 };
+                pend.readback->Unmap(0, &gnw);
+                if (pend.meshCmd >= ran || !g3[0] || !g3[1] || !g3[2]) continue;
+                for (int k = 0; k < 3; ++k) pend.meshF->args[k] = g3[k];
+                Dxr11DrawPso* adp = pend.meshF->dp;
+                const UINT64 cbytes = 16 + (UINT64)g3[0] * g3[1] * g3[2] * (16 + (UINT64)adp->payBytes);
+                Microsoft::WRL::ComPtr<ID3D12CommandAllocator> cal;
+                Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> ccl;
+                Microsoft::WRL::ComPtr<ID3D12Resource> crb;
+                ID3D12Resource* cap = nullptr;
+                bool ok = cbytes <= 0xFFFFFFF0ull &&
+                          SUCCEEDED(dev->CreateCommandAllocator(m_real->GetType(), IID_PPV_ARGS(&cal))) &&
+                          SUCCEEDED(dev->CreateCommandList(0, m_real->GetType(), cal.Get(), nullptr, IID_PPV_ARGS(&ccl)));
+                if (ok) cap = adp->Scratch(dev, cbytes, ccl.Get());
+                if (ok && cap) {
+                    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+                    D3D12_RESOURCE_DESC rd{};
+                    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    rd.Width = cbytes; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+                    rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+                    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    ok = SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                IID_PPV_ARGS(&crb)));
+                }
+                if (!ok || !cap) {
+                    dstats::Add(dstats::kRefusedSplit);
+                    static LONG onceCap = 0;
+                    if (InterlockedCompareExchange(&onceCap, 1, 0) == 0)
+                        ProxyLog("[dxr-tier-11-proxy-log] split RayQuery mesh dispatch behind an amplification "
+                                 "shader REFUSED at submit: its capture could not be made. Nothing is drawn for "
+                                 "it.\n");
+                    continue;
+                }
+                Dxr11Bindings cext = pend.bindings;
+                Dxr11RootParam cu;
+                cu.kind = Dxr11RootParam::UAV;
+                cu.address = cap->GetGPUVirtualAddress();
+                cext.roots[adp->param] = cu;
+                const UINT chdr[4] = { g3[0], g3[1], g3[2], 0 };
+                SplitHeader(ccl.Get(), cap, 4, chdr);
+                cext.Replay(ccl.Get());
+                ccl->SetPipelineState(adp->asCapture);
+                ccl->Dispatch(g3[0], g3[1], g3[2]);
+                SplitUavBarrier(ccl.Get());
+                SplitTransition(ccl.Get(), cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                ccl->CopyBufferRegion(crb.Get(), 0, cap, 0, cbytes);
+                SplitTransition(ccl.Get(), cap, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                gpuhold::Use(cap, ccl.Get());
+                if (FAILED(ccl->Close())) {
+                    gpuhold::Detach(ccl.Get());
+                    continue;
+                }
+                ID3D12CommandList* cdl[] = { ccl.Get() };
+                submit(queue, 1, cdl);
+                gpuhold::SubmittedOnce(queue, ccl.Get());
+                ++m_fenceValue;
+                queue->Signal(m_fence.Get(), m_fenceValue);
+                if (m_fence->GetCompletedValue() < m_fenceValue) {
+                    m_fence->SetEventOnCompletion(m_fenceValue, evt);
+                    WaitForSingleObject(evt, INFINITE);
+                }
+                pend.readback = crb;
+            }
             if (pend.rq && pend.meshAsFed && pend.meshF) {
                 const UINT ax = pend.meshF->args[0], ay = pend.meshF->args[1], az = pend.meshF->args[2];
                 const UINT64 nA = (UINT64)ax * ay * az;

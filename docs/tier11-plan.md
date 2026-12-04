@@ -458,6 +458,10 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   payloads at submit, B behind the shim's replaying amplification shader.
   Next: its indirect DispatchMesh, its query in a loop, beside a RayQuery
   pixel shader, then the other two-stage combinations.
+- d. Its indirect DispatchMesh DONE 0.114.0: each command's amplification
+  grid captured, the amplification shader's capture run at submit over it.
+  Next: its query in a loop, no payload read, beside a RayQuery pixel
+  shader, then the other two-stage combinations.
 - 0.112.0, not a plan step: a RayQuery DXR shader's dispatch (step 4) on a
   GPU-written scene not read yet is deferred to submit instead of refused
   (the intermittent gitest --gpuinst failure).
