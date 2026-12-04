@@ -445,6 +445,14 @@ public:
     ID3D12PipelineState* asQCarrier = nullptr;
     Dxr11RayQueryPso* asQ = nullptr;        // owned by asQCarrier
     UINT asParam = 0, asK = 0, asG = 0, asNT = 0;
+    // Its query in a loop (0.119.0): the amplification stage a split of its
+    // own (`asStage`, owned): A, Q and B compute in rounds at submit, scratch
+    // at u1, then its part F as the capture (asCapture, capStage set,
+    // writing the capture buffer at root parameter capParam, u0), read back
+    // before the mesh stage's tables are written.
+    Dxr11DrawPso* asStage = nullptr;
+    bool capStage = false;
+    UINT capParam = 0;
     // A RayQuery vertex shader beside a RayQuery pixel shader (0.101.0): this
     // object is the pixel stage, its vertex shader the vertex stage's part B
     // (or F), and `vsStage` the vertex stage (passes 0 and 1, Q, B's rounds;

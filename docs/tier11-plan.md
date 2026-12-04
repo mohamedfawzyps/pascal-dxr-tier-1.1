@@ -479,6 +479,11 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   by name: its query in a loop, the pair indirect, a RayQuery amplification
   shader beside a RayQuery pixel shader; then a RayQuery pixel shader behind
   an amplification shader.
+- d. Its query in a loop DONE 0.119.0: the amplification stage a looping
+  split of its own, rounds at submit, part F the capture. Next, refused by
+  name: the pair indirect, a RayQuery amplification shader beside a
+  RayQuery pixel shader; then a RayQuery pixel shader behind an
+  amplification shader.
 - 0.112.0, not a plan step: a RayQuery DXR shader's dispatch (step 4) on a
   GPU-written scene not read yet is deferred to submit instead of refused
   (the intermittent gitest --gpuinst failure).

@@ -165,6 +165,12 @@ struct Dxr11DrawPend {
     bool afterVs = false;
     UINT heads = 0;   // its pool's list heads, as set up at submit
     Microsoft::WRL::ComPtr<ID3D12Resource> vsPool, readback;
+    // A looping RayQuery amplification shader's stage in front of a RayQuery
+    // mesh shader (0.119.0): part F is the capture, into capBuf (capBytes),
+    // copied to `readback` and waited for, so the mesh stage's pending after
+    // it can read it.
+    Microsoft::WRL::ComPtr<ID3D12Resource> capBuf;
+    UINT64 capBytes = 0;
     ~Dxr11DrawPend() {
         gfx.ReleaseAll();
         for (auto* h : heaps) if (h) h->Release();
@@ -515,7 +521,8 @@ private:
                             Dxr11PendingDispatch* pd);
     void QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback = nullptr, UINT cmd = 0,
                        bool counted = false, ID3D12Resource* counts = nullptr, bool asFed = false,
-                       bool asFedIndirect = false);
+                       bool asFedIndirect = false, ID3D12Resource* capBuf = nullptr,
+                       ID3D12Resource* capReadback = nullptr, UINT64 capBytes = 0);
     // Behind an amplification shader (0.113.0): its capture now, the rest at submit.
     void QueueMeshAsFed(UINT x, UINT y, UINT z);
     void MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset,

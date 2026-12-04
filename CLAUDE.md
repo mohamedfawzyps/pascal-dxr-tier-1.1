@@ -165,6 +165,14 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.119.0: PLAN STEP 6 d, ITS QUERY IN A LOOP.** The amplification stage a
+looping split of its own (A, Q, B compute in rounds at submit, scratch at
+u1), part F the capture, read back and waited for before the mesh stage
+writes its tables. Poisons 39, 40, 6 and 34 reach it. ms section only. NEXT,
+each refused by name: the pair indirect, a RayQuery amplification shader
+beside a RayQuery pixel shader; then a RayQuery pixel shader behind an
+amplification shader. Full suite due at 0.120.0.
+
 **0.118.0: PLAN STEP 6 d, A RAYQUERY AMPLIFICATION SHADER IN FRONT OF A
 RAYQUERY MESH SHADER.** The amplification shader split as 0.110.0's (its
 scratch at u1), its A and query in compute over its groups; its part B

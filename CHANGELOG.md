@@ -24,6 +24,36 @@ not.
 
 ---
 
+## 0.119.0
+
+**Plan step 6 d: a RayQuery amplification shader with its query in a loop,
+in front of a RayQuery mesh shader, is drawn.** Refused by name in 0.118.0.
+
+- Measured first: the shape runs natively on WARP (`as_rqpayloop` in front
+  of `ms_asq`).
+- **The amplification stage a looping split of its own.** Its parts A, Q
+  and B run in compute in rounds at submit, as a looping amplification
+  shader's alone does (0.111.0), its scratch buffer at u1. Its part F, which
+  would copy the payload back and dispatch the mesh groups, is the capture
+  (`as_capture_part` on part F, unchanged in both rewriters). The capture
+  is read back and waited for at submit, then the mesh stage's pending
+  writes its tables from it and runs as in 0.118.0.
+- **Tests** (WARP through `DXR_TIER11_ASTIER10`), all match WARP's native
+  run: `as_rqpayloop` in front of `ms_asq`, `ms_asq_sm66` (at 6.6) and
+  `ms_asqloop` (both queries in loops); pipeline statistics and occlusion
+  queries around both.
+- **Poisons, all diverge:** 39 and 40 now also skip the looping
+  amplification stage's part A and query part at submit, 6 its rounds after
+  the first, 34 its capture's copy-in, and the mesh stage's 2, 28, 35, 36,
+  37.
+- **Refused by name, each shown reached, NEXT in order:** an indirect
+  DispatchMesh of the pair (with the query in a loop or not), and a
+  RayQuery amplification shader beside a RayQuery pixel shader.
+- Checks, per the per-step routine: rewriter checks all pass (4 new); the
+  rewriter itself did not change, so no Escher comparison; dispatch suite
+  section ms only (89 cases, 186 poisons, 4 refusals), not the full suite,
+  which is due at 0.120.0.
+
 ## 0.118.0
 
 **Plan step 6 d: a RayQuery amplification shader in front of a RayQuery

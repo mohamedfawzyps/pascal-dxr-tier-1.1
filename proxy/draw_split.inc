@@ -63,6 +63,7 @@ Dxr11DrawPso::~Dxr11DrawPso() {
     if (passB) passB->Release();
     if (qCarrier) qCarrier->Release();
     if (vsStage) vsStage->Release();
+    if (asStage) asStage->Release();
     if (rs) rs->Release();
 }
 
@@ -1015,6 +1016,10 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     // its dwords a thread and a group, its threads.
     std::vector<uint8_t> asABytes, asQBytes;
     unsigned asK = 0, asG = 0, asNT = 0;
+    // Its query in a loop (0.119.0): its part B too, compute in the rounds,
+    // and the capture made from its part F.
+    std::vector<uint8_t> asBBytes;
+    bool asLoops = false;
     if (fedAs) {
         std::string at, an, ct, rt;
         unsigned cpb = 0, rpb = 0;
@@ -1030,23 +1035,30 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
             const rq::SplitResult sa = rq::SplitAtQuery(afold);
             if (!sa.ok) return fail("its amplification shader: " + sa.error);
             if (!sa.mesh || !sa.amp) return fail("the split did not take its amplification shader for one");
-            if (sa.loops)
-                return fail("a RayQuery amplification shader with its query in a loop in front of a RayQuery mesh "
-                            "shader (the next part of plan step 6)");
-            std::string aa = sa.a, aq = sa.q, ab = sa.b;
+            asLoops = sa.loops;
+            // With its query in a loop (0.119.0) B runs in compute in the
+            // rounds, as a looping amplification shader's alone (0.111.0),
+            // and part F, which would dispatch the mesh groups, is the capture.
+            std::string aa = sa.a, aq = sa.q, ab = sa.b, af = sa.f;
             // DXR_TIER11_SPLITPOISON=34, as below: the capture never copies
-            // the groupshared memory A saved back in.
+            // the groupshared memory saved back in.
             char pv[8] = {};
             if (GetEnvironmentVariableA("DXR_TIER11_SPLITPOISON", pv, sizeof(pv)) && std::atoi(pv) == 34) {
                 static const std::regex kIn(R"RX(^  store \S+ %sp\.x\d+, \S+ addrspace\(3\)\*)RX");
-                std::string o;
-                for (const auto& l : llm::SplitLines(ab))
-                    if (!std::regex_search(l, kIn)) o += l + "\n";
-                ab = o;
+                for (std::string* t : { &ab, &af }) {
+                    std::string o;
+                    for (const auto& l : llm::SplitLines(*t))
+                        if (!std::regex_search(l, kIn)) o += l + "\n";
+                    *t = o;
+                }
             }
-            if (!rq::ScratchRegister(std::string(aa), 1, &aa, &err) || !rq::ScratchRegister(std::string(aq), 1, &aq, &err))
+            if (!rq::ScratchRegister(std::string(aa), 1, &aa, &err) || !rq::ScratchRegister(std::string(aq), 1, &aq, &err) ||
+                (asLoops && !rq::ScratchRegister(std::string(ab), 1, &ab, &err)))
                 return fail(err);
-            if (!rq::AsCapturePart(ab, &ct, &cpb, &err)) return fail("its amplification shader's capture: " + err);
+            if (!rq::AsCapturePart(asLoops ? af : ab, &ct, &cpb, &err))
+                return fail("its amplification shader's capture: " + err);
+            if (asLoops && !AssembleParts(ab, &asBBytes, &err))
+                return fail("its amplification shader's part after the query does not assemble: " + err);
             if (!AssembleParts(aa, &asABytes, &err))
                 return fail("its amplification shader's part before the query does not assemble: " + err);
             if (!AssembleParts(aq, &asQBytes, &err))
@@ -1176,7 +1188,50 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         if (FAILED(hr)) return bail("the driver did not create its amplification shader's capture");
         self->asFed = true;
         self->payBytes = s.payBytes;
-        if (chain) {
+        if (chain && asLoops) {
+            // Its query in a loop (0.119.0): a stage of its own, a looping
+            // split as the mesh stage's is below, on the same root signature
+            // with its scratch buffer at u1; part F the capture.
+            auto* st = new (std::nothrow) Dxr11DrawPso();
+            if (!st) return bail("out of memory");
+            self->asStage = st;
+            st->rs = self->rs; st->rs->AddRef();
+            st->param = self->asParam;
+            st->mesh = true;
+            st->loops = true;
+            st->K = asK; st->G = asG; st->NT = asNT;
+            st->capStage = true;
+            st->capParam = self->param;
+            st->asCapture = self->asCapture; st->asCapture->AddRef();
+            st->payBytes = s.payBytes;
+            cd.CS.pShaderBytecode = asABytes.data();
+            cd.CS.BytecodeLength = asABytes.size();
+            hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&st->pass1));
+            if (FAILED(hr)) return bail("the driver did not create its amplification shader's part before the query");
+            cd.CS.pShaderBytecode = asBBytes.data();
+            cd.CS.BytecodeLength = asBBytes.size();
+            hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&st->passB));
+            if (FAILED(hr)) return bail("the driver did not create its amplification shader's part after the query");
+            cd.CS.pShaderBytecode = asQBytes.data();
+            cd.CS.BytecodeLength = asQBytes.size();
+            std::string aqwhy;
+            st->qCarrier = Dxr11RayQueryPso::TryCreate(dev, &cd, &aqwhy);
+            st->q = Dxr11RayQueryPso::From(st->qCarrier);
+            if (!st->qCarrier || !st->q) return bail("its amplification shader's query part was not lowered: " + aqwhy);
+            auto asp = std::make_shared<Dxr11RayQueryPso::SplitParts>();
+            asp->a = st->pass1; asp->a->AddRef();
+            asp->b = st->passB; asp->b->AddRef();
+            asp->rs = st->rs; asp->rs->AddRef();
+            asp->param = st->param;
+            asp->K = asK;
+            asp->G = asG;
+            asp->NT = asNT;
+            asp->loops = true;
+            st->meshSplit = asp;
+            self->asK = asK;
+            self->asG = asG;
+            self->asNT = asNT;
+        } else if (chain) {
             cd.CS.pShaderBytecode = asABytes.data();
             cd.CS.BytecodeLength = asABytes.size();
             hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&self->asA));
@@ -1346,7 +1401,9 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     self->Release();
     ProxyLog("[dxr-tier-11-proxy-log] RayQuery %s shader SPLIT at its query%s: %u dwords a thread (%u values "
              "stored), %u a group%s, numthreads(%u,%u,%u)%s\n", asOnly ? "amplification" : "mesh",
-             chain   ? " behind a RayQuery amplification shader, split too, its part after the query the capture"
+             chain && self->asStage ? " behind a RayQuery amplification shader with its query in a loop, split too: "
+                                      "rounds at submit, its part F the capture"
+             : chain ? " behind a RayQuery amplification shader, split too, its part after the query the capture"
              : fedAs ? " behind an amplification shader, its payload captured" : "", s.K, s.stored, s.G,
              s.saved.empty() ? "" : " (groupshared saved across the query)", s.threads[0], s.threads[1],
              s.threads[2], s.loops ? ", in a loop: rounds at submit, then part F" : "");

@@ -1184,7 +1184,9 @@ def main():
               # 0.117.0: beside a RayQuery pixel shader.
               'ms_asqps', 'ms_asqpsloop',
               # 0.118.0: a RayQuery amplification shader in front of one.
-              'as_rqpay', 'as_rqpay_sm66'):
+              'as_rqpay', 'as_rqpay_sm66',
+              # 0.119.0: its query in a loop.
+              'as_rqpayloop', 'as_rqpayloop_sm66'):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if os.path.isfile(path):
             ok.append(split_checks(f, path))
@@ -1202,8 +1204,9 @@ def main():
         ok.append(stage_checks('capture (%s)' % f, 'ascapture', [path], [], True)[0])
         ok.append(stage_checks('replay (%s)' % f, 'asreplay', [path], ['8', '4', '1'], True)[0])
     # 0.118.0: a RayQuery amplification shader's part B as the capture in
-    # front of a split RayQuery mesh shader, both rewriters alike.
-    for f in ('as_rqpay', 'as_rqpay_sm66'):
+    # front of a split RayQuery mesh shader, both rewriters alike; 0.119.0:
+    # with its query in a loop, its part F.
+    for f in ('as_rqpay', 'as_rqpay_sm66', 'as_rqpayloop', 'as_rqpayloop_sm66'):
         path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
         if not os.path.isfile(path):
             print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
@@ -1219,7 +1222,9 @@ def main():
             print('  FAILED   %-34s %s' % ('part capture (%s)' % f, r.stderr.strip()[:60]))
             ok.append(False)
             continue
-        ok.append(stage_checks('part capture (%s)' % f, 'aspartcapture', [parts[2]], [], True)[0])
+        fpart = parts[2] + '.f'
+        ok.append(stage_checks('part capture (%s)' % f, 'aspartcapture',
+                               [fpart if os.path.isfile(fpart) else parts[2]], [], True)[0])
     for name, why in (('ms_outelse', 'a mesh output before its query'), ('ms_loopin', 'a mesh output inside a loop')):
         early = os.path.join('phase6', 'cases', 'ms', name + '.ll')
         if not os.path.isfile(early):
