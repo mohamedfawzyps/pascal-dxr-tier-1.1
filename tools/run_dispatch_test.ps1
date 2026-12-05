@@ -1742,7 +1742,21 @@ else {
         # runs in 40.
         @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect', '--twice'); p = @('31'); d = 'an amplification-fed indirect DispatchMesh, the list executed twice' },
         @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--twice'); p = @('40'); d = 'the RayQuery pair, the list executed twice' },
-        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--count', '--twice'); p = @('11'); d = 'the looping pair indirect, the list executed twice' })
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--count', '--twice'); p = @('11'); d = 'the looping pair indirect, the list executed twice' },
+        # 0.121.0: all three stages RayQuery ones: the amplification stage's
+        # pending (its scratch u1, its capture u0), then the mesh stage (u1)
+        # and the pixel stage (u0) as behind a plain amplification shader.
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('39', '40', '34', '2', '28', '32', '33', '35', '36', '37', '38'); d = 'a RayQuery amplification shader in front of a RayQuery mesh shader beside a RayQuery pixel shader' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('39', '40', '6', '34'); d = 'the amplification shader''s query in a loop' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_ms_loop.hlsl'); p = @('6', '40'); d = 'the pixel shader''s query in a loop' },
+        @{ f = 'ms_asqpsloop';  x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--ps', 'phase6\cases\ms\ps_ms_loop.hlsl'); p = @('6', '39'); d = 'all three queries in loops' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay_sm66.hlsl', '--ps', 'phase6\cases\ms\ps_msq_sm66.hlsl'); p = @('40'); d = 'at Shader Model 6.6' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '39', '40', '38'); d = 'an indirect DispatchMesh of all three' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
+        @{ f = 'ms_asqpsloop';  x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '6'); d = 'indirect, both compute stages in loops' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around all three' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around all three' },
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect', '--twice'); p = @('40'); d = 'indirect, the list executed twice' })
     $k = 0
     $msCases = Select-Cases $msCases { param($c) (@($c.f) + $c.x) -join ' ' }
     foreach ($c in $msCases) {
@@ -1788,8 +1802,10 @@ else {
     # the next part of plan step 6.
     foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
                         w = 'declaring no payload behind an amplification shader' },
-                     @{ x = @('--ms', 'phase6\cases\ms\ms_asqps.hlsl', '--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl');
-                        w = 'a RayQuery amplification shader beside a RayQuery pixel shader' })) {
+                     # 0.121.0: the next part, a pixel shader behind an
+                     # amplification shader with the mesh shader unsplit.
+                     @{ x = @('--ms', 'phase6\cases\ms\ms_aspay.hlsl', '--as', 'phase6\cases\ms\as_rq.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl');
+                        w = 'a RayQuery amplification shader in front of a plain mesh shader beside a RayQuery pixel shader' })) {
         $mlog = 'ms_refuse.log'
         Remove-Item $mlog -ErrorAction SilentlyContinue
         $env:DXR_TIER11_ASTIER10 = '1'

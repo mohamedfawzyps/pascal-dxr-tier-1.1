@@ -165,6 +165,14 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.121.0: PLAN STEP 6 d, ALL THREE STAGES RAYQUERY ONES.** A RayQuery
+amplification shader in front of a RayQuery mesh shader beside a RayQuery
+pixel shader: 0.120.0's amplification stage pending, then 0.117.0's mesh and
+pixel stages. Its first indirect run crashed on a pending named as the last
+queued (the pixel stage's); now by index. ms section only. NEXT, refused by
+name: a RayQuery pixel shader behind an amplification shader (with or
+without a RayQuery amplification shader, the mesh shader unsplit).
+
 **0.120.0: PLAN STEP 6 d, THE PAIR INDIRECT; AND TWO WRONG RESULTS ON A
 LIST EXECUTED TWICE.** Every RayQuery amplification stage is a pending of
 its own (A, query, capture at submit, waited for), direct or per command.

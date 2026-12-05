@@ -724,7 +724,11 @@ void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* rea
     const bool stage = capBuf || asStage;
     Dxr11DrawPso* const pixelStage =
         (!stage && m_drawPso->vsStage && m_drawPso->vsStage->mesh) ? m_drawPso : nullptr;
-    Dxr11DrawPso* dp = stage ? m_drawPso->asStage : pixelStage ? m_drawPso->vsStage : m_drawPso;
+    // Beside a RayQuery pixel shader (0.121.0) the amplification stage is the
+    // mesh stage's, under the pixel stage bound.
+    Dxr11DrawPso* const meshPso =
+        (m_drawPso->vsStage && m_drawPso->vsStage->mesh) ? m_drawPso->vsStage : m_drawPso;
+    Dxr11DrawPso* dp = stage ? meshPso->asStage : pixelStage ? m_drawPso->vsStage : m_drawPso;
     if (!dp) return;
     ID3D12Device5* dev = RealDevice();
     auto refuse = [](const char* why) {
@@ -1027,7 +1031,9 @@ void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
         const std::shared_ptr<Dxr11DrawPend> asFin = m_openPendings.back().meshF;
         const size_t n1 = m_openPendings.size();
         QueueMeshLoop(0, 0, 0, readback.Get(), k, countBuf != nullptr, counts.Get(), true, true);
-        if (m_openPendings.size() > n1) m_openPendings.back().meshF->capFrom = asFin;
+        // The mesh stage's pending, the first queued (a pixel stage's follows
+        // it beside a RayQuery pixel shader, 0.121.0).
+        if (m_openPendings.size() > n1 && m_openPendings[n1].meshF) m_openPendings[n1].meshF->capFrom = asFin;
     }
     static LONG once = 0;
     if (InterlockedCompareExchange(&once, 1, 0) == 0)

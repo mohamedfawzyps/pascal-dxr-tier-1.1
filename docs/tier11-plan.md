@@ -490,6 +490,12 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   (`pstest --twice`). Next, refused by name: a RayQuery amplification shader
   beside a RayQuery pixel shader; then a RayQuery pixel shader behind an
   amplification shader.
+- d. A RayQuery amplification shader beside a RayQuery pixel shader DONE
+  0.121.0, with a RayQuery mesh shader between them: the amplification
+  stage's pending, then the mesh and pixel stages as behind a plain
+  amplification shader. Next, refused by name: a RayQuery pixel shader
+  behind an amplification shader, the mesh shader unsplit (the amplification
+  shader a RayQuery one or not).
 - 0.112.0, not a plan step: a RayQuery DXR shader's dispatch (step 4) on a
   GPU-written scene not read yet is deferred to submit instead of refused
   (the intermittent gitest --gpuinst failure).

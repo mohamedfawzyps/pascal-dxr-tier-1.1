@@ -24,6 +24,44 @@ not.
 
 ---
 
+## 0.121.0
+
+**Plan step 6 d: a RayQuery amplification shader in front of a RayQuery
+mesh shader beside a RayQuery pixel shader, all three split, is drawn.**
+Refused by name since 0.118.0.
+
+- Measured first: the shape runs natively on WARP, and the amplification
+  shader's query changes the image (4366 pixels against `as_pay` in its
+  place), so a skipped query is visible.
+- **No new machinery.** The amplification stage's pending of 0.120.0 (its
+  scratch at u1, its capture at u0, bound by root parameter), then the mesh
+  and pixel stages as behind a plain amplification shader (0.117.0): the
+  mesh stage at u1, the pixel stage at u0. The amplification stage's
+  pending is over before either runs, so the registers are free for it.
+  The capture keeps its own registers (only the mesh stage's replay moves
+  to u1). Proxy only; the rewriters did not change.
+- **Found by the first indirect run: a null dereference.** 0.120.0 named
+  the mesh stage's pending as the last one queued, which beside a RayQuery
+  pixel shader is the pixel stage's (it has no mesh part): a crash at
+  record time. Now by index. Only reachable in this shape, refused until
+  now.
+- **Tests** (WARP through `DXR_TIER11_ASTIER10`), all match WARP's native
+  run: `as_rqpay` and `as_rqpayloop` in front of `ms_asqps` and
+  `ms_asqpsloop` with `ps_msq` and `ps_ms_loop` (every stage's query in a
+  loop or not), 6.6, indirect and with a count buffer, pipeline statistics
+  and occlusion queries, and the list executed twice.
+- **Poisons, all diverge:** 39, 40, 34 and 6 for the amplification stage, 2
+  and 28 for the mesh stage, 32, 33 and 38 for the pixel stage, 35, 36 and
+  37 for the tables, 31 and 11 indirect.
+- **Refused by name, NEXT:** a RayQuery amplification shader in front of a
+  plain mesh shader beside a RayQuery pixel shader, which is a RayQuery
+  pixel shader behind an amplification shader (the mesh shader unsplit),
+  the next part of plan step 6.
+- Checks, per the per-step routine: rewriter checks 236 of 236; the
+  rewriter did not change, so no Escher comparison; dispatch suite section
+  ms only (103 cases, 242 poisons, 2 refusals), the full suite due at
+  0.123.0.
+
 ## 0.120.0
 
 **Plan step 6 d: an indirect DispatchMesh of a RayQuery amplification

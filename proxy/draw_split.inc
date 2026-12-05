@@ -995,8 +995,13 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     // scratch buffer at u1, and the pixel shader is split over its part B (or
     // F), as a vertex stage's is (0.101.0).
     const bool both = usesRq(px);
-    if (ampQ && both)
-        return fail("a RayQuery amplification shader beside a RayQuery pixel shader (the next part of plan step 6)");
+    // All three (0.121.0): the amplification stage's pending as in front of a
+    // RayQuery mesh shader alone, then the mesh and pixel stages as behind a
+    // plain amplification shader (0.117.0). In front of a plain mesh shader
+    // the pixel shader is behind an amplification shader, which is not split.
+    if (asOnly && both)
+        return fail("a RayQuery amplification shader in front of a plain mesh shader beside a RayQuery pixel shader "
+                    "(a RayQuery pixel shader behind an amplification shader, the next part of plan step 6)");
     if (!p.rootSignature) return fail("its root signature is only in its shaders, not seen created");
     const D3D12_SHADER_BYTECODE& stage = asOnly ? as : ms;
     std::string text, folded, err;
@@ -1076,7 +1081,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
                         " and " + std::to_string(s.payBytes) + " bytes)");
         // Beside a RayQuery pixel shader (0.117.0): the mesh stage's scratch
         // buffer at u1, for the capture and the replay as for its parts.
-        if (both && (!rq::ScratchRegister(std::string(ct), 1, &ct, &err) ||
+        if (both && ((!chain && !rq::ScratchRegister(std::string(ct), 1, &ct, &err)) ||
                      !rq::ScratchRegister(std::string(rt), 1, &rt, &err)))
             return fail(err);
         if (!AssembleParts(ct, &capBytes, &err)) return fail("its amplification shader's capture does not assemble: " + err);
@@ -1159,9 +1164,11 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         return bail(err);
     if (both) self->param = vsParam;
     // A RayQuery amplification shader in front (0.118.0): the mesh stage at
-    // u0, the amplification stage at u1.
+    // u0, the amplification stage at u1. Beside a RayQuery pixel shader
+    // (0.121.0) the mesh stage stays at u1 (the pixel stage at u0): the
+    // amplification stage's pending is over before either runs.
     if (chain) {
-        self->param = pixelParam;
+        if (!both) self->param = pixelParam;
         self->asParam = vsParam;
     }
     self->mesh = true;
@@ -1201,7 +1208,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
             st->loops = true;
             st->K = asK; st->G = asG; st->NT = asNT;
             st->capStage = true;
-            st->capParam = self->param;
+            st->capParam = pixelParam;
             st->asCapture = self->asCapture; st->asCapture->AddRef();
             st->payBytes = s.payBytes;
             cd.CS.pShaderBytecode = asABytes.data();
@@ -1257,7 +1264,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
             st->mesh = true;
             st->K = asK; st->G = asG; st->NT = asNT;
             st->capStage = true;
-            st->capParam = self->param;
+            st->capParam = pixelParam;
             st->asCapture = self->asCapture; st->asCapture->AddRef();
             st->payBytes = s.payBytes;
             st->pass1 = self->asA; st->pass1->AddRef();
