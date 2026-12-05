@@ -346,7 +346,10 @@ struct alignas(void*) CapSub {
 bool Dxr11DrawPso::RecordRootArgs(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, ID3D12CommandSignature* sig,
                                   bool meshSig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset, UINT stride,
                                   Microsoft::WRL::ComPtr<ID3D12Resource>* buf,
-                                  Microsoft::WRL::ComPtr<ID3D12Resource>* readback, UINT* words, std::string* why) {
+                                  Microsoft::WRL::ComPtr<ID3D12Resource>* readback, UINT* words, std::string* why,
+                                  ID3D12Resource* countBuf, UINT64 countOffset,
+                                  Microsoft::WRL::ComPtr<ID3D12Resource>* counts,
+                                  Microsoft::WRL::ComPtr<ID3D12Resource>* countsReadback) {
     DrawSigTag t{};
     std::vector<D3D12_INDIRECT_ARGUMENT_DESC> ad;
     if (!ReadSigTag(sig, &t, &ad)) {
@@ -377,8 +380,8 @@ bool Dxr11DrawPso::RecordRootArgs(ID3D12GraphicsCommandList4* cl, ID3D12Device* 
         }
         cap.push_back(c);
     }
-    if (n > 60) {
-        *why = "it sets more than 60 dwords of root arguments, past the capture's root constants";
+    if (n > kRootArgsRecord - 4) {
+        *why = "it sets more than 62 dwords of root arguments, past the capture's root constants";
         return false;
     }
     ID3D12CommandSignature* capSig = nullptr;
@@ -435,8 +438,11 @@ bool Dxr11DrawPso::RecordRootArgs(ID3D12GraphicsCommandList4* cl, ID3D12Device* 
         }
     }
     *words = n;
-    const UINT64 bytes = 4ull * (n + 1) * maxCount;
-    buf->Attach(DrawBuffer(dev, bytes, D3D12_HEAP_TYPE_DEFAULT));   // zeroed: a command that ran nothing reads 0
+    // A record of kRootArgsRecord dwords a command: 1 if it ran, its group
+    // counts (a mesh shader's, 0.124.0), then 62 values, the first n its own.
+    const UINT64 rec = 4ull * kRootArgsRecord;
+    const UINT64 bytes = rec * maxCount;
+    buf->Attach(DrawBuffer(dev, bytes, D3D12_HEAP_TYPE_DEFAULT));
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_READBACK;
     D3D12_RESOURCE_DESC rd{};
@@ -450,8 +456,24 @@ bool Dxr11DrawPso::RecordRootArgs(ID3D12GraphicsCommandList4* cl, ID3D12Device* 
         *why = "its root argument capture's buffers could not be created";
         return false;
     }
+    // A RayQuery mesh or amplification shader's split (0.124.0): the group
+    // counts in RecordMeshCounts's layout (the application's signature runs
+    // on no root signature but its own, so not by that capture), copied out
+    // of the records, and a count buffer's commands at dword 0.
+    const UINT64 cbytes = 16 + 12ull * maxCount;
+    if (counts) {
+        counts->Attach(DrawBuffer(dev, cbytes, D3D12_HEAP_TYPE_DEFAULT));
+        rd.Width = cbytes;
+        if (!*counts || FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                            IID_PPV_ARGS(countsReadback->ReleaseAndGetAddressOf())))) {
+            *why = "its group count buffers could not be created";
+            return false;
+        }
+    }
     // Cleared every execution: a closed list can run again, and a command
-    // that ran nothing this time must not read as having run last time.
+    // that ran nothing this time must not read as having run last time (nor
+    // keep last time's grid under the atomic max).
     ID3D12Resource* zeros = Fill(dev, bytes, false);
     if (!zeros) {
         *why = "its root argument capture's buffers could not be created";
@@ -459,31 +481,42 @@ bool Dxr11DrawPso::RecordRootArgs(ID3D12GraphicsCommandList4* cl, ID3D12Device* 
     }
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = buf->Get();
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    auto to = [&](D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES c) {
+    auto to = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES c) {
+        b.Transition.pResource = r;
         b.Transition.StateBefore = a;
         b.Transition.StateAfter = c;
         cl->ResourceBarrier(1, &b);
     };
-    to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    const auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, SRC = D3D12_RESOURCE_STATE_COPY_SOURCE,
+               DST = D3D12_RESOURCE_STATE_COPY_DEST;
+    to(buf->Get(), UAV, DST);
     cl->CopyBufferRegion(buf->Get(), 0, zeros, 0, bytes);
-    to(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    to(buf->Get(), DST, UAV);
     // No render target or depth: the capture writes none, and its pipeline
     // declares none.
     cl->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
     cl->SetGraphicsRootSignature(m_capRs);
     cl->SetPipelineState(pso);
     if (!meshSig) cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
-    cl->SetGraphicsRootUnorderedAccessView(1, (*buf)->GetGPUVirtualAddress());
     for (UINT k = 0; k < maxCount; ++k) {
-        const UINT m[2] = { k * (n + 1), n };
-        cl->SetGraphicsRoot32BitConstants(2, 2, m, 0);
+        cl->SetGraphicsRootUnorderedAccessView(1, (*buf)->GetGPUVirtualAddress() + rec * k);
         cl->ExecuteIndirect(capSig, 1, args, argOffset + (UINT64)k * stride, nullptr, 0);
     }
-    to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    to(buf->Get(), UAV, SRC);
+    if (counts) {
+        to(counts->Get(), UAV, DST);
+        for (UINT k = 0; k < maxCount; ++k) cl->CopyBufferRegion(counts->Get(), 16 + 12ull * k, buf->Get(), rec * k + 4, 12);
+        to(counts->Get(), DST, UAV);
+        if (countBuf && !RecordCommandCount(cl, dev, maxCount, countBuf, countOffset,
+                                            (*counts)->GetGPUVirtualAddress(), why))
+            return false;
+        to(counts->Get(), UAV, SRC);
+        cl->CopyBufferRegion(countsReadback->Get(), 0, counts->Get(), 0, cbytes);
+        to(counts->Get(), SRC, UAV);
+    }
     cl->CopyBufferRegion(readback->Get(), 0, buf->Get(), 0, bytes);
-    to(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    to(buf->Get(), SRC, UAV);
     return true;
 }
 

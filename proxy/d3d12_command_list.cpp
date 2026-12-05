@@ -966,12 +966,10 @@ void Dxr11CommandList::DrawSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     if ((m_drawPso->mesh || m_drawPso->meshDraw) != mesh)
         return RefuseDraw(mesh ? "a DispatchMesh signature on a pipeline without a mesh shader (the runtime's error)"
                                : "a draw signature on a mesh pipeline (the runtime's error)");
-    if (mesh && rootArgs && m_drawPso->vsStage)
-        return RefuseDraw("an indirect DispatchMesh whose signature sets root arguments, of a RayQuery mesh or "
-                          "amplification shader, whose split would need them per command (the next part of "
-                          "plan step 6)");
+    // A RayQuery mesh or amplification shader's split (0.124.0): root
+    // arguments captured with the group counts, set per command at submit.
     if (mesh && (m_drawPso->mesh || (m_drawPso->vsStage && m_drawPso->vsStage->mesh)))
-        return MeshSplitIndirect(sig, maxCount, args, argOffset, countBuf, countOffset, stride);
+        return MeshSplitIndirect(sig, maxCount, args, argOffset, countBuf, countOffset, stride, rootArgs);
     if (!maxCount || !args) return;
     if (maxCount > (1u << 20)) return RefuseDraw("an ExecuteIndirect of more than 1048576 commands");
     if (rootArgs) return DrawSplitRootArgs(sig, maxCount, args, argOffset, countBuf, countOffset, stride, mesh);
@@ -1040,7 +1038,7 @@ void Dxr11CommandList::DrawSplitRootArgs(ID3D12CommandSignature* sig, UINT maxCo
 // its groups read back there.
 void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args,
                                          UINT64 argOffset, ID3D12Resource* countBuf, UINT64 countOffset,
-                                         UINT stride) {
+                                         UINT stride, bool rootArgs) {
     // Beside a RayQuery pixel shader (0.109.0): the mesh stage's capture.
     Dxr11DrawPso* dp = (m_drawPso->vsStage && m_drawPso->vsStage->mesh) ? m_drawPso->vsStage : m_drawPso;
     ID3D12Device5* dev = RealDevice();
@@ -1051,13 +1049,45 @@ void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     if (!stride) stride = (UINT)sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
     Microsoft::WRL::ComPtr<ID3D12Resource> counts, readback;
     std::string why;
+    // A signature that sets root arguments (0.124.0): the application's
+    // signature runs on no root signature but its own, so the group counts
+    // come from the root argument capture's replay, which records each
+    // command's arguments too, set on every pending of the command at submit.
+    Microsoft::WRL::ComPtr<ID3D12Resource> rootBuf, rootRb;
+    UINT rootWords = 0;
+    std::vector<D3D12_INDIRECT_ARGUMENT_DESC> ad;
+    if (rootArgs && !Dxr11DrawPso::SignatureArgs(sig, &ad))
+        return RefuseDraw("an indirect DispatchMesh whose signature's arguments were not kept when it was created");
     SuspendQueries(m_real);
-    const bool ok = dp->RecordMeshCounts(m_real, dev, sig, maxCount, args, argOffset, stride, countBuf, countOffset,
-                                         &counts, &readback, &why);
+    const bool ok = rootArgs ? m_drawPso->RecordRootArgs(m_real, dev, sig, true, maxCount, args, argOffset, stride,
+                                                         &rootBuf, &rootRb, &rootWords, &why, countBuf,
+                                                         countOffset, &counts, &readback)
+                             : dp->RecordMeshCounts(m_real, dev, sig, maxCount, args, argOffset, stride, countBuf,
+                                                    countOffset, &counts, &readback, &why);
     ResumeQueries(m_real);
     if (countBuf) RestoreComputeAfterCapture();
     m_gfx.Replay(m_real);
     if (!ok) return RefuseDraw(("an indirect DispatchMesh: " + why).c_str());
+    // Every pending command k queued from `from` on: its draws carry the
+    // command and the capture (the mesh stage's part F, the pixel stage's
+    // draw beside it, the amplification stage's).
+    auto tagCommand = [&](size_t from, UINT k) {
+        if (!rootArgs) return;
+        auto tag = [&](const std::shared_ptr<Dxr11DrawPend>& d) {
+            if (!d) return;
+            d->cmdIndex = (int)k;
+            d->allCount = maxCount;
+            d->rootWords = rootWords;
+            d->rootCap = rootRb;
+            d->rootCapBuf = rootBuf;
+            d->rootArgs = ad;
+        };
+        for (size_t i = from; i < m_openPendings.size(); ++i) {
+            tag(m_openPendings[i].meshF);
+            tag(m_openPendings[i].rqDraw);
+            if (m_openPendings[i].meshF) tag(m_openPendings[i].meshF->then);
+        }
+    };
     // Behind an amplification shader (0.114.0): each command's grid is the
     // amplification shader's, captured at submit.
     // Its amplification shader a RayQuery one too (0.120.0): per command, its
@@ -1065,8 +1095,10 @@ void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     // capture, over the command's grid read at submit, waited for), then the
     // mesh stage's, which takes that capture.
     for (UINT k = 0; k < maxCount; ++k) {
+        const size_t from = m_openPendings.size();
         if (!dp->asStage) {
             QueueMeshLoop(0, 0, 0, readback.Get(), k, countBuf != nullptr, counts.Get(), dp->asFed, dp->asFed);
+            tagCommand(from, k);
             continue;
         }
         const size_t n0 = m_openPendings.size();
@@ -1079,6 +1111,7 @@ void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
         // The mesh stage's pending, the first queued (a pixel stage's follows
         // it beside a RayQuery pixel shader, 0.121.0).
         if (m_openPendings.size() > n1 && m_openPendings[n1].meshF) m_openPendings[n1].meshF->capFrom = asFin;
+        tagCommand(from, k);
     }
     static LONG once = 0;
     if (InterlockedCompareExchange(&once, 1, 0) == 0)
@@ -2323,11 +2356,10 @@ bool Dxr11CommandList::FillRecordsNow(ID3D12CommandQueue* queue, SubmitFn submit
 // taken then. DXR_TIER11_SPLITPOISON, for the suite: =43 no command's
 // arguments set (the values bound before the ExecuteIndirect); =44 command
 // 0's set for every command.
-bool Dxr11CommandList::PatchRootArgs(Dxr11PendingDispatch& pend) {
-    Dxr11DrawPend& d = *pend.rqDraw;
+bool Dxr11CommandList::PatchRootArgs(Dxr11PendingDispatch& pend, Dxr11DrawPend& d) {
     if (SplitPoison() == 43 || !d.rootCap) return true;
     const UINT k = SplitPoison() == 44 ? 0 : (UINT)d.cmdIndex;
-    const UINT n = d.rootWords + 1;
+    const UINT n = Dxr11DrawPso::kRootArgsRecord;
     std::vector<UINT> rec(n, 0);
     void* mp = nullptr;
     D3D12_RANGE rr{ 4ull * n * k, 4ull * n * (k + 1) };
@@ -2339,12 +2371,18 @@ bool Dxr11CommandList::PatchRootArgs(Dxr11PendingDispatch& pend) {
     D3D12_RANGE nw{ 0, 0 };
     d.rootCap->Unmap(0, &nw);
     if (!rec[0]) return true;   // the command ran nothing: its passes draw nothing either
-    UINT w = 1;
+    // The bindings of the compute parts, and the graphics state of the
+    // draws a split issues at submit (a mesh split's part B or F, the pixel
+    // stage's passes beside it), which set no root arguments of their own.
+    std::vector<Dxr11RootParam*> sets = { pend.bindings.roots, d.gfx.roots };
+    if (d.then) sets.push_back(d.then->gfx.roots);
+    for (Dxr11RootParam* roots : sets) {
+    UINT w = 4;
     for (const auto& a : d.rootArgs) {
         if (a.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT) {
             const UINT p = a.Constant.RootParameterIndex;
             if (p >= Dxr11Bindings::kMaxRootParams) return true;
-            Dxr11RootParam& r = pend.bindings.roots[p];
+            Dxr11RootParam& r = roots[p];
             const UINT end = a.Constant.DestOffsetIn32BitValues + a.Constant.Num32BitValuesToSet;
             if (r.kind != Dxr11RootParam::Constants) { r = Dxr11RootParam(); r.kind = Dxr11RootParam::Constants; }
             if (r.constants.size() < end) r.constants.resize(end, 0);
@@ -2362,10 +2400,12 @@ bool Dxr11CommandList::PatchRootArgs(Dxr11PendingDispatch& pend) {
                    : a.Type == D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW ? Dxr11RootParam::SRV
                                                                                  : Dxr11RootParam::UAV;
             r.address = (D3D12_GPU_VIRTUAL_ADDRESS)rec[w] | ((D3D12_GPU_VIRTUAL_ADDRESS)rec[w + 1] << 32);
-            pend.bindings.roots[p] = r;
+            roots[p] = r;
             w += 2;
         }
     }
+    }
+    if (!pend.rq) return true;
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> sc;
     std::string why;
     const Dxr11Bindings app = m_bindings;
@@ -2374,7 +2414,7 @@ bool Dxr11CommandList::PatchRootArgs(Dxr11PendingDispatch& pend) {
     m_bindings = app;
     if (!exact) sc.clear();
     if (exact != pend.rqExact || sc != pend.rqScenes) {
-        RefuseDraw("a command of it sets root arguments that change the scene its RayQuery pixel shader "
+        RefuseDraw("a command of it sets root arguments that change the scene its RayQuery shader "
                    "traces (the next part of plan step 6)");
         return false;
     }
@@ -2984,6 +3024,12 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             // an indirect command's args are read from again when the list is
             // executed again).
             Microsoft::WRL::ComPtr<ID3D12Resource> asCapRb = pend.readback;
+            // A command of a root-argument signature (0.123.0, a mesh or
+            // amplification shader's split 0.124.0): its bindings and its
+            // draws' graphics state take the root arguments it set, before
+            // anything of it runs, and its scene is resolved again.
+            if (Dxr11DrawPend* rd = pend.rqDraw ? pend.rqDraw.get() : pend.meshF.get())
+                if (rd->cmdIndex >= 0 && !PatchRootArgs(pend, *rd)) continue;
             // A command of an indirect DispatchMesh behind an amplification
             // shader (0.114.0): its amplification grid, read back, and (whether
             // a count buffer let it run) as a command of 0.107.0's; then the
@@ -3179,10 +3225,6 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                         D3D12_RANGE nw{ 0, 0 };
                         pend.readback->Unmap(0, &nw);
                     }
-                    // A command of a root-argument signature (0.123.0): the
-                    // query part's bindings take the root arguments it set,
-                    // and the scene is resolved again through them.
-                    if (pend.rqDraw->cmdIndex >= 0 && !PatchRootArgs(pend)) continue;
                     // No invocation: pass 2 would draw nothing either, unless
                     // it writes stream output (0.102.0), which its stages before
                     // the rasterizer write whatever reaches a pixel. Then a pool

@@ -406,7 +406,10 @@ def asfed_compute(text, ptype, K, NT, G, guard):
             lab = body[0][:-1]
             pre = pre[1:]
         else:
-            raise Unsupported('a part A with no entry label')
+            # An entry nothing branches to (0.124.0: a part A of one block,
+            # its query's Proceed loop in Q): the normaliser left it
+            # unlabelled, so the code after the guard takes a label of its own.
+            lab = 'sp.pbody'
         new = ['sp.pentry:'] + pre + ['  %sp.pz = icmp uge i32 %sp.gl, %sp.nn',
                                       '  br i1 %%sp.pz, label %%sp.pret, label %%%s' % lab, '', 'sp.pret:',
                                       '  ret void', '', '%s:' % lab] + t + out

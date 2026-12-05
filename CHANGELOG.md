@@ -24,6 +24,50 @@ not.
 
 ---
 
+## 0.124.0
+
+**Plan step 6: an indirect DispatchMesh whose signature sets root
+arguments, of a RayQuery mesh or amplification shader, is drawn.** Refused
+by name in 0.123.0. Every shape of the mesh pipeline 0.123.0 left out: a
+RayQuery mesh shader (its query in a loop or not, beside a RayQuery pixel
+shader or not), a RayQuery amplification shader, and either behind or in
+front of the other, RayQuery or not.
+
+- **The group counts come from the root argument capture.** The split reads
+  each command's grid at submit, and its own capture replays the
+  application's signature on a root signature of the shim's, which a
+  signature that sets root arguments cannot run on. The capture mesh shader
+  now counts its groups as `group_count_ms.hlsl` does, into its record,
+  copied out in that capture's layout, with a count buffer's commands.
+- **The capture's records are a fixed 66 dwords a command**, addressed by
+  the root UAV: 1 if it ran, the group counts, then 62 values. Its root
+  signature is 62 constants and one root UAV, so any signature the
+  extended root signature allows fits. **0.123.0's capture root signature
+  was 64 dwords; a second UAV took it past the limit, and every capture
+  failed to create, refused by name**, found on the first run.
+- **At submit**, before anything of a command runs, its root arguments go
+  into its compute parts' bindings and into the graphics state of the draws
+  the split issues itself (a mesh split's part B or F, the pixel stage's
+  passes beside it, the amplification stage's capture), which set none of
+  their own; then its scene is resolved again (`PatchRootArgs`).
+- **Fixed on the way, both rewriters:** a mesh shader behind an
+  amplification shader whose part A is one block (its query's Proceed loop
+  starting in the entry block) was not lowered, "a part A with no entry
+  label": the normaliser labels the entry only when something branches to
+  it. The guard's code now takes a label of its own. **WARP drew it
+  natively, so the first run read as a match**; the suite checks the log for
+  the split, which is what showed it.
+- **Tests** (WARP through `DXR_TIER11_ASTIER10`), all match WARP's native
+  run: `ms_rq_rootargs` and `ms_rq_rootargs_loop` (their Proceed loops
+  commit by thresholds from b1, A1 written after the query), beside
+  `ps_msq_rootargs`; `as_rq_rootargs` in front of `ms_aspay`;
+  `ms_asq_rootargs` behind `as_pay` and behind `as_rqpay_rootargs`; with a
+  count buffer and with the list executed twice.
+- **Poisons, all diverge:** 43 and 44 on every shape, 11 with a count buffer.
+- **Refused by name, NEXT**, the rest of plan step 6: a command whose root arguments change the scene its query traces, a mesh output before its query on an if-else path, a mesh output inside a loop of a mesh shader whose query is in a loop, an amplification shader with more than one DispatchMesh site, and RayQuery in a geometry, hull or domain shader. The
+  first is not reachable from pstest, whose scene no signature sets.
+- Checks: rewriter checks 248 of 248; the rewriter changed, so the Escher comparison: 845 of 845 byte-identical; dispatch suite sections ps and ms (the capture's record changed under the ps path too): 253 cases matching, 528 poison runs diverging, the refusal logged; the full suite next due at 0.126.0.
+
 ## 0.123.0
 
 **Plan step 6: an indirect draw whose signature sets root arguments, of a

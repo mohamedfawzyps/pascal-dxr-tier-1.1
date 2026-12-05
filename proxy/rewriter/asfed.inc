@@ -534,13 +534,13 @@ bool AsFedCompute(const std::string& text, const std::string& ptype, unsigned K,
     }
     std::vector<std::string> nb;
     if (guard) {
-        if (body.empty() || body[0].empty() || body[0].back() != ':') {
-            *why = "a part A with no entry label";
-            return false;
-        }
-        const std::string lab = body[0].substr(0, body[0].size() - 1);
+        // An entry nothing branches to (0.124.0: a part A of one block, its
+        // query's Proceed loop in Q): the normaliser left it unlabelled, so
+        // the code after the guard takes a label of its own.
+        const bool labelled = !body.empty() && !body[0].empty() && body[0].back() == ':';
+        const std::string lab = labelled ? body[0].substr(0, body[0].size() - 1) : "sp.pbody";
         nb.push_back("sp.pentry:");
-        nb.insert(nb.end(), pre.begin() + 1, pre.end());
+        nb.insert(nb.end(), pre.begin() + (labelled ? 1 : 0), pre.end());
         for (const char* s : { "  %sp.pz = icmp uge i32 %sp.gl, %sp.nn" }) nb.push_back(s);
         nb.push_back("  br i1 %sp.pz, label %sp.pret, label %" + lab);
         nb.push_back("");

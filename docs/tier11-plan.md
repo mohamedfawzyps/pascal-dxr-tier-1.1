@@ -506,6 +506,10 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   vertex shader too): each command a draw of its own, its root arguments
   captured and set on the query part's bindings at submit. Next, refused by
   name, the rest of step 6: a root-argument signature for a RayQuery mesh or amplification shader's split, a command whose root arguments change the scene its query traces, a mesh output before its query on an if-else path, a mesh output inside a loop of a mesh shader whose query is in a loop, an amplification shader with more than one DispatchMesh site, and RayQuery in a geometry, hull or domain shader.
+- Root arguments for a RayQuery mesh or amplification shader's split, DONE
+  0.124.0: the capture counts each command's groups too; its arguments set
+  on its compute parts' bindings and its split's own draws at submit. Next,
+  refused by name, the rest of step 6: a command whose root arguments change the scene its query traces, a mesh output before its query on an if-else path, a mesh output inside a loop of a mesh shader whose query is in a loop, an amplification shader with more than one DispatchMesh site, and RayQuery in a geometry, hull or domain shader.
 - 0.112.0, not a plan step: a RayQuery DXR shader's dispatch (step 4) on a
   GPU-written scene not read yet is deferred to submit instead of refused
   (the intermittent gitest --gpuinst failure).

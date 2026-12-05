@@ -546,7 +546,8 @@ private:
     // Behind an amplification shader (0.113.0): its capture now, the rest at submit.
     void QueueMeshAsFed(UINT x, UINT y, UINT z);
     void MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset,
-                           ID3D12Resource* countBuf, UINT64 countOffset, UINT stride);   // 0.107.0
+                           ID3D12Resource* countBuf, UINT64 countOffset, UINT stride,
+                           bool rootArgs = false);   // 0.107.0; root arguments 0.124.0
     // A draw with a RayQuery pixel shader's pipeline bound (0.91.0).
     void DrawSplit(bool indexed, UINT a, UINT b, UINT c, INT d, UINT e);
     // The same for an ExecuteIndirect of draws (0.93.0).
@@ -573,7 +574,8 @@ private:
     bool RayQueryScenes(Dxr11RayQueryPso* rq, std::vector<D3D12_GPU_VIRTUAL_ADDRESS>* out);
     // 0.123.0: a command of an indirect draw whose signature sets root
     // arguments, its arguments set on the query part's bindings at submit.
-    bool PatchRootArgs(Dxr11PendingDispatch& pend);
+    // `d` the pending's draw holding the command (its rqDraw or meshF).
+    bool PatchRootArgs(Dxr11PendingDispatch& pend, Dxr11DrawPend& d);
     void DrawSplitRootArgs(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset,
                            ID3D12Resource* countBuf, UINT64 countOffset, UINT stride, bool mesh);
     ID3D12Device5* RealDevice();

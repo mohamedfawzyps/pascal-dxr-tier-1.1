@@ -1803,7 +1803,21 @@ else {
         @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs'); p = @('43', '44'); d = 'an indirect DispatchMesh whose signature sets root arguments' },
         @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs', '--count'); p = @('11'); d = 'root arguments, a count buffer' },
         @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs', '--twice'); p = @('44'); d = 'root arguments, the list executed twice' },
-        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs'); p = @('44'); d = 'root arguments, behind an amplification shader' })
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs'); p = @('44'); d = 'root arguments, behind an amplification shader' },
+        # 0.124.0: root arguments for a RayQuery mesh or amplification
+        # shader's split, captured with each command's group counts and set at
+        # submit on its compute parts' bindings and its draws' graphics state.
+        @{ f = 'ms_rq_rootargs';      x = @('--rootargs'); p = @('43', '44'); d = 'root arguments, a RayQuery mesh shader' },
+        @{ f = 'ms_rq_rootargs';      x = @('--rootargs', '--count'); p = @('11'); d = 'root arguments, a RayQuery mesh shader, a count buffer' },
+        @{ f = 'ms_rq_rootargs';      x = @('--rootargs', '--twice'); p = @('44'); d = 'root arguments, a RayQuery mesh shader, the list executed twice' },
+        @{ f = 'ms_rq_rootargs_loop'; x = @('--rootargs'); p = @('43', '44'); d = 'root arguments, the mesh shader''s query in a loop' },
+        @{ f = 'ms_rq_rootargs';      x = @('--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs'); p = @('43', '44'); d = 'root arguments, beside a RayQuery pixel shader' },
+        @{ f = 'ms_aspay';            x = @('--as', 'phase6\cases\ms\as_rq_rootargs.hlsl', '--rootargs'); p = @('43', '44'); d = 'root arguments, a RayQuery amplification shader' },
+        @{ f = 'ms_aspay';            x = @('--as', 'phase6\cases\ms\as_rq_rootargs.hlsl', '--rootargs', '--count'); p = @('11'); d = 'root arguments, a RayQuery amplification shader, a count buffer' },
+        @{ f = 'ms_asq_rootargs';     x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--rootargs'); p = @('43', '44'); d = 'root arguments, a RayQuery mesh shader behind an amplification shader, a part A of one block' },
+        @{ f = 'ms_asq_rootargs';     x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--rootargs', '--twice'); p = @('44'); d = 'the same, the list executed twice' },
+        @{ f = 'ms_asq_rootargs';     x = @('--as', 'phase6\cases\ms\as_rqpay_rootargs.hlsl', '--rootargs'); p = @('43', '44'); d = 'root arguments, both RayQuery ones' },
+        @{ f = 'ms_asq_rootargs';     x = @('--as', 'phase6\cases\ms\as_rqpay_rootargs.hlsl', '--rootargs', '--count'); p = @('11'); d = 'root arguments, both RayQuery ones, a count buffer' })
     $k = 0
     $msCases = Select-Cases $msCases { param($c) (@($c.f) + $c.x) -join ' ' }
     foreach ($c in $msCases) {
@@ -1845,13 +1859,12 @@ else {
     }
     if (-not $Match) {
     # Refused by name, shown reached: a mesh shader declaring no payload
-    # behind an amplification shader, which D3D12 refuses too (0.116.0); and
-    # the next part of plan step 6 (0.123.0): a root-argument signature for a
-    # RayQuery mesh or amplification shader's split.
+    # behind an amplification shader, which D3D12 refuses too (0.116.0). The
+    # next part of plan step 6 (a command whose root arguments change the
+    # scene its query traces) is not reachable from pstest: its scene is a
+    # root SRV no signature of it sets.
     foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
-                        w = 'declaring no payload behind an amplification shader' },
-                     @{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs');
-                        w = 'whose signature sets root arguments, of a RayQuery mesh or amplification shader' })) {
+                        w = 'declaring no payload behind an amplification shader' })) {
         $mlog = 'ms_refuse.log'
         Remove-Item $mlog -ErrorAction SilentlyContinue
         $env:DXR_TIER11_ASTIER10 = '1'

@@ -481,16 +481,21 @@ public:
     // application gave them (false for one not tagged); the same signature on
     // this pipeline's extended root signature, for its passes (the root
     // parameters keep their indices), made once; and each command's root
-    // arguments, captured into `*buf` and, copied, `*readback`: words + 1
-    // dwords a command, 1 when the command ran, then its root arguments in
-    // signature order (a root view's address as two dwords). Replaces the
+    // arguments, captured into `*buf` and, copied, `*readback`: a record of
+    // kRootArgsRecord dwords a command, 1 when the command ran, its mesh
+    // group counts (0.124.0), then its root arguments in signature order (a
+    // root view's address as two dwords). Optionally (0.124.0) the group
+    // counts in RecordMeshCounts's layout too. Replaces the
     // graphics root signature, pipeline and topology: the caller restores them.
     static bool SignatureArgs(ID3D12CommandSignature* sig, std::vector<D3D12_INDIRECT_ARGUMENT_DESC>* out);
+    static const UINT kRootArgsRecord = 66;   // dwords (proxy/root_args_vs.hlsl)
     ID3D12CommandSignature* PassSignature(ID3D12Device* dev, ID3D12CommandSignature* sig);
     bool RecordRootArgs(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, ID3D12CommandSignature* sig, bool mesh,
                         UINT maxCount, ID3D12Resource* args, UINT64 argOffset, UINT stride,
                         Microsoft::WRL::ComPtr<ID3D12Resource>* buf, Microsoft::WRL::ComPtr<ID3D12Resource>* readback,
-                        UINT* words, std::string* why);
+                        UINT* words, std::string* why, ID3D12Resource* countBuf = nullptr, UINT64 countOffset = 0,
+                        Microsoft::WRL::ComPtr<ID3D12Resource>* counts = nullptr,
+                        Microsoft::WRL::ComPtr<ID3D12Resource>* countsReadback = nullptr);
     bool RecordMeshCounts(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, ID3D12CommandSignature* sig,
                           UINT maxCount, ID3D12Resource* args, UINT64 argOffset, UINT stride,
                           ID3D12Resource* countBuf, UINT64 countOffset,

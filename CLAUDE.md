@@ -165,6 +165,17 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.124.0: PLAN STEP 6, ROOT ARGUMENTS FOR A RAYQUERY MESH OR
+AMPLIFICATION SHADER'S SPLIT.** The root argument capture counts each
+command's mesh groups too (the split's own capture cannot run a signature
+that sets root arguments); at submit each command's arguments go into its
+compute parts' bindings and its split's own draws' graphics state. **0.123.0's
+capture root signature was 64 dwords, so a second UAV failed it**: now 62
+constants and one root UAV, 66-dword records. Fixed both rewriters: a part A
+of one block behind an amplification shader was not lowered (no entry
+label), and **WARP drew it natively, so it read as a match until the log was
+checked for the split.** NEXT, each refused by name: a command whose root arguments change the scene its query traces, a mesh output before its query on an if-else path, a mesh output inside a loop of a mesh shader whose query is in a loop, an amplification shader with more than one DispatchMesh site, and RayQuery in a geometry, hull or domain shader.
+
 **0.123.0: PLAN STEP 6, AN INDIRECT DRAW WHOSE SIGNATURE SETS ROOT
 ARGUMENTS.** Every command is a draw of its own: its root arguments captured
 first (each command replayed alone through a signature of the shim's that
