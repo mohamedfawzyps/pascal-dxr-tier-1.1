@@ -1246,6 +1246,31 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
             self->asK = asK;
             self->asG = asG;
             self->asNT = asNT;
+            // An indirect DispatchMesh of the pair (0.120.0): the same parts
+            // as a stage of its own, run at submit once a command's grid is
+            // read (A, the query, then part B the capture).
+            auto* st = new (std::nothrow) Dxr11DrawPso();
+            if (!st) return bail("out of memory");
+            self->asStage = st;
+            st->rs = self->rs; st->rs->AddRef();
+            st->param = self->asParam;
+            st->mesh = true;
+            st->K = asK; st->G = asG; st->NT = asNT;
+            st->capStage = true;
+            st->capParam = self->param;
+            st->asCapture = self->asCapture; st->asCapture->AddRef();
+            st->payBytes = s.payBytes;
+            st->pass1 = self->asA; st->pass1->AddRef();
+            st->qCarrier = self->asQCarrier; st->qCarrier->AddRef();
+            st->q = self->asQ;
+            auto asp = std::make_shared<Dxr11RayQueryPso::SplitParts>();
+            asp->a = st->pass1; asp->a->AddRef();
+            asp->rs = st->rs; asp->rs->AddRef();
+            asp->param = st->param;
+            asp->K = asK;
+            asp->G = asG;
+            asp->NT = asNT;
+            st->meshSplit = asp;
         }
     }
     // The query in a loop (0.106.0): B a compute shader too, the rounds a
@@ -1401,7 +1426,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     self->Release();
     ProxyLog("[dxr-tier-11-proxy-log] RayQuery %s shader SPLIT at its query%s: %u dwords a thread (%u values "
              "stored), %u a group%s, numthreads(%u,%u,%u)%s\n", asOnly ? "amplification" : "mesh",
-             chain && self->asStage ? " behind a RayQuery amplification shader with its query in a loop, split too: "
+             chain && asLoops ? " behind a RayQuery amplification shader with its query in a loop, split too: "
                                       "rounds at submit, its part F the capture"
              : chain ? " behind a RayQuery amplification shader, split too, its part after the query the capture"
              : fedAs ? " behind an amplification shader, its payload captured" : "", s.K, s.stored, s.G,

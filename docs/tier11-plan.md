@@ -484,6 +484,12 @@ helper lanes. Probe first on one pixel shader; decide per stage.
   name: the pair indirect, a RayQuery amplification shader beside a
   RayQuery pixel shader; then a RayQuery pixel shader behind an
   amplification shader.
+- d. The pair indirect DONE 0.120.0: the amplification stage a pending of
+  its own per command (and for a direct pair too), its capture made at
+  submit. Fixed on the way: two wrong results on a list executed twice
+  (`pstest --twice`). Next, refused by name: a RayQuery amplification shader
+  beside a RayQuery pixel shader; then a RayQuery pixel shader behind an
+  amplification shader.
 - 0.112.0, not a plan step: a RayQuery DXR shader's dispatch (step 4) on a
   GPU-written scene not read yet is deferred to submit instead of refused
   (the intermittent gitest --gpuinst failure).

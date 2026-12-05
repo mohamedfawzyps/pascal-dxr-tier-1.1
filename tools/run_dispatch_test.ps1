@@ -1723,7 +1723,26 @@ else {
         @{ f = 'ms_asq_sm66';   x = @('--as', 'phase6\cases\ms\as_rqpayloop_sm66.hlsl'); p = @('6', '40'); d = 'the same at Shader Model 6.6' },
         @{ f = 'ms_asqloop';    x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl'); p = @('6', '39', '28'); d = 'both queries in loops' },
         @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--query', 'stats'); p = @('25', '40'); d = 'pipeline statistics around both' },
-        @{ f = 'ms_asqloop';    x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around both' })
+        @{ f = 'ms_asqloop';    x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around both' },
+        # 0.120.0: an indirect DispatchMesh of the pair: per command the
+        # amplification stage's pending over the command's grid, its capture
+        # made and waited for at submit, then the mesh stage's. =31 every
+        # command reads command 0's grid, =11 the count buffer ignored.
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--indirect'); p = @('31', '39', '40', '34', '35', '36', '37', '2', '28'); d = 'an indirect DispatchMesh of a RayQuery amplification shader in front of a RayQuery mesh shader' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--count'); p = @('11'); d = 'the same with a count buffer' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--indirect'); p = @('31', '39', '40', '6', '34', '35', '2', '28'); d = 'its query in a loop' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--count'); p = @('11'); d = 'the same with a count buffer' },
+        @{ f = 'ms_asq_sm66';   x = @('--as', 'phase6\cases\ms\as_rqpay_sm66.hlsl', '--indirect'); p = @('31'); d = 'at Shader Model 6.6' },
+        @{ f = 'ms_asqloop';    x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--indirect'); p = @('31', '6'); d = 'both queries in loops' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--indirect', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around it' },
+        # 0.120.0: pstest --twice executes every list again: what the shim
+        # reads at submit has to be read again from the same place. 0.114.0
+        # read the second execution's grid from the capture's readback
+        # (5316 pixels wrong); 0.118.0's record-time pair drew wrong 1 to 3
+        # runs in 40.
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--indirect', '--twice'); p = @('31'); d = 'an amplification-fed indirect DispatchMesh, the list executed twice' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--twice'); p = @('40'); d = 'the RayQuery pair, the list executed twice' },
+        @{ f = 'ms_asq';        x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--count', '--twice'); p = @('11'); d = 'the looping pair indirect, the list executed twice' })
     $k = 0
     $msCases = Select-Cases $msCases { param($c) (@($c.f) + $c.x) -join ' ' }
     foreach ($c in $msCases) {
@@ -1766,15 +1785,9 @@ else {
     if (-not $Match) {
     # Refused by name, shown reached: a mesh shader declaring no payload
     # behind an amplification shader, which D3D12 refuses too (0.116.0); and
-    # the next parts of plan step 6 (0.118.0).
+    # the next part of plan step 6.
     foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
                         w = 'declaring no payload behind an amplification shader' },
-                     # 0.118.0: the next parts of plan step 6 (the indirect
-                     # one with its query in a loop too, 0.119.0).
-                     @{ x = @('--ms', 'phase6\cases\ms\ms_asq.hlsl', '--as', 'phase6\cases\ms\as_rqpay.hlsl', '--indirect');
-                        w = 'an indirect DispatchMesh of a RayQuery amplification shader in front of a RayQuery mesh shader' },
-                     @{ x = @('--ms', 'phase6\cases\ms\ms_asq.hlsl', '--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--indirect');
-                        w = 'an indirect DispatchMesh of a RayQuery amplification shader in front of a RayQuery mesh shader' },
                      @{ x = @('--ms', 'phase6\cases\ms\ms_asqps.hlsl', '--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl');
                         w = 'a RayQuery amplification shader beside a RayQuery pixel shader' })) {
         $mlog = 'ms_refuse.log'

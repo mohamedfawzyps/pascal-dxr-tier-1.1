@@ -113,6 +113,10 @@ static bool g_queryOuter = false;
 // <out>.u and compared exactly: what the application's own stages wrote
 // there (gs/gs_count.hlsl counts its invocations).
 static bool g_uavOut = false;
+// --twice (0.120.0): every list executed a second time once the first has
+// run, as an application may execute a closed list again: whatever the shim
+// reads at submit has to be read again, from the same place.
+static bool g_twice = false;
 // --ms f.hlsl [--as f.hlsl] (0.104.0): a mesh pipeline (the stream form),
 // drawn with DispatchMesh(16, 16, 1) (an amplification shader dispatches its
 // own), its pixel shader the grid's. A name holding "sm66" compiles at 6.6.
@@ -215,6 +219,14 @@ struct Gpu {
         if (fence->GetCompletedValue() < fv) {
             fence->SetEventOnCompletion(fv, evt);
             WaitForSingleObject(evt, INFINITE);
+        }
+        if (g_twice) {
+            queue->ExecuteCommandLists(1, l);
+            HR(queue->Signal(fence.Get(), ++fv), "Signal");
+            if (fence->GetCompletedValue() < fv) {
+                fence->SetEventOnCompletion(fv, evt);
+                WaitForSingleObject(evt, INFINITE);
+            }
         }
         HR(alloc->Reset(), "alloc Reset");
         HR(list->Reset(alloc.Get(), nullptr), "list Reset");
@@ -1302,6 +1314,7 @@ int main(int argc, char** argv) {
             }
             if (std::string(argv[i]) == "--queryctl") g_queryOuter = true;
             if (std::string(argv[i]) == "--uavout") g_uavOut = true;
+            if (std::string(argv[i]) == "--twice") g_twice = true;
             if (std::string(argv[i]) == "--ms" && i + 1 < argc) g_msFile = argv[++i];
             if (std::string(argv[i]) == "--as" && i + 1 < argc) g_asFile = argv[++i];
             if (std::string(argv[i]) == "--count") g_indirect = g_count = true;

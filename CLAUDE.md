@@ -165,6 +165,17 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.120.0: PLAN STEP 6 d, THE PAIR INDIRECT; AND TWO WRONG RESULTS ON A
+LIST EXECUTED TWICE.** Every RayQuery amplification stage is a pending of
+its own (A, query, capture at submit, waited for), direct or per command.
+**0.118.0's record-time pair drew wrong 1 to 3 runs in 40 executed twice**
+(cause not established, path gone); **0.114.0 read a second execution's
+grids from the capture** (5316 pixels). `pstest --twice` shows both. Full
+suite run. NEXT, refused by name: a RayQuery amplification shader beside a
+RayQuery pixel shader; then a RayQuery pixel shader behind an amplification
+shader. **A closed list can run again: anything read at submit must be read
+from where it was, every time.**
+
 **0.119.0: PLAN STEP 6 d, ITS QUERY IN A LOOP.** The amplification stage a
 looping split of its own (A, Q, B compute in rounds at submit, scratch at
 u1), part F the capture, read back and waited for before the mesh stage

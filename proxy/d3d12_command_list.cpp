@@ -658,29 +658,22 @@ void Dxr11CommandList::QueueMeshAsFed(UINT x, UINT y, UINT z) {
             readback.Reset();
     }
     if (!cap || !readback) return refuse("its capture buffer could not be created");
-    // A RayQuery amplification shader with its query in a loop in front
-    // (0.119.0): its rounds and its part F, the capture, at submit, as a
-    // pending of their own before the mesh stage's, which reads the capture.
+    // A RayQuery amplification shader in front (0.118.0; its query in a loop,
+    // 0.119.0): its A and query part (in rounds if in a loop) and the capture
+    // at submit, as a pending of their own before the mesh stage's, which
+    // reads the capture. (0.118.0 ran A, the query and the capture here, at
+    // record time: drawn wrong 1 to 3 runs in 40 when the list was executed a
+    // second time, cause not established; gone in 0.120.0.)
     if (dp->asStage) {
         if (!dp->asStage->meshSplit) return refuse("its amplification stage has no split");
         QueueMeshLoop(x, y, z, nullptr, 0, false, nullptr, false, false, cap, readback.Get(), bytes);
         QueueMeshLoop(x, y, z, readback.Get(), 0, false, nullptr, true);
         static LONG onceLoop = 0;
         if (InterlockedCompareExchange(&onceLoop, 1, 0) == 0)
-            ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh shader behind a RayQuery amplification shader with its "
-                     "query in a loop: its %ux%ux%u groups in rounds at submit, captured, then the mesh groups\n",
-                     x, y, z);
+            ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh shader behind a RayQuery amplification shader: its "
+                     "%ux%ux%u groups split at submit%s, captured, then the mesh groups\n", x, y, z,
+                     dp->asStage->loops ? " in rounds" : "");
         return;
-    }
-    // A RayQuery amplification shader in front (0.118.0): its split's own
-    // scratch buffer, at u1, as a RayQuery amplification shader's alone
-    // (0.110.0).
-    ID3D12Resource* asScratch = nullptr;
-    if (dp->asA) {
-        const UINT64 abytes = 32 + groupsA * ((UINT64)dp->asNT * dp->asK + dp->asG) * 4;
-        if (abytes > 0xFFFFFFF0ull) return refuse("its amplification shader's scratch buffer would pass 4 GB");
-        asScratch = dp->Scratch(dev, abytes, this);
-        if (!asScratch) return refuse("its amplification shader's scratch buffer could not be created");
     }
     // The graphics bindings as compute ones, on the extended signature.
     Dxr11Bindings ext;
@@ -692,36 +685,11 @@ void Dxr11CommandList::QueueMeshAsFed(UINT x, UINT y, UINT z) {
     u.kind = Dxr11RootParam::UAV;
     u.address = cap->GetGPUVirtualAddress();
     ext.roots[dp->param] = u;
-    if (asScratch) {
-        Dxr11RootParam ua;
-        ua.kind = Dxr11RootParam::UAV;
-        ua.address = asScratch->GetGPUVirtualAddress();
-        ext.roots[dp->asParam] = ua;
-    }
     SuspendQueries(m_real);
     const Dxr11Bindings app = m_bindings;
     m_bindings = ext;
     const UINT hdr[4] = { x, y, z, 0 };
     SplitHeader(m_real, cap, 4, hdr);
-    if (asScratch) {
-        // Its part A and its query part over its groups, as DispatchMeshSplit
-        // runs them; then the capture is its part B. DXR_TIER11_SPLITPOISON,
-        // for the suite: =39 no part A, =40 no query part.
-        const UINT ahdr[5] = { x, y, z, 0, 0 };
-        SplitHeader(m_real, asScratch, 5, ahdr);
-        ext.Replay(m_real);
-        m_real->SetPipelineState(dp->asA);
-        if (SplitPoison() != 39) m_real->Dispatch(x, y, z);
-        SplitUavBarrier(m_real);
-        Dxr11RayQueryPso* const appRq = m_rqPso;
-        m_rqPso = dp->asQ;
-        if (SplitPoison() != 40) DispatchLowered(x, y, z);
-        m_rqPso = appRq;
-        m_bindings = ext;
-        WorkBarrier();   // a query part deferred to submit: the capture in the segment after it
-        SplitUavBarrier(m_real);
-        gpuhold::Use(asScratch, this);
-    }
     ext.Replay(m_real);
     m_real->SetPipelineState(dp->asCapture);
     m_real->Dispatch(x, y, z);
@@ -743,17 +711,21 @@ void Dxr11CommandList::QueueMeshAsFed(UINT x, UINT y, UINT z) {
 
 void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback, UINT cmd, bool counted,
                                      ID3D12Resource* counts, bool asFed, bool asFedIndirect,
-                                     ID3D12Resource* capBuf, ID3D12Resource* capReadback, UINT64 capBytes) {
+                                     ID3D12Resource* capBuf, ID3D12Resource* capReadback, UINT64 capBytes,
+                                     bool asStage) {
     // A RayQuery mesh shader beside a RayQuery pixel shader (0.109.0): the
     // pipeline bound is the pixel stage, the mesh stage under it. The mesh
     // stage's last list then draws the pixel stage's pass 0 instead of B (or
     // F), over the mesh stage's scratch buffer; the pixel stage's passes
     // follow it, as after a vertex stage (0.101.0).
     // A looping RayQuery amplification stage (0.119.0, `capBuf`): its own
-    // split, part F the capture into capBuf, read back into capReadback.
+    // split, part F the capture into capBuf, read back into capReadback. An
+    // indirect command's (0.120.0, `asStage`): its capture made at submit.
+    const bool stage = capBuf || asStage;
     Dxr11DrawPso* const pixelStage =
-        (!capBuf && m_drawPso->vsStage && m_drawPso->vsStage->mesh) ? m_drawPso : nullptr;
-    Dxr11DrawPso* dp = capBuf ? m_drawPso->asStage : pixelStage ? m_drawPso->vsStage : m_drawPso;
+        (!stage && m_drawPso->vsStage && m_drawPso->vsStage->mesh) ? m_drawPso : nullptr;
+    Dxr11DrawPso* dp = stage ? m_drawPso->asStage : pixelStage ? m_drawPso->vsStage : m_drawPso;
+    if (!dp) return;
     ID3D12Device5* dev = RealDevice();
     auto refuse = [](const char* why) {
         dstats::Add(dstats::kRefusedSplit);
@@ -774,6 +746,8 @@ void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* rea
     fin->capBuf = capBuf;
     fin->readback = capReadback;
     fin->capBytes = capBytes;
+    fin->capStage = stage;
+    fin->capAtSubmit = stage && !capBuf;
     // The graphics bindings as compute ones, on the extended signature: what
     // the rounds and the query part see.
     Dxr11Bindings qb;
@@ -822,7 +796,7 @@ void Dxr11CommandList::QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* rea
     // Not an amplification stage's (0.119.0): it draws nothing, its capture
     // is compute.
     for (auto& q : m_queries) {
-        if (capBuf) break;
+        if (stage) break;
         auto part = qsplit::New(dev, m_real, q.type, true, this);
         if (!part) continue;
         q.parts.push_back(part);
@@ -1026,12 +1000,6 @@ void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
         return RefuseDraw("an indirect DispatchMesh with no device or allocator (was Reset called?)");
     if (maxCount > (1u << 20)) return RefuseDraw("an indirect DispatchMesh of more than 1048576 commands");
     if (!stride) stride = (UINT)sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
-    // Its amplification shader a RayQuery one too (0.118.0): split at its
-    // query, which at submit needs the lowered dispatch a list of the shim's
-    // cannot make yet.
-    if (dp->asA || dp->asStage)
-        return RefuseDraw("an indirect DispatchMesh of a RayQuery amplification shader in front of a RayQuery mesh "
-                          "shader (the next part of plan step 6)");
     Microsoft::WRL::ComPtr<ID3D12Resource> counts, readback;
     std::string why;
     SuspendQueries(m_real);
@@ -1043,8 +1011,24 @@ void Dxr11CommandList::MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCo
     if (!ok) return RefuseDraw(("an indirect DispatchMesh: " + why).c_str());
     // Behind an amplification shader (0.114.0): each command's grid is the
     // amplification shader's, captured at submit.
-    for (UINT k = 0; k < maxCount; ++k)
-        QueueMeshLoop(0, 0, 0, readback.Get(), k, countBuf != nullptr, counts.Get(), dp->asFed, dp->asFed);
+    // Its amplification shader a RayQuery one too (0.120.0): per command, its
+    // stage's pending (A, the query, in rounds if in a loop, then the
+    // capture, over the command's grid read at submit, waited for), then the
+    // mesh stage's, which takes that capture.
+    for (UINT k = 0; k < maxCount; ++k) {
+        if (!dp->asStage) {
+            QueueMeshLoop(0, 0, 0, readback.Get(), k, countBuf != nullptr, counts.Get(), dp->asFed, dp->asFed);
+            continue;
+        }
+        const size_t n0 = m_openPendings.size();
+        QueueMeshLoop(0, 0, 0, readback.Get(), k, countBuf != nullptr, counts.Get(), false, false, nullptr, nullptr,
+                      0, true);
+        if (m_openPendings.size() == n0) continue;   // refused, logged
+        const std::shared_ptr<Dxr11DrawPend> asFin = m_openPendings.back().meshF;
+        const size_t n1 = m_openPendings.size();
+        QueueMeshLoop(0, 0, 0, readback.Get(), k, countBuf != nullptr, counts.Get(), true, true);
+        if (m_openPendings.size() > n1) m_openPendings.back().meshF->capFrom = asFin;
+    }
     static LONG once = 0;
     if (InterlockedCompareExchange(&once, 1, 0) == 0)
         ProxyLog("[dxr-tier-11-proxy-log] indirect DispatchMesh of a RayQuery mesh shader: %u commands%s, their "
@@ -2863,6 +2847,10 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             // and P, written after the split's region.
             std::vector<UINT> asTable;
             UINT asN = 0, asNx = 0, asNy = 0;
+            // The capture's readback (0.120.0: a local, not pend.readback, which
+            // an indirect command's args are read from again when the list is
+            // executed again).
+            Microsoft::WRL::ComPtr<ID3D12Resource> asCapRb = pend.readback;
             // A command of an indirect DispatchMesh behind an amplification
             // shader (0.114.0): its amplification grid, read back, and (whether
             // a count buffer let it run) as a command of 0.107.0's; then the
@@ -2880,6 +2868,13 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                 pend.readback->Unmap(0, &gnw);
                 if (pend.meshCmd >= ran || !g3[0] || !g3[1] || !g3[2]) continue;
                 for (int k = 0; k < 3; ++k) pend.meshF->args[k] = g3[k];
+                if (pend.meshF->capFrom) {
+                    // A RayQuery amplification shader's (0.120.0): its stage's
+                    // pending, just before, captured over this grid.
+                    asCapRb = pend.meshF->capFrom->readback;
+                    pend.meshF->capFrom->readback.Reset();
+                    if (!asCapRb) continue;
+                } else {
                 Dxr11DrawPso* adp = pend.meshF->dp;
                 const UINT64 cbytes = 16 + (UINT64)g3[0] * g3[1] * g3[2] * (16 + (UINT64)adp->payBytes);
                 Microsoft::WRL::ComPtr<ID3D12CommandAllocator> cal;
@@ -2938,7 +2933,8 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                     m_fence->SetEventOnCompletion(m_fenceValue, evt);
                     WaitForSingleObject(evt, INFINITE);
                 }
-                pend.readback = crb;
+                asCapRb = crb;
+                }
             }
             if (pend.rq && pend.meshAsFed && pend.meshF) {
                 const UINT ax = pend.meshF->args[0], ay = pend.meshF->args[1], az = pend.meshF->args[2];
@@ -2947,7 +2943,7 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                 const UINT64 bytes = 16 + nA * RB;
                 void* mp = nullptr;
                 D3D12_RANGE rr{ 0, (SIZE_T)bytes };
-                if (!pend.readback || FAILED(pend.readback->Map(0, &rr, &mp)) || !mp) continue;
+                if (!asCapRb || FAILED(asCapRb->Map(0, &rr, &mp)) || !mp) continue;
                 const UINT* cw = static_cast<const UINT*>(mp);
                 std::vector<UINT> T, P((size_t)(4 + nA * RB / 4));
                 P[0] = ax; P[1] = ay; P[2] = az; P[3] = (UINT)nA;
@@ -2978,7 +2974,7 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                     n += cnt;
                 }
                 D3D12_RANGE nw{ 0, 0 };
-                pend.readback->Unmap(0, &nw);
+                asCapRb->Unmap(0, &nw);
                 if (over) {
                     dstats::Add(dstats::kRefusedSplit);
                     static LONG onceOver = 0;
@@ -3266,7 +3262,7 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
             // A looping RayQuery amplification stage (0.119.0): its rounds,
             // then part F the capture. DXR_TIER11_SPLITPOISON, for the suite:
             // =39 no part A of it, =40 no query part of it.
-            const bool asStageRun = pend.meshF && pend.meshF->capBuf;
+            const bool asStageRun = pend.meshF && pend.meshF->capStage;
             Dxr11Bindings ext;
             ID3D12Resource* scratch = sp ? SplitScratch(dev, *sp, pend.bindings, groups[0], groups[1],
                                                         groups[2], slot->list.Get(), &ext, 4ull * asTable.size())
@@ -3459,10 +3455,45 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                     Dxr11DrawPend& d = *pend.meshF;
                     ID3D12GraphicsCommandList4* fl = s.list.Get();
                     SplitUavBarrier(fl);
-                    if (d.capBuf) {
+                    if (d.capStage && d.capAtSubmit) {
+                        // An indirect command's (0.120.0): its capture now,
+                        // its grid read.
+                        d.capBuf.Reset();
+                        d.readback.Reset();
+                        d.capBytes = 16 + (UINT64)d.args[0] * d.args[1] * d.args[2] * (16 + (UINT64)d.dp->payBytes);
+                        ID3D12Resource* c = d.capBytes <= 0xFFFFFFF0ull ? d.dp->Scratch(dev, d.capBytes, fl) : nullptr;
+                        Microsoft::WRL::ComPtr<ID3D12Resource> rb;
+                        if (c) {
+                            D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+                            D3D12_RESOURCE_DESC rd{};
+                            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                            rd.Width = d.capBytes; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+                            rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+                            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                    IID_PPV_ARGS(&rb))))
+                                rb.Reset();
+                        }
+                        if (c && rb) {
+                            d.capBuf = c;
+                            d.readback = rb;
+                        } else {
+                            dstats::Add(dstats::kRefusedSplit);
+                            static LONG onceCapS = 0;
+                            if (InterlockedCompareExchange(&onceCapS, 1, 0) == 0)
+                                ProxyLog("[dxr-tier-11-proxy-log] split RayQuery amplification shader in front of a "
+                                         "RayQuery mesh shader REFUSED at submit: its capture could not be made. "
+                                         "Nothing is drawn for it.\n");
+                        }
+                    }
+                    if (d.capStage && !d.capBuf) {
+                        // Refused just above, logged: nothing is drawn for it.
+                    } else if (d.capStage) {
                         // A looping RayQuery amplification stage (0.119.0):
                         // part F the capture, over its scratch buffer (u1)
-                        // into the capture buffer (u0), read back.
+                        // into the capture buffer (u0), read back. Without a
+                        // loop (0.120.0), part B the capture.
                         Dxr11Bindings cext = ext;
                         Dxr11RootParam cu;
                         cu.kind = Dxr11RootParam::UAV;
@@ -3514,7 +3545,7 @@ bool Dxr11CommandList::SubmitSegmented(ID3D12CommandQueue* queue, SubmitFn submi
                         queue->Signal(m_fence.Get(), m_fenceValue);
                         s.fenceValue = m_fenceValue;
                         // The mesh stage's pending, next, reads the capture.
-                        if (d.capBuf && m_fence->GetCompletedValue() < m_fenceValue) {
+                        if (d.capStage && m_fence->GetCompletedValue() < m_fenceValue) {
                             m_fence->SetEventOnCompletion(m_fenceValue, evt);
                             WaitForSingleObject(evt, INFINITE);
                         }

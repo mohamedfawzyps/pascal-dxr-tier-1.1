@@ -24,6 +24,50 @@ not.
 
 ---
 
+## 0.120.0
+
+**Plan step 6 d: an indirect DispatchMesh of a RayQuery amplification
+shader in front of a RayQuery mesh shader is drawn, its query in a loop or
+not.** Refused by name in 0.118.0 and 0.119.0. **And two wrong results when
+an application executes a closed list a second time, both fixed.**
+
+- **The amplification stage a pending of its own, for every pair.** Per
+  command, the amplification shader's pending reads the command's grid at
+  submit (as an indirect command of 0.107.0 does), runs its part A and
+  query part (in rounds if in a loop, as 0.119.0's), then the capture over
+  that grid into a buffer made there, read back and waited for. The mesh
+  stage's pending after it (`capFrom`) takes that capture and runs as in
+  0.114.0. Proxy only; the rewriters did not change.
+- **A direct pair without a loop goes the same way now.** 0.118.0 ran its
+  part A, query part and capture at record time, in the application's list.
+  **That drew wrong in 1 to 3 runs of 40 when the list was executed a
+  second time** (56 to 196 pixels; 0 of 40 executed once; the WARP oracle
+  rerun on each divergence agreed with itself). Cause NOT established: the
+  record-time path is gone, and the submit-time one is 0 of 120 executed
+  twice. Not measured: whether a RayQuery compute split recorded at record
+  time (0.84.0) does the same; no compute harness executes a list twice.
+- **0.114.0 read the second execution's grid from the capture.** An
+  indirect DispatchMesh behind an amplification shader replaced the
+  pending's readback (the command grids) with its capture's at submit, so a
+  second execution of the list read its grids from the capture: 5316 pixels
+  wrong, counted as a refusal. The capture's readback is now a local.
+- **`pstest --twice`** executes every list a second time once the first has
+  run, as an application may: whatever the shim reads at submit has to be
+  read again from the same place.
+- **Tests** (WARP through `DXR_TIER11_ASTIER10`), all match WARP's native
+  run: `as_rqpay` and `as_rqpayloop` in front of `ms_asq`, indirect and
+  with a count buffer; `ms_asq_sm66` (6.6); `ms_asqloop` (both loops);
+  pipeline statistics; and three `--twice` cases.
+- **Poisons, all diverge:** 31 (every command reads command 0's grid), 11
+  (the count buffer ignored), 39, 40, 6, 34 for the amplification stage,
+  35, 36, 37, 2, 28 for the mesh stage; 31, 40 and 11 under `--twice`.
+- **Refused by name, NEXT in order:** a RayQuery amplification shader beside
+  a RayQuery pixel shader; then a RayQuery pixel shader behind an
+  amplification shader.
+- Checks: rewriter checks 236 of 236; the rewriter did not change, so no
+  Escher comparison; the FULL dispatch suite (due at 0.120.0) passes, no failures:
+  591 passing results, 534 poisons diverge, every refusal reached.
+
 ## 0.119.0
 
 **Plan step 6 d: a RayQuery amplification shader with its query in a loop,

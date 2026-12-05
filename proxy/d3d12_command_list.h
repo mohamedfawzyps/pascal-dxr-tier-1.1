@@ -171,6 +171,13 @@ struct Dxr11DrawPend {
     // it can read it.
     Microsoft::WRL::ComPtr<ID3D12Resource> capBuf;
     UINT64 capBytes = 0;
+    // Any RayQuery amplification stage of a pair (0.120.0): `capStage`. An
+    // indirect command's (`capAtSubmit`): capBuf and readback made at submit,
+    // once its grid is read. The mesh stage's pending after it names it in
+    // `capFrom` and takes its readback.
+    bool capStage = false;
+    bool capAtSubmit = false;
+    std::shared_ptr<Dxr11DrawPend> capFrom;
     ~Dxr11DrawPend() {
         gfx.ReleaseAll();
         for (auto* h : heaps) if (h) h->Release();
@@ -522,7 +529,7 @@ private:
     void QueueMeshLoop(UINT x, UINT y, UINT z, ID3D12Resource* readback = nullptr, UINT cmd = 0,
                        bool counted = false, ID3D12Resource* counts = nullptr, bool asFed = false,
                        bool asFedIndirect = false, ID3D12Resource* capBuf = nullptr,
-                       ID3D12Resource* capReadback = nullptr, UINT64 capBytes = 0);
+                       ID3D12Resource* capReadback = nullptr, UINT64 capBytes = 0, bool asStage = false);
     // Behind an amplification shader (0.113.0): its capture now, the rest at submit.
     void QueueMeshAsFed(UINT x, UINT y, UINT z);
     void MeshSplitIndirect(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset,
