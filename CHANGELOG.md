@@ -24,6 +24,50 @@ not.
 
 ---
 
+## 0.123.0
+
+**Plan step 6: an indirect draw whose signature sets root arguments, of a
+RayQuery pixel shader, is drawn.** Refused by name until now, for draws and
+for DispatchMesh alike. The query part is one compute dispatch over every
+node of the draw, so it needs the values each command sets: every command
+is now a draw of its own.
+
+- **The capture.** Each command's root arguments are read without touching
+  the application's argument buffer: the shim replays every command alone,
+  from the application's buffer and offset, with a signature of its own that
+  reads the same bytes, every root argument turned into root constants of
+  the capture's root signature (a root view's address as two), every other
+  argument as it is. The capture pipeline, a vertex shader drawing points or
+  a mesh shader (`proxy/root_args_vs.hlsl`, `root_args_ms.hlsl`), writes a
+  record per command: 1 if it ran, then its values. Cleared every execution
+  (a closed list can run again), outside the application's queries, render
+  targets unbound, the application's state replayed after.
+- **One split a command.** Each command's passes run it alone through a pass
+  signature: the application's arguments on the stage's extended root
+  signature, whose parameters keep their indices (`PassSignature`, made once
+  per signature). A count buffer is read against the whole ExecuteIndirect:
+  a command past it runs nothing.
+- **At submit** the query part's bindings take the command's root arguments
+  (`PatchRootArgs`), and its scene is resolved again through them. A command
+  whose own arguments change the scene from the one resolved when it was
+  recorded is refused by name, since that scene's build was taken then.
+- More than 60 dwords of root arguments, past the capture's root constants,
+  is refused by name.
+- **Tests:** `pstest --rootargs` (b0's two constants and a root CBV at b1,
+  each command its own, a decoy CBV bound before the ExecuteIndirect; the
+  pixel shader's Proceed body commits by thresholds read from b1, so the
+  query part sees them). `ps_rootargs` on the 1070 against WARP: plain, a
+  count buffer, indexed, instanced, 6.6, the list executed twice, pipeline
+  statistics and occlusion queries, behind a RayQuery vertex shader; and on
+  WARP through `DXR_TIER11_ASTIER10`, `ps_msq_rootargs` behind a mesh shader
+  and behind an amplification shader. All match.
+- **Poisons, all diverge:** 43 (no command's arguments set: the decoy) and 44
+  (command 0's for every command), with 7, 11, 18 and 25 on these cases.
+- **Refused by name, NEXT**, the rest of plan step 6: a root-argument signature for a RayQuery mesh or amplification shader's split, a command whose root arguments change the scene its query traces, a mesh output before its query on an if-else path, a mesh output inside a loop of a mesh shader whose query is in a loop, an amplification shader with more than one DispatchMesh site, and RayQuery in a geometry, hull or domain shader. The
+  first is shown reached in the suite.
+- Checks: the full suite (due at this step): nothing failed: the compute section matching, 431 pixel, vertex, mesh and amplification cases matching, 567 poison runs diverging, both refusals logged; rewriter checks 248 of 248. The rewriter
+  did not change: rewriter checks run, no Escher comparison.
+
 ## 0.122.0
 
 **Plan step 6 d: a RayQuery pixel shader behind an amplification shader,

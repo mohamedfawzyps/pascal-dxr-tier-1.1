@@ -81,6 +81,10 @@ VO main(float4 p : POSITION, uint iid : SV_InstanceID) {
 )";
 static UINT g_inst = 1;
 static bool g_indirect = false, g_count = false, g_indexed = false;   // 0.93.0
+// --rootargs (0.123.0): an indirect draw (or DispatchMesh) whose signature sets
+// root arguments per command: b0's two constants and a root CBV at b1 (root
+// parameter 3, added), each command its own; a decoy CBV bound at b1 before.
+static bool g_rootArgs = false;
 static bool g_stream = false;   // 0.97.0: the pipeline through CreatePipelineState
 // --so (0.102.0): stream output of SV_Position and TEXCOORD0.xy, 24 bytes a
 // vertex, written to <out>.so (its filled size, then the bytes) and compared
@@ -549,6 +553,7 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     std::vector<ComPtr<ID3D12Resource>> held;
     ComPtr<ID3D12CommandSignature> drawSig;
     ComPtr<ID3D12Resource> argBuf, countBuf, ib;
+    std::vector<UINT> drawArgs;   // --rootargs: the draw arguments, laid out after the root signature
     D3D12_INDEX_BUFFER_VIEW ibv{};
     UINT commands = 0;
     if (g_indirect && g_msFile.empty()) {
@@ -557,7 +562,8 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         ad.Type = g_indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
         const UINT stride = g_indexed ? 20 : 16;
         D3D12_COMMAND_SIGNATURE_DESC sd{ stride, 1, &ad, 0 };
-        HR(g.dev->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&drawSig)), "CreateCommandSignature");
+        if (!g_rootArgs)
+            HR(g.dev->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&drawSig)), "CreateCommandSignature");
         std::vector<UINT> a;
         for (UINT i = 0; i < commands; ++i) {
             if (gridN) {
@@ -575,7 +581,8 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
             held.push_back(up);
             return r;
         };
-        argBuf = put(a.data(), a.size() * 4, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        if (!g_rootArgs) argBuf = put(a.data(), a.size() * 4, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        else drawArgs = a;
         if (g_count) {
             const UINT c[4] = { 0, 3, 0, 0 };   // the count at offset 4
             countBuf = put(c, sizeof(c), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
@@ -616,18 +623,70 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
     g.dev->CreateDepthStencilView(ds.Get(), nullptr, dsvH->GetCPUDescriptorHandleForHeapStart());
 
     // Root signature: t0 the scene, u0 the node buffer, b0 two constants.
-    D3D12_ROOT_PARAMETER rp[3] = {};
+    D3D12_ROOT_PARAMETER rp[4] = {};
     rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[2].Constants.Num32BitValues = 2;
     rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    D3D12_ROOT_SIGNATURE_DESC rsd{ 3, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
+    // --rootargs (0.123.0): a root CBV at b1, set per command.
+    rp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rp[3].Descriptor.ShaderRegister = 1;
+    rp[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rsd{ g_rootArgs ? 4u : 3u, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
                                        (g_so ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT
                                              : D3D12_ROOT_SIGNATURE_FLAG_NONE) };
     ComPtr<ID3DBlob> rsb, err;
     HR(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err), "serialize rs");
     ComPtr<ID3D12RootSignature> rs;
     HR(g.dev->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs)), "rs");
+    // --rootargs (0.123.0): five cbuffers of four float4 thresholds, 256
+    // bytes each: one a command (up to 4), the last the decoy bound before
+    // the ExecuteIndirect, which commits every candidate. The signature: b0's
+    // two constants, the CBV, then the draw (or DispatchMesh) arguments.
+    ComPtr<ID3D12Resource> rootCb;
+    auto rootSig = [&](D3D12_INDIRECT_ARGUMENT_TYPE draw, UINT drawBytes, UINT stride,
+                       ComPtr<ID3D12CommandSignature>* out) {
+        D3D12_INDIRECT_ARGUMENT_DESC ad[3] = {};
+        ad[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        ad[0].Constant.RootParameterIndex = 2;
+        ad[0].Constant.Num32BitValuesToSet = 2;
+        ad[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+        ad[1].ConstantBufferView.RootParameterIndex = 3;
+        ad[2].Type = draw;
+        (void)drawBytes;
+        D3D12_COMMAND_SIGNATURE_DESC sd{ stride, 3, ad, 0 };
+        HR(g.dev->CreateCommandSignature(&sd, rs.Get(), IID_PPV_ARGS(out->ReleaseAndGetAddressOf())),
+           "CreateCommandSignature (root arguments)");
+    };
+    // Command i's root arguments: its constants and its cbuffer's address.
+    auto rootWords = [&](UINT i, std::vector<UINT>* a) {
+        const D3D12_GPU_VIRTUAL_ADDRESS cb = rootCb->GetGPUVirtualAddress() + 256ull * i;
+        a->push_back(3 * i + 1); a->push_back(10 + i);
+        a->push_back((UINT)cb); a->push_back((UINT)(cb >> 32));
+    };
+    if (g_rootArgs) {
+        float t[5][64] = {};
+        for (int i = 0; i < 5; ++i)
+            for (int j = 0; j < 4; ++j) {
+                t[i][4 * j] = i == 4 ? 2.0f : 0.1f + 0.15f * ((i + j) % 4);
+                t[i][4 * j + 1] = i == 4 ? 0.0f : 0.25f * ((i * 3 + j) % 3);
+            }
+        rootCb = Upload(g, t, sizeof(t));
+        if (g_indirect && g_msFile.empty()) {
+            const UINT per = g_indexed ? 5 : 4, stride = 16 + 4 * per;
+            std::vector<UINT> a;
+            for (UINT i = 0; i < commands; ++i) {
+                rootWords(i, &a);
+                for (UINT k = 0; k < per; ++k) a.push_back(drawArgs[per * i + k]);
+            }
+            auto up = Upload(g, a.data(), a.size() * 4);
+            argBuf = Buffer(g.dev.Get(), a.size() * 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+            g.list->CopyBufferRegion(argBuf.Get(), 0, up.Get(), 0, a.size() * 4);
+            Barrier(g.list.Get(), argBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            held.push_back(up);
+            rootSig(g_indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+                    4 * per, stride, &drawSig);
+        }
+    }
 
     Dxc dxc; dxc.init();
     if (g_vsProbe) {
@@ -951,6 +1010,7 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
         auto issue = [&] {
             if (g_indirect) {
                 if (g_indexed) g.list->IASetIndexBuffer(&ibv);
+                if (g_rootArgs) g.list->SetGraphicsRootConstantBufferView(3, rootCb->GetGPUVirtualAddress() + 1024);
                 g.list->ExecuteIndirect(drawSig.Get(), commands, argBuf.Get(), 0, countBuf.Get(), countBuf ? 4 : 0);
             } else {
                 if (gridN) {
@@ -1062,9 +1122,20 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
             D3D12_INDIRECT_ARGUMENT_DESC ad{};
             ad.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
             D3D12_COMMAND_SIGNATURE_DESC sd{ 16, 1, &ad, 0 };
-            HR(g.dev->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&msSig)), "CreateCommandSignature (mesh)");
+            if (!g_rootArgs)
+                HR(g.dev->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&msSig)), "CreateCommandSignature (mesh)");
+            else rootSig(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12, 32, &msSig);
             const UINT n = asb ? 4 : 16, h = n / 2;
-            const UINT a[12] = { h, h, 1, 0, 0, 1, 1, 0, n, n, 1, 0 };
+            std::vector<UINT> a = { h, h, 1, 0, 0, 1, 1, 0, n, n, 1, 0 };
+            if (g_rootArgs) {
+                // --rootargs (0.123.0): each command's root arguments first, 32 bytes a command.
+                std::vector<UINT> r;
+                for (UINT i = 0; i < 3; ++i) {
+                    rootWords(i, &r);
+                    for (UINT k = 0; k < 4; ++k) r.push_back(a[4 * i + k]);
+                }
+                a = r;
+            }
             auto put = [&](const void* data, size_t bytes) {
                 auto up = Upload(g, data, bytes);
                 auto r = Buffer(g.dev.Get(), bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1073,13 +1144,14 @@ static int Run(bool warp, const char* outPath, bool split, bool nokey) {
                 held.push_back(up);
                 return r;
             };
-            msArgs = put(a, sizeof(a));
+            msArgs = put(a.data(), a.size() * 4);
             if (g_count) {
                 const UINT c[4] = { 0, 2, 0, 0 };   // the count at offset 4
                 msCount = put(c, sizeof(c));
             }
         }
         if (g_query) g.list->BeginQuery(qHeap.Get(), qType, 0);
+        if (g_rootArgs) g.list->SetGraphicsRootConstantBufferView(3, rootCb->GetGPUVirtualAddress() + 1024);
         if (g_indirect)
             g.list->ExecuteIndirect(msSig.Get(), 3, msArgs.Get(), 0, msCount.Get(), msCount ? 4 : 0);
         else
@@ -1318,6 +1390,7 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--ms" && i + 1 < argc) g_msFile = argv[++i];
             if (std::string(argv[i]) == "--as" && i + 1 < argc) g_asFile = argv[++i];
             if (std::string(argv[i]) == "--count") g_indirect = g_count = true;
+            if (std::string(argv[i]) == "--rootargs") g_indirect = g_rootArgs = true;
             if (std::string(argv[i]) == "--indexed") g_indirect = g_indexed = true;
         }
         return Run(std::string(argv[1]) == "warp", argv[2], split, nokey);

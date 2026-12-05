@@ -178,6 +178,19 @@ struct Dxr11DrawPend {
     bool capStage = false;
     bool capAtSubmit = false;
     std::shared_ptr<Dxr11DrawPend> capFrom;
+    // A command of an indirect draw whose signature sets root arguments
+    // (0.123.0): `cmdIndex` its place (-1 otherwise), `allCount` the
+    // ExecuteIndirect's maxCount (a count buffer is read against it); its
+    // passes run it alone through `sig`, the application's signature until
+    // PrepareDraw puts the stage's pass signature there. Every command's root
+    // arguments were captured into `rootCapBuf`, copied to `rootCap`: a
+    // record of rootWords + 1 dwords each, 1 if it ran, then the values of
+    // `rootArgs` (the signature's arguments) in order.
+    int cmdIndex = -1;
+    UINT allCount = 0;
+    UINT rootWords = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> rootCap, rootCapBuf;
+    std::vector<D3D12_INDIRECT_ARGUMENT_DESC> rootArgs;
     ~Dxr11DrawPend() {
         gfx.ReleaseAll();
         for (auto* h : heaps) if (h) h->Release();
@@ -558,6 +571,11 @@ private:
                              gidx::SceneSel* sel = nullptr);
     // The same for a lowered RayQuery pipeline, counted and logged.
     bool RayQueryScenes(Dxr11RayQueryPso* rq, std::vector<D3D12_GPU_VIRTUAL_ADDRESS>* out);
+    // 0.123.0: a command of an indirect draw whose signature sets root
+    // arguments, its arguments set on the query part's bindings at submit.
+    bool PatchRootArgs(Dxr11PendingDispatch& pend);
+    void DrawSplitRootArgs(ID3D12CommandSignature* sig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset,
+                           ID3D12Resource* countBuf, UINT64 countOffset, UINT stride, bool mesh);
     ID3D12Device5* RealDevice();
 
     ID3D12GraphicsCommandList4* m_real;

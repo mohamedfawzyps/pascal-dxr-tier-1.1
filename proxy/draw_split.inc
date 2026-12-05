@@ -6,6 +6,8 @@
 #include "group_count_ms.h"
 #include "group_count_as.h"
 #include "group_count_asms.h"
+#include "root_args_vs.h"
+#include "root_args_ms.h"
 #include "pso_stream.h"
 #include "tess_order.h"
 #include <functional>
@@ -50,6 +52,11 @@ Dxr11DrawPso::~Dxr11DrawPso() {
     for (auto& e : m_counters) e.first->Release();
     for (auto& v : m_fills) for (auto* r : v) r->Release();
     for (auto* r : m_countArgs) r->Release();
+    for (auto* v : { &m_passSigs, &m_capSigs })
+        for (auto& e : *v) { e.first->Release(); e.second->Release(); }
+    if (m_capVs) m_capVs->Release();
+    if (m_capMs) m_capMs->Release();
+    if (m_capRs) m_capRs->Release();
     if (m_countSig) m_countSig->Release();
     if (m_countPso) m_countPso->Release();
     if (m_countRs) m_countRs->Release();
@@ -144,7 +151,23 @@ struct DrawSigTag {
     UINT stride;
     UINT rootArgs;
     UINT mesh;   // a DISPATCH_MESH signature (0.107.0)
+    UINT args;   // its arguments, after this (0.123.0)
 };
+
+// The tag and its arguments (0.123.0).
+static bool ReadSigTag(ID3D12CommandSignature* sig, DrawSigTag* t, std::vector<D3D12_INDIRECT_ARGUMENT_DESC>* args) {
+    UINT size = 0;
+    if (!sig || FAILED(sig->GetPrivateData(kDrawSignatureTag, &size, nullptr)) || size < sizeof(DrawSigTag)) return false;
+    std::vector<uint8_t> b(size);
+    if (FAILED(sig->GetPrivateData(kDrawSignatureTag, &size, b.data()))) return false;
+    std::memcpy(t, b.data(), sizeof(*t));
+    if (size != sizeof(*t) + t->args * sizeof(D3D12_INDIRECT_ARGUMENT_DESC)) return false;
+    if (args) {
+        args->resize(t->args);
+        if (t->args) std::memcpy(args->data(), b.data() + sizeof(*t), t->args * sizeof(D3D12_INDIRECT_ARGUMENT_DESC));
+    }
+    return true;
+}
 
 void Dxr11DrawPso::TagSignature(ID3D12CommandSignature* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                 ID3D12RootSignature* rootSig) {
@@ -160,15 +183,16 @@ void Dxr11DrawPso::TagSignature(ID3D12CommandSignature* sig, const D3D12_COMMAND
         default: roots = true; break;   // constants or a root view: the pipeline's root arguments
         }
     if (!draw) return;
-    DrawSigTag t{ desc->ByteStride, (roots || rootSig) ? 1u : 0u, mesh ? 1u : 0u };
-    sig->SetPrivateData(kDrawSignatureTag, sizeof(t), &t);
+    DrawSigTag t{ desc->ByteStride, (roots || rootSig) ? 1u : 0u, mesh ? 1u : 0u, desc->NumArgumentDescs };
+    std::vector<uint8_t> b(sizeof(t) + t.args * sizeof(D3D12_INDIRECT_ARGUMENT_DESC));
+    std::memcpy(b.data(), &t, sizeof(t));
+    if (t.args) std::memcpy(b.data() + sizeof(t), desc->pArgumentDescs, t.args * sizeof(D3D12_INDIRECT_ARGUMENT_DESC));
+    sig->SetPrivateData(kDrawSignatureTag, (UINT)b.size(), b.data());
 }
 
 bool Dxr11DrawPso::DrawSignature(ID3D12CommandSignature* sig, UINT* stride, bool* rootArgs, bool* mesh) {
-    if (!sig) return false;
     DrawSigTag t{};
-    UINT size = sizeof(t);
-    if (FAILED(sig->GetPrivateData(kDrawSignatureTag, &size, &t)) || size != sizeof(t)) return false;
+    if (!ReadSigTag(sig, &t, nullptr)) return false;
     *stride = t.stride;
     *rootArgs = t.rootArgs != 0;
     if (mesh) *mesh = t.mesh != 0;
@@ -278,6 +302,188 @@ bool Dxr11DrawPso::RecordCommandCount(ID3D12GraphicsCommandList4* cl, ID3D12Devi
     cl->SetPipelineState(m_countPso);
     cl->SetComputeRootUnorderedAccessView(1, out);
     cl->ExecuteIndirect(m_countSig, maxCount, m_countArgs.back(), 0, countBuf, countOffset);
+    return true;
+}
+
+// --- an indirect draw whose signature sets root arguments (0.123.0) ---
+
+bool Dxr11DrawPso::SignatureArgs(ID3D12CommandSignature* sig, std::vector<D3D12_INDIRECT_ARGUMENT_DESC>* out) {
+    DrawSigTag t{};
+    return ReadSigTag(sig, &t, out);
+}
+
+// The passes run on the extended root signature, and a signature that sets
+// root arguments is bound to the root signature it was made with: the same
+// arguments on `rs`, whose parameters keep the application's indices.
+ID3D12CommandSignature* Dxr11DrawPso::PassSignature(ID3D12Device* dev, ID3D12CommandSignature* sig) {
+    std::lock_guard<std::mutex> g(m_lock);
+    for (auto& e : m_passSigs) if (e.first == sig) return e.second;
+    DrawSigTag t{};
+    std::vector<D3D12_INDIRECT_ARGUMENT_DESC> ad;
+    if (!ReadSigTag(sig, &t, &ad)) return nullptr;
+    D3D12_COMMAND_SIGNATURE_DESC sd{ t.stride, (UINT)ad.size(), ad.data(), 0 };
+    ID3D12CommandSignature* s = nullptr;
+    if (FAILED(dev->CreateCommandSignature(&sd, rs, IID_PPV_ARGS(&s)))) return nullptr;
+    sig->AddRef();
+    m_passSigs.push_back({ sig, s });
+    return s;
+}
+
+namespace {
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE T, typename V>
+struct alignas(void*) CapSub {
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = T;
+    V v{};
+};
+}  // namespace
+
+// Each command's root arguments, read without touching the application's
+// argument buffer: each command replayed alone, the application's buffer and
+// offset, with a signature of the shim's reading the same bytes, every root
+// argument as root constants into b0 of the capture's root signature (a root
+// view's address as two), every other argument as it is; the capture pipeline
+// (a vertex shader alone, drawing points, or a mesh shader) writes them.
+bool Dxr11DrawPso::RecordRootArgs(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, ID3D12CommandSignature* sig,
+                                  bool meshSig, UINT maxCount, ID3D12Resource* args, UINT64 argOffset, UINT stride,
+                                  Microsoft::WRL::ComPtr<ID3D12Resource>* buf,
+                                  Microsoft::WRL::ComPtr<ID3D12Resource>* readback, UINT* words, std::string* why) {
+    DrawSigTag t{};
+    std::vector<D3D12_INDIRECT_ARGUMENT_DESC> ad;
+    if (!ReadSigTag(sig, &t, &ad)) {
+        *why = "its signature's arguments were not kept when it was created";
+        return false;
+    }
+    std::vector<D3D12_INDIRECT_ARGUMENT_DESC> cap;
+    UINT n = 0;
+    for (const auto& a : ad) {
+        D3D12_INDIRECT_ARGUMENT_DESC c = a;
+        switch (a.Type) {
+        case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+            c.Constant.RootParameterIndex = 0;
+            c.Constant.DestOffsetIn32BitValues = n;
+            n += a.Constant.Num32BitValuesToSet;
+            break;
+        case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+        case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+        case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+            c = {};
+            c.Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+            c.Constant.RootParameterIndex = 0;
+            c.Constant.DestOffsetIn32BitValues = n;
+            c.Constant.Num32BitValuesToSet = 2;
+            n += 2;
+            break;
+        default: break;
+        }
+        cap.push_back(c);
+    }
+    if (n > 60) {
+        *why = "it sets more than 60 dwords of root arguments, past the capture's root constants";
+        return false;
+    }
+    ID3D12CommandSignature* capSig = nullptr;
+    ID3D12PipelineState* pso = nullptr;
+    {
+        std::lock_guard<std::mutex> g(m_lock);
+        if (!m_capRs && FAILED(dev->CreateRootSignature(0, g_rootArgsVS, sizeof(g_rootArgsVS), IID_PPV_ARGS(&m_capRs)))) {
+            *why = "its root argument capture's root signature could not be created";
+            return false;
+        }
+        if (!meshSig && !m_capVs) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = m_capRs;
+            pd.VS = { g_rootArgsVS, sizeof(g_rootArgsVS) };
+            pd.SampleMask = UINT_MAX;
+            pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            pd.RasterizerState.DepthClipEnable = TRUE;
+            pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+            pd.SampleDesc.Count = 1;
+            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&m_capVs)))) {
+                *why = "its root argument capture's pipeline could not be created";
+                return false;
+            }
+        }
+        if (meshSig && !m_capMs) {
+            Microsoft::WRL::ComPtr<ID3D12Device2> d2;
+            struct {
+                CapSub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> rs;
+                CapSub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
+                CapSub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC> ds;
+                CapSub<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> rt;
+            } st;
+            st.rs.v = m_capRs;
+            st.ms.v = { g_rootArgsMS, sizeof(g_rootArgsMS) };
+            st.ds.v.DepthEnable = FALSE;
+            D3D12_PIPELINE_STATE_STREAM_DESC sd{ sizeof(st), &st };
+            if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&d2))) ||
+                FAILED(d2->CreatePipelineState(&sd, IID_PPV_ARGS(&m_capMs)))) {
+                *why = "its root argument capture's mesh pipeline could not be created";
+                return false;
+            }
+        }
+        pso = meshSig ? m_capMs : m_capVs;
+        for (auto& e : m_capSigs) if (e.first == sig) capSig = e.second;
+        if (!capSig) {
+            D3D12_COMMAND_SIGNATURE_DESC sd{ t.stride, (UINT)cap.size(), cap.data(), 0 };
+            if (FAILED(dev->CreateCommandSignature(&sd, m_capRs, IID_PPV_ARGS(&capSig)))) {
+                *why = "its root argument capture's signature could not be created";
+                return false;
+            }
+            sig->AddRef();
+            m_capSigs.push_back({ sig, capSig });
+        }
+    }
+    *words = n;
+    const UINT64 bytes = 4ull * (n + 1) * maxCount;
+    buf->Attach(DrawBuffer(dev, bytes, D3D12_HEAP_TYPE_DEFAULT));   // zeroed: a command that ran nothing reads 0
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = bytes;
+    rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (!*buf || FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                     nullptr, IID_PPV_ARGS(readback->ReleaseAndGetAddressOf())))) {
+        *why = "its root argument capture's buffers could not be created";
+        return false;
+    }
+    // Cleared every execution: a closed list can run again, and a command
+    // that ran nothing this time must not read as having run last time.
+    ID3D12Resource* zeros = Fill(dev, bytes, false);
+    if (!zeros) {
+        *why = "its root argument capture's buffers could not be created";
+        return false;
+    }
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = buf->Get();
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    auto to = [&](D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES c) {
+        b.Transition.StateBefore = a;
+        b.Transition.StateAfter = c;
+        cl->ResourceBarrier(1, &b);
+    };
+    to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl->CopyBufferRegion(buf->Get(), 0, zeros, 0, bytes);
+    to(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // No render target or depth: the capture writes none, and its pipeline
+    // declares none.
+    cl->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+    cl->SetGraphicsRootSignature(m_capRs);
+    cl->SetPipelineState(pso);
+    if (!meshSig) cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+    cl->SetGraphicsRootUnorderedAccessView(1, (*buf)->GetGPUVirtualAddress());
+    for (UINT k = 0; k < maxCount; ++k) {
+        const UINT m[2] = { k * (n + 1), n };
+        cl->SetGraphicsRoot32BitConstants(2, 2, m, 0);
+        cl->ExecuteIndirect(capSig, 1, args, argOffset + (UINT64)k * stride, nullptr, 0);
+    }
+    to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cl->CopyBufferRegion(readback->Get(), 0, buf->Get(), 0, bytes);
+    to(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     return true;
 }
 

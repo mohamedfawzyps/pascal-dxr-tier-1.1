@@ -1483,7 +1483,25 @@ else {
            r = $replayGs; p = @('25', '27'); m = @{}; d = 'tessellation and a counting geometry shader, pipeline statistics' },
         @{ n = 'vsq_plain';      v = 'phase6\cases\vsq\vsq_plain.hlsl'; x = @('--ps', $ctlPs, '--gs', 'phase6\cases\gs\gs_count.hlsl', '--uavout');
            p = @('17'); m = @{ '27' = 'a vertex query''s passes before the last have no geometry shader' };
-           d = 'a RayQuery vertex shader before a counting geometry shader' })
+           d = 'a RayQuery vertex shader before a counting geometry shader' },
+        # 0.123.0: an indirect draw whose signature sets root arguments (b0's
+        # two constants and a root CBV at b1, each command its own, a decoy
+        # CBV bound before), every command a split of its own, its arguments
+        # captured and set on the query part's bindings at submit. =43 sets
+        # none (the decoy), =44 command 0's for every command.
+        @{ n = 'ps_rootargs';    x = @('--rootargs'); p = @('43', '44', '7'); m = @{}; d = 'an indirect draw whose signature sets root arguments' },
+        @{ n = 'ps_rootargs';    x = @('--rootargs', '--count'); p = @('11', '43'); m = @{}; d = 'root arguments, a count buffer' },
+        @{ n = 'ps_rootargs';    x = @('--rootargs', '--indexed'); p = @('44'); m = @{}; d = 'root arguments, indexed' },
+        @{ n = 'ps_rootargs';    x = @('--rootargs', '--count', '--indexed'); p = @('11', '44'); m = @{}; d = 'root arguments, indexed, a count buffer' },
+        @{ n = 'ps_rootargs';    x = @('--rootargs', '--inst', '3'); p = @('44'); m = @{}; d = 'root arguments, instanced commands' },
+        @{ n = 'ps_rootargs_sm66'; x = @('--rootargs'); p = @('43'); m = @{}; d = 'root arguments at Shader Model 6.6' },
+        @{ n = 'ps_rootargs';    x = @('--rootargs', '--twice'); p = @('44'); m = @{}; d = 'root arguments, the list executed twice' },
+        @{ n = 'ps_rootargs';    x = @('--rootargs', '--query', 'stats'); p = @('25'); m = @{}; d = 'root arguments, pipeline statistics' },
+        @{ n = 'ps_rootargs';    x = @('--rootargs', '--query', 'occ'); p = @('25'); m = @{}; d = 'root arguments, an occlusion query' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; f = 'phase6\cases\ps_rootargs.hlsl'; x = @('--rootargs');
+           p = @('43', '44', '18'); m = @{}; d = 'root arguments, a RayQuery vertex shader beside the pixel shader' },
+        @{ n = 'vsq_base';       v = 'phase6\cases\vsq\vsq_base.hlsl'; f = 'phase6\cases\ps_rootargs.hlsl'; x = @('--rootargs', '--count', '--inst', '2');
+           p = @('11'); m = @{}; d = 'root arguments, both stages, a count buffer' })
     # 0.96.0: modules made by hand (phase6\cases\hand), DXIL DXC does not emit,
     # assembled and signed here; pstest takes the container on both sides.
     if (Use-Section 'ps') {
@@ -1779,7 +1797,13 @@ else {
         @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
         @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '6'); d = 'indirect, the amplification shader''s query in a loop' },
         @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around both' },
-        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect', '--twice'); p = @('41'); d = 'indirect, the list executed twice' })
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect', '--twice'); p = @('41'); d = 'indirect, the list executed twice' },
+        # 0.123.0: an indirect DispatchMesh whose signature sets root
+        # arguments, a RayQuery pixel shader behind the mesh shader.
+        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs'); p = @('43', '44'); d = 'an indirect DispatchMesh whose signature sets root arguments' },
+        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs', '--count'); p = @('11'); d = 'root arguments, a count buffer' },
+        @{ f = 'ms_plain';      x = @('--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs', '--twice'); p = @('44'); d = 'root arguments, the list executed twice' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs'); p = @('44'); d = 'root arguments, behind an amplification shader' })
     $k = 0
     $msCases = Select-Cases $msCases { param($c) (@($c.f) + $c.x) -join ' ' }
     foreach ($c in $msCases) {
@@ -1821,11 +1845,13 @@ else {
     }
     if (-not $Match) {
     # Refused by name, shown reached: a mesh shader declaring no payload
-    # behind an amplification shader, which D3D12 refuses too (0.116.0). The
-    # next part of plan step 6 (an indirect signature setting root
-    # arguments) is not reachable from pstest yet: its test comes with it.
+    # behind an amplification shader, which D3D12 refuses too (0.116.0); and
+    # the next part of plan step 6 (0.123.0): a root-argument signature for a
+    # RayQuery mesh or amplification shader's split.
     foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
-                        w = 'declaring no payload behind an amplification shader' })) {
+                        w = 'declaring no payload behind an amplification shader' },
+                     @{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--ps', 'phase6\cases\ms\ps_msq_rootargs.hlsl', '--rootargs');
+                        w = 'whose signature sets root arguments, of a RayQuery mesh or amplification shader' })) {
         $mlog = 'ms_refuse.log'
         Remove-Item $mlog -ErrorAction SilentlyContinue
         $env:DXR_TIER11_ASTIER10 = '1'

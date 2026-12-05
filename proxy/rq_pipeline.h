@@ -477,6 +477,20 @@ public:
     static void TagSignature(ID3D12CommandSignature* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                              ID3D12RootSignature* rootSig);
     static bool DrawSignature(ID3D12CommandSignature* sig, UINT* stride, bool* rootArgs, bool* mesh = nullptr);
+    // A signature that sets root arguments (0.123.0): its arguments as the
+    // application gave them (false for one not tagged); the same signature on
+    // this pipeline's extended root signature, for its passes (the root
+    // parameters keep their indices), made once; and each command's root
+    // arguments, captured into `*buf` and, copied, `*readback`: words + 1
+    // dwords a command, 1 when the command ran, then its root arguments in
+    // signature order (a root view's address as two dwords). Replaces the
+    // graphics root signature, pipeline and topology: the caller restores them.
+    static bool SignatureArgs(ID3D12CommandSignature* sig, std::vector<D3D12_INDIRECT_ARGUMENT_DESC>* out);
+    ID3D12CommandSignature* PassSignature(ID3D12Device* dev, ID3D12CommandSignature* sig);
+    bool RecordRootArgs(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, ID3D12CommandSignature* sig, bool mesh,
+                        UINT maxCount, ID3D12Resource* args, UINT64 argOffset, UINT stride,
+                        Microsoft::WRL::ComPtr<ID3D12Resource>* buf, Microsoft::WRL::ComPtr<ID3D12Resource>* readback,
+                        UINT* words, std::string* why);
     bool RecordMeshCounts(ID3D12GraphicsCommandList4* cl, ID3D12Device* dev, ID3D12CommandSignature* sig,
                           UINT maxCount, ID3D12Resource* args, UINT64 argOffset, UINT stride,
                           ID3D12Resource* countBuf, UINT64 countOffset,
@@ -512,6 +526,13 @@ private:
     ID3D12PipelineState* m_countPso = nullptr;
     ID3D12CommandSignature* m_countSig = nullptr;
     std::vector<ID3D12Resource*> m_countArgs;
+    // Root arguments (0.123.0): the pass signatures and capture signatures,
+    // each beside the application's it was made from (held), and the capture
+    // pipelines (proxy/root_args_vs.hlsl, root_args_ms.hlsl) on m_capRs.
+    std::vector<std::pair<ID3D12CommandSignature*, ID3D12CommandSignature*>> m_passSigs, m_capSigs;
+    ID3D12RootSignature* m_capRs = nullptr;
+    ID3D12PipelineState* m_capVs = nullptr;
+    ID3D12PipelineState* m_capMs = nullptr;
     LONG m_refs = 1;
 };
 

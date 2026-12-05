@@ -165,6 +165,15 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.123.0: PLAN STEP 6, AN INDIRECT DRAW WHOSE SIGNATURE SETS ROOT
+ARGUMENTS.** Every command is a draw of its own: its root arguments captured
+first (each command replayed alone through a signature of the shim's that
+turns them into root constants of a capture shader), its passes run through
+the same signature on the extended root signature, and at submit the query
+part's bindings take its arguments. Draws and DispatchMesh, behind a vertex,
+mesh or amplification shader. Poisons 43 and 44 diverge. Full suite run.
+NEXT, each refused by name: a root-argument signature for a RayQuery mesh or amplification shader's split, a command whose root arguments change the scene its query traces, a mesh output before its query on an if-else path, a mesh output inside a loop of a mesh shader whose query is in a loop, an amplification shader with more than one DispatchMesh site, and RayQuery in a geometry, hull or domain shader.
+
 **0.122.0: PLAN STEP 6 d, A RAYQUERY PIXEL SHADER BEHIND AN AMPLIFICATION
 SHADER, THE MESH SHADER NOT SPLIT.** The amplification shader (the
 application's, or a RayQuery one's part B or F) copies its payload into a
