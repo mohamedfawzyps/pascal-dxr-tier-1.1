@@ -323,6 +323,10 @@ struct PixelOver {
     // A mesh stage behind an amplification shader (0.117.0): the shim's own,
     // replaying its capture, in every pass in place of the application's.
     D3D12_SHADER_BYTECODE as{};
+    // A RayQuery amplification shader's split with a mesh shader that is not
+    // (0.122.0): its part B (or F), the amplification shader of every pass,
+    // keyed as the application's would be; the mesh shader the application's.
+    std::string asText;
 };
 
 struct Dxr11DrawMaker {
@@ -466,9 +470,14 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     const bool meshMode = in.ms.pShaderBytecode != nullptr;
     // Over a RayQuery mesh shader's split behind an amplification shader
     // (0.117.0): its passes behind the shim's amplification shader.
-    if (in.as.pShaderBytecode && !(over && meshMode && over->as.pShaderBytecode))
-        return fail("behind an amplification shader (the next part of plan step 6)");
+    // Behind an amplification shader with the mesh shader not split (0.122.0):
+    // the amplification shader, the application's or a RayQuery one's part B
+    // (or F) over its split, puts its group and the mesh grid after the
+    // payload (AsKey), and the mesh shader makes the key from them (MsAsKey):
+    // mesh groups under different amplification groups share their ids.
     if (in.otherStage && !meshMode) return fail("in a mesh pipeline with no mesh shader");
+    const bool overAs = over && meshMode && !over->asText.empty();
+    const bool asKeyed = meshMode && in.as.pShaderBytecode && !(over && over->as.pShaderBytecode);
     // Stream output (0.102.0): declared in every pass, written by the last
     // alone. A geometry shader's stream other than 0 rasterized would need the
     // key written on that stream, and GsKey writes it on stream 0.
@@ -484,10 +493,21 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     // starts again each instance, so the key needs it, and nothing in a pixel
     // shader gives it. Its row is past the vertex shader's outputs.
     if (!over && !meshMode && !in.vs.pShaderBytecode) return fail("no vertex shader");
-    std::string msText;
+    std::string msText, asText;
+    if (asKeyed) {
+        if (overAs) {
+            asText = over->asText;
+        } else {
+            if (Dxr11ContainerUsesRayQuery(in.as.pShaderBytecode, (SIZE_T)in.as.BytecodeLength))
+                return fail("behind a RayQuery amplification shader, not split (the shim splits that one itself)");
+            if (!dxch::Disassemble(in.as.pShaderBytecode, (size_t)in.as.BytecodeLength, &asText, &err))
+                return fail("its amplification shader could not be disassembled: " + err);
+            asText = llm::Normalize(asText);
+        }
+    }
     if (meshMode) {
         // Over a RayQuery mesh shader's split (0.109.0): its part B (or F).
-        if (over) {
+        if (over && !overAs) {
             msText = over->vsText;
         } else {
             if (Dxr11ContainerUsesRayQuery(in.ms.pShaderBytecode, (SIZE_T)in.ms.BytecodeLength))
@@ -558,6 +578,11 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     if (!s.ok) return fail(s.error);
     if (!s.pixel) return fail("the split did not take it for a pixel shader");
     std::string vsOut, gsOut, hsOut, dsOut, msOut;
+    if (asKeyed) {
+        std::string k;
+        if (!rq::MsAsKey(msText, &k, &err)) return fail("its mesh shader behind an amplification shader: " + err);
+        msText = k;
+    }
     if (meshMode && !rq::MsKey(msText, s.instRow, &msOut, &err)) return fail(err);
     // DXR_TIER11_SPLITPOISON=32, for the suite (0.108.0): the key's group part
     // written as 0, so groups collide; =33: its primitive index as 0.
@@ -572,6 +597,21 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
             for (const auto& l : llm::SplitLines(msOut)) {
                 if (l == "  %sp.kgx = add i32 %sp.gl, 0") o += "  %sp.kgx = add i32 %sp.g0, 0\n";
                 else if (l == "  %sp.kgyz = add i32 0, 0") o += "  %sp.kgyz = add i32 %sp.g1, 0\n";
+                else o += l + "\n";
+            }
+            msOut = o;
+        }
+        // =41 (0.122.0): behind an amplification shader, the mesh shader not
+        // split, the key without the amplification group, so mesh groups
+        // under different ones collide; =42: without the mesh group's place
+        // in its amplification group's grid.
+        if (asKeyed && (poison == 41 || poison == 42)) {
+            std::string o;
+            for (const auto& l : llm::SplitLines(msOut)) {
+                if (poison == 41 && l == "  %sp.kgx = add i32 %sp.kw0, 0") o += "  %sp.kgx = add i32 0, 0\n";
+                else if (poison == 41 && l == "  %sp.kgyz = or i32 %sp.kw1, %sp.kl") o += "  %sp.kgyz = or i32 0, %sp.kl\n";
+                else if (poison == 42 && l == "  %sp.kl = shl i32 %sp.l4, 16") o += "  %sp.kl = shl i32 0, 16\n";
+                else if (poison == 42 && l == "  %sp.kh0 = lshr i32 %sp.l4, 16") o += "  %sp.kh0 = lshr i32 0, 16\n";
                 else o += l + "\n";
             }
             msOut = o;
@@ -651,6 +691,20 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     if (quiet && tess && !rq::QuietStage(hsOut, &hsQuiet, &err)) return fail(err);
     // A mesh shader runs a group once per pass too (0.108.0).
     if (quiet && meshMode && !rq::QuietStage(msOut, &msQuiet, &err)) return fail(err);
+    // The keyed amplification shader (0.122.0): once a pass too.
+    std::string asOut, asQuiet;
+    std::vector<uint8_t> asb, asqb, asPlain;
+    if (asKeyed) {
+        if (!rq::AsKey(asText, &asOut, &err)) return fail("its amplification shader: " + err);
+        asQuiet = asOut;
+        if (quiet && !rq::QuietStage(asOut, &asQuiet, &err)) return fail(err);
+        if (!AssembleParts(asOut, &asb, &err))
+            return fail("the amplification shader writing its group after the payload does not assemble: " + err);
+        if (asQuiet != asOut && !AssembleParts(asQuiet, &asqb, &err))
+            return fail("the amplification shader without its UAV writes does not assemble: " + err);
+        if (overAs && !AssembleParts(asText, &asPlain, &err))
+            return fail("the amplification shader's part after its query: " + err);
+    }
     if (msQuiet != msOut && !AssembleParts(msQuiet, &msqb, &err))
         return fail("the mesh shader without its UAV writes does not assemble: " + err);
     if (gsQuiet != gsOut && !AssembleParts(gsQuiet, &gsqb, &err))
@@ -708,7 +762,8 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     DrawStages st;
     if (!meshMode) st.vs = vsb;
     if (meshMode) st.ms = D3D12_SHADER_BYTECODE{ msb.data(), msb.size() };
-    if (meshMode && over) st.as = over->as;
+    if (asKeyed) st.as = D3D12_SHADER_BYTECODE{ asb.data(), asb.size() };
+    else if (meshMode && over) st.as = over->as;
     st.gs = (gsMode || tess) ? D3D12_SHADER_BYTECODE{ gsb.data(), gsb.size() } : in.gs;
     if (tess) {
         st.hs = D3D12_SHADER_BYTECODE{ hsb.data(), hsb.size() };
@@ -719,6 +774,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     if (!gsqb.empty()) st.gs = D3D12_SHADER_BYTECODE{ gsqb.data(), gsqb.size() };
     if (!hsqb.empty()) st.hs = D3D12_SHADER_BYTECODE{ hsqb.data(), hsqb.size() };
     if (!msqb.empty()) st.ms = D3D12_SHADER_BYTECODE{ msqb.data(), msqb.size() };
+    if (!asqb.empty()) st.as = D3D12_SHADER_BYTECODE{ asqb.data(), asqb.size() };
     auto with = [&](const D3D12_SHADER_BYTECODE& ps) { DrawStages t = st; t.ps = ps; return t; };
     // Pass 1 (and 0): part A, nothing written but the nodes, nothing tested.
     HRESULT hr = make(0, self->rs, with(ab), &self->pass1);
@@ -746,7 +802,7 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     // application's vertex shader is the Tier 1.1 one).
     app.vs = over && !meshMode ? D3D12_SHADER_BYTECODE{ vsPlain.data(), vsPlain.size() } : in.vs;
     app.ms = over && meshMode ? D3D12_SHADER_BYTECODE{ vsPlain.data(), vsPlain.size() } : in.ms;
-    if (over && meshMode) app.as = over->as;
+    if (over && meshMode) app.as = overAs ? D3D12_SHADER_BYTECODE{ asPlain.data(), asPlain.size() } : over->as;
     app.hs = in.hs;
     app.ds = in.ds;
     app.gs = in.gs;
@@ -761,8 +817,12 @@ static ID3D12PipelineState* TryCreateDraw(ID3D12Device5* dev, const DrawIn& in, 
     ProxyLog("[dxr-tier-11-proxy-log] RayQuery pixel shader SPLIT across its draw: %u dwords a node "
              "(%u values carried past the query)%s%s%s\n", s.K, s.stored, over && !meshMode ? ", over a RayQuery vertex shader's split" : "",
              s.loops ? ", the query in a loop: drawn in rounds, its outputs written by a last pass" : "",
-             meshMode ? (over ? ", over a RayQuery mesh shader's split, its part after the query writing the key "
-                                "per primitive" : ", behind a mesh shader writing the key per primitive")
+             meshMode ? (overAs ? ", behind a RayQuery amplification shader's split, its part after the query "
+                                  "putting its group after the payload, the mesh shader writing the key per primitive"
+                         : asKeyed ? ", behind an amplification shader putting its group after the payload, the mesh "
+                                     "shader writing the key per primitive"
+                         : over ? ", over a RayQuery mesh shader's split, its part after the query writing the key "
+                                  "per primitive" : ", behind a mesh shader writing the key per primitive")
              : tess ? (gsMode ? ", behind tessellation and its geometry shader"
                             : ", behind tessellation, a pass-through geometry shader added") : "");
     return carrier;
@@ -998,10 +1058,8 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
     // All three (0.121.0): the amplification stage's pending as in front of a
     // RayQuery mesh shader alone, then the mesh and pixel stages as behind a
     // plain amplification shader (0.117.0). In front of a plain mesh shader
-    // the pixel shader is behind an amplification shader, which is not split.
-    if (asOnly && both)
-        return fail("a RayQuery amplification shader in front of a plain mesh shader beside a RayQuery pixel shader "
-                    "(a RayQuery pixel shader behind an amplification shader, the next part of plan step 6)");
+    // (0.122.0) the amplification stage at u1, the pixel split's passes behind
+    // its part B (or F), keyed.
     if (!p.rootSignature) return fail("its root signature is only in its shaders, not seen created");
     const D3D12_SHADER_BYTECODE& stage = asOnly ? as : ms;
     std::string text, folded, err;
@@ -1320,7 +1378,7 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         // capture pipeline, made below first. Behind an amplification shader
         // (0.117.0) the counts are its groups, as below, and every pass of the
         // pixel stage runs behind the shim's amplification shader.
-        const bool capAs = fedAs;
+        const bool capAs = ampQ || fedAs;
         HRESULT hc = capAs ? dev->CreateRootSignature(0, g_groupCountAS, sizeof(g_groupCountAS), IID_PPV_ARGS(&self->meshCountRs))
                            : dev->CreateRootSignature(0, g_groupCountMS, sizeof(g_groupCountMS), IID_PPV_ARGS(&self->meshCountRs));
         if (FAILED(hc)) return bail("the driver did not create its group count capture's root signature");
@@ -1353,13 +1411,15 @@ ID3D12PipelineState* Dxr11DrawPso::TryCreateMesh(ID3D12Device5* dev, const D3D12
         over.vsParam = vsParam;
         over.vsStage = self;
         if (fedAs) over.as = D3D12_SHADER_BYTECODE{ replayBytes.data(), replayBytes.size() };
+        if (asOnly) over.asText = over.vsText;
         std::string pwhy;
         ID3D12PipelineState* carrier = StreamDraw(dev, desc, &pwhy, &over);
         self->Release();
         if (!carrier) return fail("its pixel shader: " + pwhy);
-        ProxyLog("[dxr-tier-11-proxy-log] RayQuery mesh shader SPLIT at its query%s beside a RayQuery pixel shader: %u "
+        ProxyLog("[dxr-tier-11-proxy-log] RayQuery %s shader SPLIT at its query%s beside a RayQuery pixel shader: %u "
                  "dwords a thread (%u values stored), %u a group, numthreads(%u,%u,%u)%s; the pixel shader split over "
-                 "its part after the query\n", fedAs ? " behind an amplification shader, its payload captured," : "",
+                 "its part after the query\n", asOnly ? "amplification" : "mesh",
+                 fedAs ? " behind an amplification shader, its payload captured," : "",
                  s.K, s.stored, s.G, s.threads[0], s.threads[1], s.threads[2],
                  s.loops ? ", in a loop: rounds at submit, then part F" : "");
         return carrier;

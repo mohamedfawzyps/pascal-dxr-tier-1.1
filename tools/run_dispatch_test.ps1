@@ -1756,7 +1756,30 @@ else {
         @{ f = 'ms_asqpsloop';  x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '6'); d = 'indirect, both compute stages in loops' },
         @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around all three' },
         @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around all three' },
-        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect', '--twice'); p = @('40'); d = 'indirect, the list executed twice' })
+        @{ f = 'ms_asqps';      x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect', '--twice'); p = @('40'); d = 'indirect, the list executed twice' },
+        # 0.122.0: a RayQuery pixel shader behind an amplification shader, the
+        # mesh shader not split (ms_asps: ms_asqps without its query). The
+        # amplification shader, the application's or a RayQuery one's part B
+        # (or F), puts its group and the mesh grid after the payload; the mesh
+        # shader makes the key from them. =41 leaves the amplification group
+        # out of the key, =42 the mesh group's place in its grid.
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('41', '42', '32', '33'); d = 'a RayQuery pixel shader behind an amplification shader' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_ms_loop.hlsl'); p = @('6', '41'); d = 'its query in a loop' },
+        @{ f = 'ms_asps_sm66';  x = @('--as', 'phase6\cases\ms\as_pay_sm66.hlsl', '--ps', 'phase6\cases\ms\ps_msq_sm66.hlsl'); p = @('41'); d = 'at Shader Model 6.6' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('41'); d = 'an indirect DispatchMesh' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around it' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'occ'); p = @('25'); d = 'an occlusion query around it' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_pay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect', '--twice'); p = @('42'); d = 'indirect, the list executed twice' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_paycount.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--uavout'); p = @('27'); d = 'the amplification shader''s UAV write in the last pass alone' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('2', '28', '34', '41', '42'); d = 'a RayQuery amplification shader in front of a plain mesh shader beside a RayQuery pixel shader' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl'); p = @('6', '2', '28', '41'); d = 'the amplification shader''s query in a loop' },
+        @{ f = 'ms_asps_sm66';  x = @('--as', 'phase6\cases\ms\as_rqpay_sm66.hlsl', '--ps', 'phase6\cases\ms\ps_msq_sm66.hlsl'); p = @('42'); d = 'at Shader Model 6.6' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '41', '2'); d = 'indirect' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--count'); p = @('11'); d = 'with a count buffer' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpayloop.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect'); p = @('31', '6'); d = 'indirect, the amplification shader''s query in a loop' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--query', 'stats'); p = @('25'); d = 'pipeline statistics around both' },
+        @{ f = 'ms_asps';       x = @('--as', 'phase6\cases\ms\as_rqpay.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl', '--indirect', '--twice'); p = @('41'); d = 'indirect, the list executed twice' })
     $k = 0
     $msCases = Select-Cases $msCases { param($c) (@($c.f) + $c.x) -join ' ' }
     foreach ($c in $msCases) {
@@ -1798,14 +1821,11 @@ else {
     }
     if (-not $Match) {
     # Refused by name, shown reached: a mesh shader declaring no payload
-    # behind an amplification shader, which D3D12 refuses too (0.116.0); and
-    # the next part of plan step 6.
+    # behind an amplification shader, which D3D12 refuses too (0.116.0). The
+    # next part of plan step 6 (an indirect signature setting root
+    # arguments) is not reachable from pstest yet: its test comes with it.
     foreach ($r in @(@{ x = @('--ms', 'phase6\cases\ms\ms_rq.hlsl', '--as', 'phase6\cases\ms\as_pay.hlsl');
-                        w = 'declaring no payload behind an amplification shader' },
-                     # 0.121.0: the next part, a pixel shader behind an
-                     # amplification shader with the mesh shader unsplit.
-                     @{ x = @('--ms', 'phase6\cases\ms\ms_aspay.hlsl', '--as', 'phase6\cases\ms\as_rq.hlsl', '--ps', 'phase6\cases\ms\ps_msq.hlsl');
-                        w = 'a RayQuery amplification shader in front of a plain mesh shader beside a RayQuery pixel shader' })) {
+                        w = 'declaring no payload behind an amplification shader' })) {
         $mlog = 'ms_refuse.log'
         Remove-Item $mlog -ErrorAction SilentlyContinue
         $env:DXR_TIER11_ASTIER10 = '1'

@@ -1225,6 +1225,52 @@ def main():
         fpart = parts[2] + '.f'
         ok.append(stage_checks('part capture (%s)' % f, 'aspartcapture',
                                [fpart if os.path.isfile(fpart) else parts[2]], [], True)[0])
+    # 0.122.0: a RayQuery pixel shader behind an amplification shader, the
+    # mesh shader not split. The amplification shader putting its group and
+    # mesh grid after the payload: the application's, and a RayQuery one's
+    # part B (or F); the mesh shader making the key from them, its words
+    # beside every primitive. Both rewriters alike.
+    for f in ('as_pay', 'as_pay_sm66', 'as_pay64', 'as_paycount'):
+        path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
+        if not os.path.isfile(path):
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
+            continue
+        ok.append(stage_checks('amplification key (%s)' % f, 'askey', [path], [])[0])
+    for f in ('as_rq', 'as_rq_sm66', 'as_rqloop', 'as_rqpay'):
+        path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
+        if not os.path.isfile(path):
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
+            continue
+        import subprocess
+        import tempfile
+        d = tempfile.mkdtemp()
+        parts = [os.path.join(d, x + '.ll') for x in 'aqb']
+        r = subprocess.run([sys.executable, os.path.join('phase5', 'rewriter', 'dxrewrite.py'), 'split', path] + parts,
+                           capture_output=True, text=True)
+        if r.returncode:
+            print('  FAILED   %-34s %s' % ('amplification key (%s part)' % f, r.stderr.strip()[:60]))
+            ok.append(False)
+            continue
+        fpart = parts[2] + '.f'
+        ok.append(stage_checks('amplification key (%s part %s)' % (f, 'F' if os.path.isfile(fpart) else 'B'), 'askey',
+                               [fpart if os.path.isfile(fpart) else parts[2]], [], True)[0])
+    for f in ('ms_asps', 'ms_asps_sm66', 'ms_aspay', 'ms_asnopay'):
+        path = os.path.join('phase6', 'cases', 'ms', f + '.ll')
+        if not os.path.isfile(path):
+            print('  FAILED   %-34s input missing (build_phase5.bat)' % f)
+            ok.append(False)
+            continue
+        r = stage_checks('mesh key behind it (%s)' % f, 'msaskey', [path], ['3'])
+        good = isinstance(r, tuple) and r[0]
+        if good:
+            t = io.open(r[1], encoding='utf-8').read()
+            keyed = '%sp.kp0 = or i32 ' in t and ', i8 2, i32 %sp.kp0, ' in t
+            print('  %s %-34s %s' % ('ok      ' if keyed else 'FAILED  ', 'mesh key words (%s)' % f,
+                                     'the place beside the primitive' if keyed else 'not %sp.kp0'))
+            good = keyed
+        ok.append(good)
     for name, why in (('ms_outelse', 'a mesh output before its query'), ('ms_loopin', 'a mesh output inside a loop')):
         early = os.path.join('phase6', 'cases', 'ms', name + '.ll')
         if not os.path.isfile(early):

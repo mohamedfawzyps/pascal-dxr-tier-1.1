@@ -276,6 +276,34 @@ int main(int argc, char** argv) {
         std::printf("part capture %s: payload %u bytes\n", argv[2], pb);
         return 0;
     }
+    if (argc >= 4 && std::string(argv[1]) == "askey") {
+        // An amplification shader in front of a mesh shader with no query,
+        // before a split RayQuery pixel shader (0.122.0): <in.ll> <out.ll>.
+        std::string raw;
+        if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
+        std::string out, why;
+        if (!rq::AsKey(llm::Normalize(raw), &out, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        if (!WriteAll(argv[3], out)) { std::printf("cannot write %s\n", argv[3]); return 1; }
+        std::printf("amplification key %s -> %s\n", argv[2], argv[3]);
+        return 0;
+    }
+    if (argc >= 5 && std::string(argv[1]) == "msaskey") {
+        // The mesh shader behind it (0.122.0): MsAsKey then MsKey at <row>.
+        std::string raw;
+        if (!ReadAll(argv[2], raw)) { std::printf("cannot read %s\n", argv[2]); return 1; }
+        std::string mid, out, why;
+        if (!rq::MsAsKey(llm::Normalize(raw), &mid, &why) || !rq::MsKey(mid, std::atoi(argv[4]), &out, &why)) {
+            std::fprintf(stderr, "REFUSED: %s\n", why.c_str());
+            return 2;
+        }
+        if (!WriteAll(argv[3], out)) { std::printf("cannot write %s\n", argv[3]); return 1; }
+        std::printf("mesh key behind an amplification shader %s -> %s, at row %d\n", argv[2], argv[3],
+                    std::atoi(argv[4]));
+        return 0;
+    }
     if (argc >= 7 && std::string(argv[1]) == "asreplay") {
         // The shim's amplification shader for part B's draw (0.113.0):
         // <in.ll> <out.ll> <K> <NT> <G>.

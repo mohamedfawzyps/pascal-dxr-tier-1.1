@@ -1903,9 +1903,17 @@ bool MsKey(const std::string& text0, int row, std::string* out, std::string* why
     for (size_t k = 0; k < lines.size() && fedAt == lines.size(); ++k)
         if (StartsWith(lines[k], "  %sp.gl = add i32 %sp.l4, %sp.kb")) fedAt = k;
     const bool fed = fedAt < lines.size();
+    // Behind an amplification shader with no query in the mesh shader
+    // (0.122.0), MsAsKey's: its entry block defines the key's group words and
+    // %sp.kh, the high bits of the mesh group's place, which go beside the
+    // primitive.
+    bool askey = false;
+    for (const auto& l : lines)
+        if (StartsWith(l, "  %sp.kh = shl i32 %sp.kh0, 8")) askey = true;
     if (fed) {
         const std::vector<std::string> init = { "  %sp.kgx = add i32 %sp.gl, 0", "  %sp.kgyz = add i32 0, 0" };
         lines.insert(lines.begin() + fedAt + 1, init.begin(), init.end());
+    } else if (askey) {
     } else {
         const std::vector<std::string> init = {
             "  %sp.kgx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)",
@@ -1916,6 +1924,7 @@ bool MsKey(const std::string& text0, int row, std::string* out, std::string* why
         lines.insert(lines.begin() + at, init.begin(), init.end());
     }
     std::vector<std::string> o2;
+    int nk = 0;
     for (const auto& l : lines) {
         o2.push_back(l);
         std::smatch m;
@@ -1923,7 +1932,11 @@ bool MsKey(const std::string& text0, int row, std::string* out, std::string* why
             std::string p = m[1].str();
             while (!p.empty() && p.front() == ' ') p.erase(0, 1);
             while (!p.empty() && p.back() == ' ') p.pop_back();
-            const std::string pv = p.substr(p.find(' ') + 1);
+            std::string pv = p.substr(p.find(' ') + 1);
+            if (askey) {
+                o2.push_back("  %sp.kp" + std::to_string(nk) + " = or i32 " + pv + ", %sp.kh");
+                pv = "%sp.kp" + std::to_string(nk++);
+            }
             const std::string vals[3] = { "%sp.kgx", "%sp.kgyz", pv };
             for (int c = 0; c < 3; ++c)
                 o2.push_back("  call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 " + std::to_string(kid) +

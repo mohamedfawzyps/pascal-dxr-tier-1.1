@@ -425,7 +425,6 @@ def asfed_mesh(text, ptype):
     the replay's, the captured one and the key after it; f from the key."""
     lay = Layout(text, ptype)
     lines = text.split('\n')
-    o = []
     key = ['  %%sp.pp = call %s* @dx.op.getMeshPayload.struct.sp_pay(i32 170)  ; GetMeshPayload()' % PAY]
     for c, n in enumerate(('kb', 'kx', 'ky')):
         key += ['  %%sp.%sp = getelementptr inbounds %s, %s* %%sp.pp, i32 0, i32 1, i32 %d' % (n, PAY, PAY, c),
@@ -438,6 +437,13 @@ def asfed_mesh(text, ptype):
             lines[at + 3].startswith('  %sp.gl = ')):
         raise Unsupported('part B with no group flattening where the split puts it')
     lines[at:at + 4] = key + flat
+    return _fed_payload(lines, ptype, lay)
+
+
+def _fed_payload(lines, ptype, lay):
+    """A mesh shader's payload reads made reads of field 0 of the shim's
+    payload (%sp.pp, which `lines` define), its type and size set."""
+    o = []
     for l in lines:
         if l.startswith('  %sp.n2 = '):
             _load(o, '20', '%sp.nn')
@@ -600,3 +606,121 @@ def as_replay(text, K, NT, G):
     nid, f = _state(text, 10)
     f[1] = 'i32 %d' % (lay.size + 16)
     return _set_node(text, nid, ', '.join(f)), lay.size
+
+
+def _spbar(text):
+    """#SPBAR resolved as split._module does: the module's own group of
+    noduplicate nounwind, or a new one."""
+    if '#SPBAR' not in text:
+        return text
+    body = 'noduplicate nounwind'
+    am = re.search(r'^attributes (#\d+) = \{ %s \}' % body, text, re.M)
+    if am:
+        return text.replace('#SPBAR', am.group(1))
+    ids = [int(x) for x in re.findall(r'^attributes #(\d+) = ', text, re.M)]
+    nid = max(ids) + 1 if ids else 0
+    ls = text.split('\n')
+    last = max(k for k, l in enumerate(ls) if l.startswith('attributes #'))
+    ls.insert(last + 1, 'attributes #%d = { %s }' % (nid, body))
+    return '\n'.join(ls).replace('#SPBAR', '#%d' % nid)
+
+
+def as_key(text):
+    """An amplification shader in front of a mesh shader with no query,
+    before a split RayQuery pixel shader (0.122.0): its DispatchMesh's
+    payload copied into the shim's (%struct.sp_pay) with four words after
+    it, its own group (x | y << 16, z) and the mesh grid it dispatches (x,
+    y), from which ms_askey's mesh shader makes a key unique in the draw.
+    A group id is below 65536 on each axis."""
+    import split as sp
+    from lower import _resolve_attrs
+    if not re.search(r'^!\d+ = !\{!"as", i32 \d+, i32 \d+\}', text, re.M):
+        raise Unsupported('an amplification shader expected')
+    lines = text.split('\n')
+    k, m = _dispatch_mesh(lines)
+    ptype, g = m.group(4), m.group(5)
+    lay = Layout(text, ptype)
+    if lay.size + 16 > 16384:
+        raise Unsupported('an amplification shader whose payload of %d bytes leaves no room for the key '
+                          '(16384 bytes at most)' % lay.size)
+    o = ['  call void @dx.op.barrier(i32 80, i32 9)  ; Barrier(barrierMode)']
+    for j, (path, scalar, off) in enumerate(lay.leaves):
+        pp = (', ' + _path(path)) if path else ''
+        al = _SCALAR[scalar][1]
+        o += ['  %%sp.ap%d = getelementptr inbounds %s, %s addrspace(3)* %s, i32 0%s' % (j, ptype, ptype, g, pp),
+              '  %%sp.av%d = load %s, %s addrspace(3)* %%sp.ap%d, align %d' % (j, scalar, scalar, j, al),
+              '  %%sp.aq%d = getelementptr inbounds %s, %s addrspace(3)* @sp.kpay, i32 0, i32 0%s' % (j, PAY, PAY, pp),
+              '  store %s %%sp.av%d, %s addrspace(3)* %%sp.aq%d, align %d' % (scalar, j, scalar, j, al)]
+    for c in range(3):
+        o.append('  %%sp.a%d = call i32 @dx.op.groupId.i32(i32 94, i32 %d)  ; GroupId(component)' % (c, c))
+    o += ['  %sp.ah = shl i32 %sp.a1, 16', '  %sp.aw = or i32 %sp.a0, %sp.ah']
+    for c, v in enumerate(('%sp.aw', '%sp.a2', m.group(1).strip(), m.group(2).strip())):
+        o += ['  %%sp.ak%d = getelementptr inbounds %s, %s addrspace(3)* @sp.kpay, i32 0, i32 1, i32 %d'
+              % (c, PAY, PAY, c),
+              '  store i32 %s, i32 addrspace(3)* %%sp.ak%d, align 4' % (v, c)]
+    o += ['  call void @dx.op.barrier(i32 80, i32 9)  ; Barrier(barrierMode)',
+          '  call void @dx.op.dispatchMesh.struct.sp_pay(i32 173, i32 %s, i32 %s, i32 %s, %s addrspace(3)* @sp.kpay)  '
+          '; DispatchMesh(threadGroupCountX,threadGroupCountY,threadGroupCountZ,payload)'
+          % (m.group(1).strip(), m.group(2).strip(), m.group(3).strip(), PAY)]
+    lines[k:k + 1] = o
+    out = []
+    for l in lines:
+        dm = re.match(r'^declare void @dx\.op\.dispatchMesh\.[\w.$-]+\(i32, i32, i32, i32, %s addrspace\(3\)\*\)(.*)$'
+                      % re.escape(ptype), l)
+        if dm:
+            l = 'declare void @dx.op.dispatchMesh.struct.sp_pay(i32, i32, i32, i32, %s addrspace(3)*)%s' % (PAY,
+                                                                                                         dm.group(1))
+        out.append(l)
+    last = max(k for k, l in enumerate(out) if re.match(r'^%[\w.$"<>-]+ = type ', l))
+    out[last + 1:last + 1] = ['%s = type { %s, [4 x i32] }' % (PAY, ptype), '',
+                              '@sp.kpay = internal addrspace(3) global %s undef, align %d' % (PAY, max(4, lay.align))]
+    sp._declare(out, (('@dx.op.groupId.i32(', 'declare i32 @dx.op.groupId.i32(i32, i32) #RQNONE'),
+                      ('@dx.op.barrier(', 'declare void @dx.op.barrier(i32, i32) #SPBAR')))
+    text = _resolve_attrs(_spbar('\n'.join(out)))
+    nid, f = _state(text, 10)
+    f[1] = 'i32 %d' % (lay.size + 16)
+    return _set_node(text, nid, ', '.join(f))
+
+
+def ms_askey(text):
+    """A mesh shader with no query behind as_key's amplification shader,
+    before a split RayQuery pixel shader (0.122.0): its payload field 0 of
+    the shim's, and the key's words made from the four after it: the
+    amplification group (x | y << 16, z) and the mesh grid, from which the
+    mesh group's place in its amplification group's grid (below 2^22). The
+    key ms_key then writes: x | y << 16; z | place << 16; the primitive |
+    (place >> 16) << 8 (a primitive index is below 256)."""
+    import split as sp
+    from lower import _resolve_attrs
+    if not re.search(r'^!\d+ = !\{!"ms", i32 \d+, i32 \d+\}', text, re.M):
+        raise Unsupported('a mesh shader expected')
+    ptype = mesh_payload(text)
+    if not ptype:
+        pb = declared_payload(text)
+        if not pb:
+            raise Unsupported('a mesh shader declaring no payload behind an amplification shader (D3D12 refuses '
+                              'that pipeline: the payload sizes differ)')
+        ptype = UNREAD
+        text = with_unread(text, pb)
+    lay = Layout(text, ptype)
+    lines = text.split('\n')
+    fi = next(k for k, l in enumerate(lines) if l.startswith('define void @'))
+    at = fi + 1
+    if lines[at].endswith(':'):
+        at += 1
+    new = ['  %%sp.pp = call %s* @dx.op.getMeshPayload.struct.sp_pay(i32 170)  ; GetMeshPayload()' % PAY]
+    for c in range(4):
+        new += ['  %%sp.kw%dp = getelementptr inbounds %s, %s* %%sp.pp, i32 0, i32 1, i32 %d' % (c, PAY, PAY, c),
+                '  %%sp.kw%d = load i32, i32* %%sp.kw%dp, align 4' % (c, c)]
+    for c in range(3):
+        new.append('  %%sp.g%d = call i32 @dx.op.groupId.i32(i32 94, i32 %d)  ; GroupId(component)' % (c, c))
+    new += ['  %sp.l1 = mul i32 %sp.g2, %sp.kw3', '  %sp.l2 = add i32 %sp.l1, %sp.g1',
+            '  %sp.l3 = mul i32 %sp.l2, %sp.kw2', '  %sp.l4 = add i32 %sp.l3, %sp.g0',
+            '  %sp.kgx = add i32 %sp.kw0, 0', '  %sp.kl = shl i32 %sp.l4, 16',
+            '  %sp.kgyz = or i32 %sp.kw1, %sp.kl', '  %sp.kh0 = lshr i32 %sp.l4, 16',
+            '  %sp.kh = shl i32 %sp.kh0, 8']
+    lines[at:at] = new
+    text, _ = _fed_payload(lines, ptype, lay)
+    lines = text.split('\n')
+    sp._declare(lines, (('@dx.op.groupId.i32(', 'declare i32 @dx.op.groupId.i32(i32, i32) #RQNONE'),))
+    return _resolve_attrs('\n'.join(lines))

@@ -165,6 +165,15 @@ user 2026-09-24.** Verified from Unreal's source the same day:
 
 ## Current position (2026-09-23)
 
+**0.122.0: PLAN STEP 6 d, A RAYQUERY PIXEL SHADER BEHIND AN AMPLIFICATION
+SHADER, THE MESH SHADER NOT SPLIT.** The amplification shader (the
+application's, or a RayQuery one's part B or F) copies its payload into a
+struct of the shim's with its group and DispatchMesh grid after it; the
+mesh shader works out its place in that grid and writes the key beside
+each EmitIndices. No capture, no work at submit. Poisons 41 and 42 (the key
+without either part) diverge. ms section only. NEXT, the rest of plan step
+6, each refused by name: an indirect signature that sets root arguments (draws and DispatchMesh), a mesh output before its query on an if-else path, a mesh output inside a loop of a mesh shader whose query is in a loop, an amplification shader with more than one DispatchMesh site, and RayQuery in a geometry, hull or domain shader.
+
 **0.121.0: PLAN STEP 6 d, ALL THREE STAGES RAYQUERY ONES.** A RayQuery
 amplification shader in front of a RayQuery mesh shader beside a RayQuery
 pixel shader: 0.120.0's amplification stage pending, then 0.117.0's mesh and

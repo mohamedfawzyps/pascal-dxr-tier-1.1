@@ -100,5 +100,11 @@ bool AsCapture(const std::string& text, std::string* out, unsigned* pb, std::str
 bool AsCapturePart(const std::string& text, std::string* out, unsigned* pb, std::string* why);
 bool AsReplay(const std::string& text, unsigned K, unsigned NT, unsigned G, std::string* out, unsigned* pb,
               std::string* why);
+// A RayQuery pixel shader behind an amplification shader, the mesh shader not
+// split (0.122.0): the amplification shader puts its group and the mesh grid
+// after its payload (AsKey), and the mesh shader makes the key's words from
+// them (MsAsKey), which MsKey then writes.
+bool AsKey(const std::string& text, std::string* out, std::string* why);
+bool MsAsKey(const std::string& text, std::string* out, std::string* why);
 
 }  // namespace rq

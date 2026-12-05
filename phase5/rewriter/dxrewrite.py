@@ -326,7 +326,44 @@ def cmd_asreplay(src, dst, K, NT, G):
     return 0
 
 
+def cmd_askey(src, dst):
+    """An amplification shader in front of a mesh shader with no query,
+    before a split RayQuery pixel shader (0.122.0): see asfed.as_key."""
+    import asfed
+    text = normalize(io.open(src, encoding='utf-8').read())
+    try:
+        out = asfed.as_key(text)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('amplification key %s -> %s' % (src, dst))
+    return 0
+
+
+def cmd_msaskey(src, dst, row):
+    """The mesh shader behind it (0.122.0): asfed.ms_askey, then
+    split.ms_key at `row`."""
+    import asfed
+    import split
+    text = normalize(io.open(src, encoding='utf-8').read())
+    try:
+        out = split.ms_key(asfed.ms_askey(text), row)
+    except rayquery.Unsupported as e:
+        sys.stderr.write('REFUSED: %s\n' % e)
+        return 2
+    with io.open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+    print('mesh key behind an amplification shader %s -> %s, at row %d' % (src, dst, row))
+    return 0
+
+
 def main(argv):
+    if len(argv) >= 4 and argv[1] == 'askey':
+        return cmd_askey(argv[2], argv[3])
+    if len(argv) >= 5 and argv[1] == 'msaskey':
+        return cmd_msaskey(argv[2], argv[3], int(argv[4]))
     if len(argv) >= 3 and argv[1] == 'analyze':
         return cmd_analyze(argv[2])
     if len(argv) >= 4 and argv[1] == 'lower':

@@ -564,6 +564,9 @@ bool AsFedCompute(const std::string& text, const std::string& ptype, unsigned K,
     return true;
 }
 
+bool AfFedPayload(const std::vector<std::string>& lines, const std::string& ptype, const PayLayout& lay,
+                  std::string* out, unsigned* pb, std::string* why);
+
 bool AsFedMesh(const std::string& text, const std::string& ptype, std::string* out, unsigned* pb, std::string* why) {
     PayLayout lay;
     if (!lay.Init(text, ptype)) { *why = lay.error; return false; }
@@ -591,6 +594,14 @@ bool AsFedMesh(const std::string& text, const std::string& ptype, std::string* o
     std::vector<std::string> kf = key;
     kf.insert(kf.end(), flat.begin(), flat.end());
     lines.insert(lines.begin() + at, kf.begin(), kf.end());
+    return AfFedPayload(lines, ptype, lay, out, pb, why);
+}
+
+// asfed.py's _fed_payload: a mesh shader's payload reads made reads of field
+// 0 of the shim's payload (%sp.pp, which `lines` define), its type and size
+// set.
+bool AfFedPayload(const std::vector<std::string>& lines, const std::string& ptype, const PayLayout& lay,
+                  std::string* out, unsigned* pb, std::string* why) {
     const std::regex kPay("^  (%[\\w.$-]+) = call " + ReEscape(ptype) +
                           "\\* @dx\\.op\\.getMeshPayload\\.[\\w.$-]+\\(i32 170\\)");
     const std::regex kDecl("^declare " + ReEscape(ptype) + "\\* @dx\\.op\\.getMeshPayload\\.[\\w.$-]+\\(i32\\)(.*)$");
@@ -874,5 +885,173 @@ bool AsReplay(const std::string& text0, unsigned K, unsigned NT, unsigned G, std
     f[1] = "i32 " + std::to_string(lay.size + 16);
     *out = SetNode(t3, nid, JoinComma(f));
     *pb = lay.size;
+    return true;
+}
+
+namespace {
+
+// asfed.py's _spbar: #SPBAR resolved as MakeModule does.
+std::string AfSpbar(std::string t) {
+    if (t.find("#SPBAR") == std::string::npos) return t;
+    static const std::regex kAm(R"(^attributes (#\d+) = \{ noduplicate nounwind \})");
+    std::string rep;
+    std::smatch m;
+    for (const auto& l : llm::SplitLines(t))
+        if (std::regex_search(l, m, kAm)) { rep = m[1].str(); break; }
+    if (rep.empty()) {
+        static const std::regex kId(R"(^attributes #(\d+) = )");
+        int mx = -1, last = -1;
+        auto ls = llm::SplitLines(t);
+        for (int k = 0; k < (int)ls.size(); ++k)
+            if (std::regex_search(ls[k], m, kId)) { mx = (std::max)(mx, std::stoi(m[1].str())); last = k; }
+        rep = "#" + std::to_string(mx + 1);
+        ls.insert(ls.begin() + last + 1, "attributes " + rep + " = { noduplicate nounwind }");
+        t = Join(ls);
+    }
+    for (size_t p = t.find("#SPBAR"); p != std::string::npos; p = t.find("#SPBAR", p)) t.replace(p, 6, rep);
+    return t;
+}
+
+std::string AfTrim(std::string v) {
+    while (!v.empty() && v.front() == ' ') v.erase(0, 1);
+    while (!v.empty() && v.back() == ' ') v.pop_back();
+    return v;
+}
+
+}  // namespace
+
+// An amplification shader in front of a mesh shader with no query, before a
+// split RayQuery pixel shader (0.122.0): asfed.py's as_key.
+bool AsKey(const std::string& text, std::string* out, std::string* why) {
+    if (!HasShaderModel(text, "as")) { *why = "an amplification shader expected"; return false; }
+    auto lines = llm::SplitLines(text);
+    DmSite s;
+    if (!AfDispatchMesh(lines, &s, why)) return false;
+    PayLayout lay;
+    if (!lay.Init(text, s.type)) { *why = lay.error; return false; }
+    if (lay.size + 16 > 16384) {
+        *why = "an amplification shader whose payload of " + std::to_string(lay.size) +
+               " bytes leaves no room for the key (16384 bytes at most)";
+        return false;
+    }
+    const std::string bar = "  call void @dx.op.barrier(i32 80, i32 9)  ; Barrier(barrierMode)";
+    std::vector<std::string> o = { bar };
+    for (size_t j = 0; j < lay.leaves.size(); ++j) {
+        const PayLeaf& lf = lay.leaves[j];
+        const std::string js = std::to_string(j);
+        unsigned sz = 0, al = 1;
+        ScalarSize(lf.scalar, &sz, &al);
+        const std::string pp = lf.path.empty() ? std::string() : ", " + AfPath(lf.path);
+        const std::string as = std::to_string(al);
+        o.push_back("  %sp.ap" + js + " = getelementptr inbounds " + s.type + ", " + s.type + " addrspace(3)* " +
+                    s.global + ", i32 0" + pp);
+        o.push_back("  %sp.av" + js + " = load " + lf.scalar + ", " + lf.scalar + " addrspace(3)* %sp.ap" + js +
+                    ", align " + as);
+        o.push_back("  %sp.aq" + js + " = getelementptr inbounds " + kPayT + ", " + kPayT +
+                    " addrspace(3)* @sp.kpay, i32 0, i32 0" + pp);
+        o.push_back("  store " + lf.scalar + " %sp.av" + js + ", " + lf.scalar + " addrspace(3)* %sp.aq" + js +
+                    ", align " + as);
+    }
+    for (int c = 0; c < 3; ++c)
+        o.push_back("  %sp.a" + std::to_string(c) + " = call i32 @dx.op.groupId.i32(i32 94, i32 " + std::to_string(c) +
+                    ")  ; GroupId(component)");
+    o.push_back("  %sp.ah = shl i32 %sp.a1, 16");
+    o.push_back("  %sp.aw = or i32 %sp.a0, %sp.ah");
+    const std::string x = AfTrim(s.x), y = AfTrim(s.y), z = AfTrim(s.z);
+    const std::string vals[4] = { "%sp.aw", "%sp.a2", x, y };
+    for (int c = 0; c < 4; ++c) {
+        const std::string cs = std::to_string(c);
+        o.push_back("  %sp.ak" + cs + " = getelementptr inbounds " + kPayT + ", " + kPayT +
+                    " addrspace(3)* @sp.kpay, i32 0, i32 1, i32 " + cs);
+        o.push_back("  store i32 " + vals[c] + ", i32 addrspace(3)* %sp.ak" + cs + ", align 4");
+    }
+    o.push_back(bar);
+    o.push_back("  call void @dx.op.dispatchMesh.struct.sp_pay(i32 173, i32 " + x + ", i32 " + y + ", i32 " + z + ", " +
+                std::string(kPayT) + " addrspace(3)* @sp.kpay)  ; DispatchMesh(threadGroupCountX,threadGroupCountY,"
+                "threadGroupCountZ,payload)");
+    lines.erase(lines.begin() + s.line);
+    lines.insert(lines.begin() + s.line, o.begin(), o.end());
+    const std::regex kDecl("^declare void @dx\\.op\\.dispatchMesh\\.[\\w.$-]+\\(i32, i32, i32, i32, " + ReEscape(s.type) +
+                           " addrspace\\(3\\)\\*\\)(.*)$");
+    std::vector<std::string> outl;
+    for (const auto& l0 : lines) {
+        std::smatch m;
+        std::string l = l0;
+        if (std::regex_search(l0, m, kDecl))
+            l = "declare void @dx.op.dispatchMesh.struct.sp_pay(i32, i32, i32, i32, " + std::string(kPayT) +
+                " addrspace(3)*)" + m[1].str();
+        outl.push_back(l);
+    }
+    int last = -1;
+    for (size_t k = 0; k < outl.size(); ++k)
+        if (AfIsType(outl[k])) last = (int)k;
+    const std::vector<std::string> ins = {
+        std::string(kPayT) + " = type { " + s.type + ", [4 x i32] }", "",
+        "@sp.kpay = internal addrspace(3) global " + std::string(kPayT) + " undef, align " +
+            std::to_string((std::max)(4u, lay.align)) };
+    outl.insert(outl.begin() + last + 1, ins.begin(), ins.end());
+    Declare(outl, { { "@dx.op.groupId.i32(", "declare i32 @dx.op.groupId.i32(i32, i32) #RQNONE" },
+                    { "@dx.op.barrier(", "declare void @dx.op.barrier(i32, i32) #SPBAR" } });
+    std::string err;
+    const std::string t3 = ResolveAttrs(AfSpbar(Join(outl)), &err);
+    if (!err.empty()) { *why = err; return false; }
+    int nid = -1;
+    std::vector<std::string> f;
+    if (!AfState(t3, 10, &nid, &f) || f.size() < 2) { *why = "an amplification shader with no amplification state"; return false; }
+    f[1] = "i32 " + std::to_string(lay.size + 16);
+    *out = SetNode(t3, nid, JoinComma(f));
+    return true;
+}
+
+// The mesh shader with no query behind it (0.122.0): asfed.py's ms_askey.
+bool MsAsKey(const std::string& text0, std::string* out, std::string* why) {
+    if (!HasShaderModel(text0, "ms")) { *why = "a mesh shader expected"; return false; }
+    std::string text = text0, ptype;
+    if (!AsFedMeshPayload(text, &ptype)) {
+        const unsigned pbd = AsFedDeclaredPayload(text);
+        if (!pbd) {
+            *why = "a mesh shader declaring no payload behind an amplification shader (D3D12 refuses that pipeline: "
+                   "the payload sizes differ)";
+            return false;
+        }
+        ptype = kUnreadPay;
+        std::string t2;
+        if (!AsFedWithUnread(text, pbd, &t2, why)) return false;
+        text = t2;
+    }
+    PayLayout lay;
+    if (!lay.Init(text, ptype)) { *why = lay.error; return false; }
+    auto lines = llm::SplitLines(text);
+    size_t fi = 0;
+    while (fi < lines.size() && !StartsWith(lines[fi], "define void @")) ++fi;
+    if (fi == lines.size()) { *why = "a mesh shader with no function"; return false; }
+    size_t at = fi + 1;
+    if (at < lines.size() && !lines[at].empty() && lines[at].back() == ':') ++at;
+    std::vector<std::string> nw = { "  %sp.pp = call " + std::string(kPayT) +
+                                    "* @dx.op.getMeshPayload.struct.sp_pay(i32 170)  ; GetMeshPayload()" };
+    for (int c = 0; c < 4; ++c) {
+        const std::string cs = std::to_string(c);
+        nw.push_back("  %sp.kw" + cs + "p = getelementptr inbounds " + kPayT + ", " + kPayT +
+                     "* %sp.pp, i32 0, i32 1, i32 " + cs);
+        nw.push_back("  %sp.kw" + cs + " = load i32, i32* %sp.kw" + cs + "p, align 4");
+    }
+    for (int c = 0; c < 3; ++c)
+        nw.push_back("  %sp.g" + std::to_string(c) + " = call i32 @dx.op.groupId.i32(i32 94, i32 " + std::to_string(c) +
+                     ")  ; GroupId(component)");
+    for (const char* l : { "  %sp.l1 = mul i32 %sp.g2, %sp.kw3", "  %sp.l2 = add i32 %sp.l1, %sp.g1",
+                           "  %sp.l3 = mul i32 %sp.l2, %sp.kw2", "  %sp.l4 = add i32 %sp.l3, %sp.g0",
+                           "  %sp.kgx = add i32 %sp.kw0, 0", "  %sp.kl = shl i32 %sp.l4, 16",
+                           "  %sp.kgyz = or i32 %sp.kw1, %sp.kl", "  %sp.kh0 = lshr i32 %sp.l4, 16",
+                           "  %sp.kh = shl i32 %sp.kh0, 8" })
+        nw.push_back(l);
+    lines.insert(lines.begin() + at, nw.begin(), nw.end());
+    std::string t2;
+    unsigned pb = 0;
+    if (!AfFedPayload(lines, ptype, lay, &t2, &pb, why)) return false;
+    auto l2 = llm::SplitLines(t2);
+    Declare(l2, { { "@dx.op.groupId.i32(", "declare i32 @dx.op.groupId.i32(i32, i32) #RQNONE" } });
+    std::string err;
+    *out = ResolveAttrs(Join(l2), &err);
+    if (!err.empty()) { *why = err; return false; }
     return true;
 }

@@ -24,6 +24,58 @@ not.
 
 ---
 
+## 0.122.0
+
+**Plan step 6 d: a RayQuery pixel shader behind an amplification shader,
+the mesh shader not split, is drawn, the amplification shader a RayQuery
+one or not.** Refused by name until now. With it every pairing of the
+three mesh-pipeline stages is drawn, each a RayQuery one or not.
+
+- Measured first: the shape runs natively on WARP, and mesh groups under
+  different amplification groups share their group ids, so the key needs
+  the amplification group and the mesh group's place in its grid (each
+  left out diverges, see the poisons).
+- **No capture and no work at submit.** 0.117.0 took the key's group from
+  the shim's capture of the amplification shader, which it had because the
+  mesh shader was split. Here the mesh shader runs as it is, so the key
+  travels with the payload instead: the amplification shader is rewritten
+  to copy its payload into a struct of the shim's with four words after it,
+  its group (x and y packed, then z) and its DispatchMesh grid's width and
+  height (`as_key` / `AsKey`); the mesh shader reads them, works out its
+  place in that grid, and writes the key (amplification group, place,
+  primitive) beside each EmitIndices (`ms_askey` / `MsAsKey`, then the
+  0.108.0 key). The payload grows by 16 bytes; past D3D12's 16384 it is
+  refused by name. Group ids are under 65536 a dimension and a place under
+  2^22, so the packing is exact.
+- **A RayQuery amplification shader in front of it:** its split as 0.110.0
+  (A and the query in compute at submit, scratch at u1), and its part B
+  (or F, in a loop) keyed the same way is the amplification shader of
+  every pixel pass.
+- The passes before the last draw the amplification shader without its UAV
+  writes, as a mesh shader's (`QuietStage`); poison 27 shows a write
+  repeated.
+- Both rewriters, byte-identical; `dxrw askey`, `dxrw msaskey`. The payload
+  copy at the end of 0.113.0's `asfed_mesh` is now shared with `as_key`
+  (`_fed_payload` / `AfFedPayload`), its output unchanged.
+- **Tests** (WARP through `DXR_TIER11_ASTIER10`), all match WARP's native
+  run: `ms_asps` (`ms_asqps` without its query) behind `as_pay`,
+  `as_rqpay` and `as_rqpayloop`, with `ps_msq` and `ps_ms_loop`; 6.6;
+  indirect and with a count buffer; pipeline statistics and occlusion
+  queries; the list executed twice; `as_paycount`, an amplification
+  shader writing a UAV (`--uavout`).
+- **Poisons, all diverge:** 41 (the key without the amplification group)
+  and 42 (without the place), 32 and 33 for the pixel stage, 27 for the
+  UAV, 2, 28, 34 and 6 for the RayQuery amplification stage, 31 and 11
+  indirect, 25 the queries. (31 does nothing for a plain amplification
+  shader drawn indirect, which has no split of its own, so it is not used
+  there.)
+- **Refused by name, NEXT**, the rest of plan step 6: an indirect signature that sets root arguments (draws and DispatchMesh), a mesh output before its query on an if-else path, a mesh output inside a loop of a mesh shader whose query is in a loop, an amplification shader with more than one DispatchMesh site, and RayQuery in a geometry, hull or domain shader. pstest
+  cannot set root arguments yet, so the first one's test comes with it.
+- Checks, per the per-step routine: rewriter checks 248 of 248; the
+  rewriter changed, so the Escher comparison: 845 of 845 byte-identical;
+  dispatch suite section ms only (121 cases, 273 poisons, 1 refusal),
+  the full suite due at 0.123.0.
+
 ## 0.121.0
 
 **Plan step 6 d: a RayQuery amplification shader in front of a RayQuery

@@ -873,8 +873,15 @@ def ms_key(text, row):
     # group ids, so the group is its place in the whole draw, %sp.gl, which
     # its entry block defines from the key.
     fed = [k for k, l in enumerate(lines) if l.startswith('  %sp.gl = add i32 %sp.l4, %sp.kb')]
+    # Behind an amplification shader with no query in the mesh shader
+    # (0.122.0), asfed.ms_askey's: its entry block defines the key's group
+    # words and %sp.kh, the high bits of the mesh group's place, which go
+    # beside the primitive.
+    askey = any(l.startswith('  %sp.kh = shl i32 %sp.kh0, 8') for l in lines)
     if fed:
         lines[fed[0] + 1:fed[0] + 1] = ['  %sp.kgx = add i32 %sp.gl, 0', '  %sp.kgyz = add i32 0, 0']
+    elif askey:
+        pass
     else:
         lines[at:at] = [
             '  %sp.kgx = call i32 @dx.op.groupId.i32(i32 94, i32 0)  ; GroupId(component)',
@@ -883,12 +890,18 @@ def ms_key(text, row):
             '  %sp.kgh = shl i32 %sp.kgz, 16',
             '  %sp.kgyz = or i32 %sp.kgy, %sp.kgh']
     out = []
+    nk = 0
     for l in lines:
         out.append(l)
         m = re.search(r'@dx\.op\.emitIndices\(i32 169, ([^,]+),', l)
         if m and l.startswith('  '):
             p = m.group(1).strip()
-            for c, v in enumerate(('%sp.kgx', '%sp.kgyz', p.split()[1])):
+            pv = p.split()[1]
+            if askey:
+                out.append('  %%sp.kp%d = or i32 %s, %%sp.kh' % (nk, pv))
+                pv = '%%sp.kp%d' % nk
+                nk += 1
+            for c, v in enumerate(('%sp.kgx', '%sp.kgyz', pv)):
                 out.append('  call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 %d, i32 0, i8 %d, i32 %s, %s)  '
                            '; StorePrimitiveOutput(outputSigId,rowIndex,colIndex,value,primitiveIndex)'
                            % (kid, c, v, p))
